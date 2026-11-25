@@ -94,7 +94,11 @@ export function executeFindAndReplace(
   if (matches.length === 0) {
     throw new ContinueError(
       ContinueErrorReason.FindAndReplaceOldStringNotFound,
-      `Edit at index ${editIndex}: string not found in file: "${oldString}"`,
+      `Edit at index ${editIndex}: string not found in file${
+        oldString.length > 160
+          ? ` (searched for ${oldString.length} chars starting with`
+          : ` (searched for`
+      }: "${oldString.slice(0, 160)}"). Nothing was changed. Do not retype the text from memory: read the section with read_file_range and copy the lines exactly, or make a smaller edit.`,
     );
   }
 

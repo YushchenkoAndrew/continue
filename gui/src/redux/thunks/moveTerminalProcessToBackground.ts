@@ -46,7 +46,7 @@ export const moveTerminalProcessToBackground = createAsyncThunk<
       {
         name: "Terminal",
         description: "Terminal command output",
-        content: existingContent,
+        content: `${existingContent}\n[The user moved this command to the background before it finished. The output above is partial and the final output will never be returned to you. Do not analyze or conclude from it; ask the user to paste the result when it finishes.]`,
         status: status,
       },
     ];

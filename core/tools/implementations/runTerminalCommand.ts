@@ -4,7 +4,11 @@ import os from "node:os";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 
 // Default timeout for terminal commands (2 minutes)
-const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
+const DEFAULT_TOOL_TIMEOUT_MS = 600_000;
+const BACKGROUND_NOTE =
+  "[Started in the background and NOT finished. The output above is partial and the final output will never be returned to you. Do not analyze or conclude from it. Tell the user the command is still running and ask them to paste the result when it finishes.]";
+const TIMEOUT_NOTE =
+  "[Timeout: process killed after 10 minutes. The command did NOT finish; this output is incomplete. Do not treat it as a result. Re-run a narrower command or with waitForCompletion:false.]";
 
 // Automatically decode the buffer according to the platform to avoid garbled Chinese
 function getDecodedOutput(data: Buffer): string {
@@ -131,6 +135,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
           let terminalOutput = "";
           let timeoutId: ReturnType<typeof setTimeout> | undefined;
           let sigkillTimeoutId: ReturnType<typeof setTimeout> | undefined;
+          let timedOut = false;
 
           if (!waitForCompletion) {
             const status = "Command is running in the background...";
@@ -176,8 +181,8 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
           if (waitForCompletion) {
             timeoutId = setTimeout(() => {
               if (isRunning()) {
-                terminalOutput +=
-                  "\n[Timeout: process killed after 2 minutes]\n";
+                timedOut = true;
+                terminalOutput += `\n${TIMEOUT_NOTE}\n`;
 
                 // Update UI with timeout message
                 if (extras.onPartialOutput) {
@@ -272,7 +277,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
               {
                 name: "Terminal",
                 description: "Terminal command output",
-                content: terminalOutput,
+                content: `${terminalOutput}\n${BACKGROUND_NOTE}`,
                 status: status,
               },
             ]);
@@ -301,7 +306,17 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
 
             if (waitForCompletion) {
               // Normal completion, resolve now
-              if (!code || code === 0) {
+              if (timedOut) {
+                resolve([
+                  {
+                    name: "Terminal",
+                    description: "Terminal command output",
+                    content: terminalOutput,
+                    status:
+                      "Command timed out and was killed (output incomplete)",
+                  },
+                ]);
+              } else if (!code || code === 0) {
                 const status = "Command completed";
                 resolve([
                   {
@@ -413,7 +428,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
               // Set up timeout
               timeoutId = setTimeout(() => {
                 if (isRunning()) {
-                  stderr += "\n[Timeout: process killed after 2 minutes]\n";
+                  stderr += `\n${TIMEOUT_NOTE}\n`;
 
                   // Try graceful termination first
                   childProc.kill("SIGTERM");
@@ -539,7 +554,7 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
             {
               name: "Terminal",
               description: "Terminal command output",
-              content: status,
+              content: `${status}\n${BACKGROUND_NOTE}`,
               status: status,
             },
           ];

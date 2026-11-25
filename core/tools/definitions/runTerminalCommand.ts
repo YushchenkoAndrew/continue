@@ -50,7 +50,7 @@ export const runTerminalCommandTool: Tool = {
         waitForCompletion: {
           type: "boolean",
           description:
-            "Whether to wait for the command to complete before returning. Default is true. Set to false to run the command in the background. Set to true to run the command in the foreground and wait to collect the output.",
+            "Default true: wait for exit and return the full output. Set false only for servers/watchers that never exit; never for tests or builds, since output returned immediately is incomplete.",
         },
       },
     },
@@ -68,7 +68,7 @@ export const runTerminalCommandTool: Tool = {
   systemMessageDescription: {
     prefix: `To run a terminal command, use the ${BuiltInToolNames.RunTerminalCommand} tool
 ${RUN_COMMAND_NOTES}
-You can also optionally include the waitForCompletion argument set to false to run the command in the background.      
+Set waitForCompletion to false only for commands that never exit (servers, watchers), never for tests or builds.
 For example, to see the git log, you could respond with:`,
     exampleArgs: [["command", "git log"]],
   },

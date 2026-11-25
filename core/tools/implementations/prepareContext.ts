@@ -111,16 +111,20 @@ async function semantic(
       undefined,
       undefined,
     );
-    return items.slice(0, 6).map((it) => ({
-      // the hit's `description` is only the last two path parts; models cite what they see
-      path:
-        it.uri?.type === "file"
-          ? toRelative(index, it.uri.value)
-          : it.description,
-      range: it.name.match(/\(([\d-]+)\)/)?.[1] ?? "",
-      why: "semantic match for the task",
-      snip: snippet(it.content),
-    }));
+    // retrieval prepends a generic "Instructions" item (a prompt, not code): drop it
+    return items
+      .filter((it) => it.name !== "Instructions")
+      .slice(0, 6)
+      .map((it) => ({
+        // the hit's `description` is only the last two path parts; models cite what they see
+        path:
+          it.uri?.type === "file"
+            ? toRelative(index, it.uri.value)
+            : it.description,
+        range: it.name.match(/\(([\d-]+)\)/)?.[1] ?? "",
+        why: "semantic match for the task",
+        snip: snippet(it.content),
+      }));
   } catch {
     return [];
   }
