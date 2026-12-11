@@ -1,4 +1,5 @@
-import { countTokens, pruneStringFromBottom } from "../../llm/countTokens";
+import { pruneStringFromBottom } from "../../llm/countTokens";
+import { countTokensTimed as countTokens } from "../util/AutocompleteTimings";
 import {
   AutocompleteCodeSnippet,
   AutocompleteSnippet,

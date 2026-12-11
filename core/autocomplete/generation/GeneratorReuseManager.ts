@@ -3,6 +3,7 @@ import { ListenableGenerator } from "./ListenableGenerator";
 export class GeneratorReuseManager {
   currentGenerator: ListenableGenerator<string> | undefined;
   pendingGeneratorPrefix: string | undefined;
+  pendingGeneratorScope: string | undefined;
   pendingCompletion = "";
 
   constructor(private readonly onError: (err: any) => void) {}
@@ -11,6 +12,7 @@ export class GeneratorReuseManager {
     abortController: AbortController,
     gen: AsyncGenerator<string>,
     prefix: string,
+    scope: string,
   ) {
     this.currentGenerator?.cancel();
 
@@ -22,13 +24,20 @@ export class GeneratorReuseManager {
     listenableGen.listen((chunk) => (this.pendingCompletion += chunk ?? ""));
 
     this.pendingGeneratorPrefix = prefix;
+    this.pendingGeneratorScope = scope;
     this.pendingCompletion = "";
     this.currentGenerator = listenableGen;
   }
 
-  private shouldReuseExistingGenerator(prefix: string): boolean {
+  /**
+   * A running generation is only reused when nothing but typing at the cursor has happened:
+   * same scope (file, model, language, multiline mode, code after the cursor) and a prefix that
+   * extends the one it was started with and agrees with what it has produced so far.
+   */
+  private shouldReuseExistingGenerator(prefix: string, scope: string): boolean {
     return (
       !!this.currentGenerator &&
+      this.pendingGeneratorScope === scope &&
       !!this.pendingGeneratorPrefix &&
       (this.pendingGeneratorPrefix + this.pendingCompletion).startsWith(
         prefix,
@@ -42,15 +51,17 @@ export class GeneratorReuseManager {
     prefix: string,
     newGenerator: (abortSignal: AbortSignal) => AsyncGenerator<string>,
     multiline: boolean,
+    scope = "",
   ): AsyncGenerator<string> {
     // If we can't reuse, then create a new generator
-    if (!this.shouldReuseExistingGenerator(prefix)) {
+    if (!this.shouldReuseExistingGenerator(prefix, scope)) {
       // Create a wrapper over the current generator to fix the prompt
       const abortController = new AbortController();
       this._createListenableGenerator(
         abortController,
         newGenerator(abortController.signal),
         prefix,
+        scope,
       );
     }
 

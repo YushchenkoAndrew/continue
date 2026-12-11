@@ -15,10 +15,44 @@ function statusOf(m: RouterModel | undefined): string | undefined {
   return typeof s === "string" ? s : s?.value;
 }
 
-async function listModels(base: string): Promise<RouterModel[] | undefined> {
+const norm = (v: string | undefined) =>
+  (v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * Continue's `model` is the preset alias (qwen3.5:9b) while the router lists the preset
+ * name (qwen3.5-9b): match exactly, by alias, then by the name without punctuation.
+ */
+function findRouterModel(
+  models: RouterModel[],
+  model: string,
+): RouterModel | undefined {
+  return (
+    models.find(
+      (m) => m.id === model || m.alias === model || m.aliases?.includes(model),
+    ) ?? models.find((m) => norm(m.id) === norm(model))
+  );
+}
+
+/** Identifies a model on a local server independently of how the config spells it. */
+export function localModelKey(llm: ILLM): string | undefined {
+  if (!llm.apiBase || !llm.model) return undefined;
+  try {
+    const origin = new URL(llm.apiBase);
+    return LOCAL_HOST.test(origin.hostname)
+      ? `${origin.origin}|${norm(llm.model)}`
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function listModels(
+  base: string,
+  timeoutMs = 3000,
+): Promise<RouterModel[] | undefined> {
   try {
     const res = await fetch(`${base}/models`, {
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return undefined;
     const body = (await res.json()) as { data?: RouterModel[] };
@@ -51,17 +85,7 @@ export async function unloadRouterModel(
 
   const models = await listModels(base);
   if (!models) return false; // not a llama.cpp router
-  // Continue's `model` is the preset alias (qwen3.5:9b) while the router lists the preset
-  // name (qwen3.5-9b): match exactly, by alias, then by the name without punctuation.
-  const norm = (v: string | undefined) =>
-    (v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const entry =
-    models.find(
-      (m) =>
-        m.id === from.model ||
-        m.alias === from.model ||
-        m.aliases?.includes(from.model),
-    ) ?? models.find((m) => norm(m.id) === norm(from.model));
+  const entry = findRouterModel(models, from.model);
   if (entry && statusOf(entry) !== "loaded") return false;
 
   try {
@@ -84,4 +108,67 @@ export async function unloadRouterModel(
     await new Promise((r) => setTimeout(r, 500));
   }
   return true;
+}
+
+export type ShutdownUnloadResult =
+  "unloaded" | "not-local-router" | "not-loaded" | "busy" | "failed";
+
+async function slotsBusy(
+  base: string,
+  id: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  try {
+    const res = await fetch(`${base}/slots?model=${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return false; // slots not exposed: nothing to go by
+    const slots = (await res.json()) as unknown;
+    return Array.isArray(slots) && slots.some((s) => s?.is_processing === true);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Unloads one model from a local llama.cpp router when the extension shuts down. Unlike
+ * unloadRouterModel it never waits for the unload to finish (the router completes it by itself)
+ * and stays inside `deadline` (ms since epoch). It leaves the model alone when it is not loaded,
+ * and when a slot of it is still generating after our own requests were cancelled (another
+ * client is using it). The server process is never touched.
+ */
+export async function unloadModelOnShutdown(
+  llm: ILLM,
+  deadline: number,
+): Promise<ShutdownUnloadResult> {
+  const key = localModelKey(llm);
+  if (!key || !llm.apiBase) return "not-local-router";
+  const base = new URL(llm.apiBase).origin;
+  const left = () => Math.max(0, deadline - Date.now());
+
+  const models = await listModels(base, Math.min(1500, left()));
+  if (!models) return "not-local-router";
+  const entry = findRouterModel(models, llm.model);
+  const status = statusOf(entry);
+  if (!entry?.id || (status !== "loaded" && status !== "loading"))
+    return "not-loaded";
+
+  if (await slotsBusy(base, entry.id, Math.min(800, left()))) {
+    // our own aborted requests need a moment to free their slot
+    await new Promise((r) => setTimeout(r, Math.min(300, left())));
+    if (await slotsBusy(base, entry.id, Math.min(800, left()))) return "busy";
+  }
+  if (left() <= 0) return "failed";
+
+  try {
+    const res = await fetch(`${base}/models/unload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: entry.id }),
+      signal: AbortSignal.timeout(left()),
+    });
+    return res.ok ? "unloaded" : "failed";
+  } catch {
+    return "failed";
+  }
 }

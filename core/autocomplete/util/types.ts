@@ -1,5 +1,6 @@
 import { Position, Range, RangeInFile, TabAutocompleteOptions } from "../..";
 import { AutocompleteCodeSnippet } from "../snippets/types";
+import type { CompletionTimings } from "./AutocompleteTimings";
 
 export type RecentlyEditedRange = RangeInFile & {
   timestamp: number;
@@ -28,6 +29,8 @@ export interface AutocompleteInput {
    * autocomplete"). Always multiline and never cut short by the speed timeout.
    */
   rewrite?: boolean;
+  /** Date.now() when the editor asked for a completion (extension side), for the timings. */
+  receivedAt?: number;
 }
 
 export interface AutocompleteOutcome extends TabAutocompleteOptions {
@@ -50,4 +53,6 @@ export interface AutocompleteOutcome extends TabAutocompleteOptions {
   uniqueId: string;
   timestamp: string;
   enabledStaticContextualization?: boolean;
+  /** Stage timings (numbers only). */
+  timings?: CompletionTimings;
 }

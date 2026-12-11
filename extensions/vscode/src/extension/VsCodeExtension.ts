@@ -16,6 +16,7 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import * as vscode from "vscode";
 
+import { onShutdown } from "../activation/shutdown";
 import { ContinueCompletionProvider } from "../autocomplete/completionProvider";
 import {
   monitorBatteryChanges,
@@ -343,6 +344,7 @@ export class VsCodeExtension {
       this.sidebar.webviewProtocol,
       usingFullFileDiff,
     );
+    onShutdown(() => this.completionProvider.shutdown());
     context.subscriptions.push(
       vscode.languages.registerInlineCompletionItemProvider(
         [{ pattern: "**" }],

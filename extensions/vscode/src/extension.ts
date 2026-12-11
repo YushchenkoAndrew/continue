@@ -5,6 +5,8 @@
 import { setupCa } from "core/util/ca";
 import * as vscode from "vscode";
 
+import { runShutdown } from "./activation/shutdown";
+
 export { default as buildTimestamp } from "./.buildTimestamp";
 
 async function dynamicImportAndActivate(context: vscode.ExtensionContext) {
@@ -33,4 +35,6 @@ export function activate(context: vscode.ExtensionContext) {
   });
 }
 
-export function deactivate() {}
+export function deactivate() {
+  return runShutdown();
+}

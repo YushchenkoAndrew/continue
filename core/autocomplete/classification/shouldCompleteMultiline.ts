@@ -49,6 +49,13 @@ export function shouldCompleteMultiline(helper: HelperVars) {
     return false;
   }
 
+  // Code after the cursor on the same line (beyond closers/quotes the editor auto-inserted) means
+  // the user is editing inside a line, not starting a block.
+  const restOfLine = helper.fullSuffix.split("\n", 1)[0];
+  if (restOfLine.trim() !== "" && !/^[\s)\]}>;,'"`]*$/.test(restOfLine)) {
+    return false;
+  }
+
   return shouldCompleteMultilineBasedOnLanguage(
     helper.lang,
     helper.prunedPrefix,

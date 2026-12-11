@@ -89,6 +89,47 @@ function removeBackticks(completion: string): string {
   return completion;
 }
 
+const CLOSER_ONLY_LINE = /^[)\]}]+[;,]?$/;
+const count = (text: string, chars: string) =>
+  [...text].reduce((n, c) => n + (chars.includes(c) ? 1 : 0), 0);
+
+/**
+ * A multi-line completion that ends with a closing line the code after the cursor already has
+ * (`}` at the end of the completion and `}` as the next line of the file) would leave two. The
+ * last line is dropped when it only closes brackets the completion never opened and is the same
+ * as the next non-blank line of the suffix. Brackets are counted by character (strings are not
+ * parsed), so this only acts when both conditions hold; anything else is left untouched.
+ */
+export function trimDuplicateClosers(
+  completion: string,
+  suffix: string,
+): string {
+  const lines = completion.split("\n");
+  if (lines.length < 2) return completion;
+
+  const suffixLines = suffix.split("\n");
+  // text after the cursor on the same line is replaced by the completion, not followed by it
+  if (suffixLines[0].trim() !== "") return completion;
+  const nextLine = suffixLines.find((l) => l.trim() !== "")?.trim();
+  if (!nextLine || !CLOSER_ONLY_LINE.test(nextLine)) return completion;
+
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end--;
+  if (end < 2) return completion;
+
+  const last = lines[end - 1].trim();
+  if (last !== nextLine) return completion;
+
+  const before = lines.slice(0, end - 1).join("\n");
+  const depth = count(before, "([{") - count(before, ")]}");
+  if (depth > 0) return completion; // the closer matches something this completion opened
+
+  return lines
+    .slice(0, end - 1)
+    .join("\n")
+    .replace(/\s+$/, "");
+}
+
 export function postprocessCompletion({
   completion,
   llm,
@@ -195,6 +236,11 @@ export function postprocessCompletion({
 
   // Remove markdown code block delimiters
   completion = removeBackticks(completion);
+
+  completion = trimDuplicateClosers(completion, suffix);
+  if (isBlank(completion)) {
+    return undefined;
+  }
 
   return completion;
 }

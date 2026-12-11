@@ -16,7 +16,10 @@ import { renderPromptWithTokenLimit } from "./templating/index.js";
 import { GetLspDefinitionsFunction } from "./types.js";
 import { AutocompleteDebouncer } from "./util/AutocompleteDebouncer.js";
 import { AutocompleteLoggingService } from "./util/AutocompleteLoggingService.js";
+import { RequestTimings, recordTimings } from "./util/AutocompleteTimings.js";
 import AutocompleteLruCache from "./util/AutocompleteLruCache.js";
+import { AutocompleteModelLifecycle } from "./util/AutocompleteModelLifecycle.js";
+import { completionScope } from "./util/completionScope.js";
 import { HelperVars } from "./util/HelperVars.js";
 import { AutocompleteInput, AutocompleteOutcome } from "./util/types.js";
 
@@ -30,6 +33,20 @@ const ERRORS_TO_IGNORE = [
   "operation was aborted",
 ];
 
+function snippetCountOf(payload: {
+  rootPathSnippets: unknown[];
+  importDefinitionSnippets: unknown[];
+  recentlyOpenedFileSnippets: unknown[];
+  fileSkeletonSnippets?: unknown[];
+}): number {
+  return (
+    payload.rootPathSnippets.length +
+    payload.importDefinitionSnippets.length +
+    payload.recentlyOpenedFileSnippets.length +
+    (payload.fileSkeletonSnippets?.length ?? 0)
+  );
+}
+
 export class CompletionProvider {
   private autocompleteCache?: AutocompleteLruCache;
   public errorsShown: Set<string> = new Set();
@@ -38,6 +55,10 @@ export class CompletionProvider {
   private completionStreamer: CompletionStreamer;
   private loggingService = new AutocompleteLoggingService();
   private contextRetrievalService: ContextRetrievalService;
+  private lifecycle = new AutocompleteModelLifecycle(() => {
+    this.completionStreamer.cancel();
+    this.loggingService.cancel();
+  });
 
   constructor(
     private readonly configHandler: ConfigHandler,
@@ -112,8 +133,51 @@ export class CompletionProvider {
     }
   }
 
+  // These IDE answers are needed to describe the outcome and used to be asked on every
+  // completion, after generation, on the way to the screen. They do not change per request.
+  private uniqueIdPromise?: Promise<string>;
+  private ideInfoPromise?: ReturnType<IDE["getIdeInfo"]>;
+  private repoNames = new Map<string, Promise<string | undefined>>();
+
+  private uniqueId() {
+    return (this.uniqueIdPromise ??= this.ide.getUniqueId().catch((e) => {
+      this.uniqueIdPromise = undefined; // do not remember a failure
+      throw e;
+    }));
+  }
+
+  private ideInfo() {
+    return (this.ideInfoPromise ??= this.ide.getIdeInfo().catch((e) => {
+      this.ideInfoPromise = undefined;
+      throw e;
+    }));
+  }
+
+  private repoNameOf(filepath: string) {
+    let p = this.repoNames.get(filepath);
+    if (!p) {
+      p = this.ide.getRepoName(filepath).catch((e) => {
+        this.repoNames.delete(filepath);
+        throw e;
+      });
+      this.repoNames.set(filepath, p);
+      if (this.repoNames.size > 50) {
+        this.repoNames.delete(this.repoNames.keys().next().value as string);
+      }
+    }
+    return p;
+  }
+
   public cancel() {
     this.loggingService.cancel();
+  }
+
+  /**
+   * The extension is shutting down: stop serving requests, abort the running ones and unload the
+   * autocomplete model if no other window uses it. Safe to call more than once; bounded in time.
+   */
+  public shutdown(): Promise<void> {
+    return this.lifecycle.shutdown();
   }
 
   public accept(completionId: string) {
@@ -154,6 +218,9 @@ export class CompletionProvider {
   ): Promise<AutocompleteOutcome | undefined> {
     let helper: HelperVars | undefined;
     try {
+      if (this.lifecycle.isShutdown) {
+        return undefined;
+      }
       // Create abort signal if not given
       if (!token) {
         const controller = this.loggingService.createAbortController(
@@ -161,7 +228,14 @@ export class CompletionProvider {
         );
         token = controller.signal;
       }
+      // A request in flight when the extension shuts down is dropped like a cancelled one
+      const signal = token;
+      const aborted = () => signal.aborted || this.lifecycle.isShutdown;
       const startTime = Date.now();
+      const timings = new RequestTimings();
+      if (input.receivedAt !== undefined) {
+        timings.stages.extensionPreMs = startTime - input.receivedAt;
+      }
 
       const llm = await this._prepareLlm();
       if (!llm) {
@@ -173,6 +247,7 @@ export class CompletionProvider {
       }
 
       const options = await this._getAutocompleteOptions(llm);
+      timings.stages.setupMs = timings.lap();
 
       // Debounce
       if (!force) {
@@ -182,6 +257,7 @@ export class CompletionProvider {
           return undefined;
         }
       }
+      timings.stages.debounceMs = timings.lap();
 
       if (llm.promptTemplates?.autocomplete) {
         options.template = llm.promptTemplates.autocomplete as string;
@@ -189,13 +265,16 @@ export class CompletionProvider {
 
       helper = await HelperVars.create(input, options, llm.model, this.ide);
 
-      if (token.aborted) {
+      helper.timings = timings;
+
+      if (aborted()) {
         return undefined;
       }
 
       if (await shouldPrefilter(helper, this.ide)) {
         return undefined;
       }
+      timings.stages.parseMs = timings.lap();
 
       const contextStart = Date.now();
 
@@ -209,8 +288,10 @@ export class CompletionProvider {
         this.ide.getWorkspaceDirs(),
       ]);
 
+      timings.stages.contextMs = timings.lap();
+
       // The user kept typing while context was being gathered: don't start inference.
-      if (token.aborted) {
+      if (aborted()) {
         return undefined;
       }
 
@@ -222,21 +303,36 @@ export class CompletionProvider {
           llm,
         });
       const contextTime = Date.now() - contextStart;
+      timings.stages.promptMs = timings.lap();
 
       // Completion
       let completion: string | undefined = "";
       const cache = await this.getCache();
-      const cachedCompletion = helper.options.useCache
-        ? await cache.get(helper.prunedPrefix)
+      const multiline =
+        !helper.options.transform || shouldCompleteMultiline(helper);
+      const useCache = helper.options.useCache && !input.rewrite;
+      const cacheScope = completionScope(
+        llm.model,
+        helper.lang.name,
+        multiline,
+        helper.prunedSuffix,
+      );
+      const cachedCompletion = useCache
+        ? await cache.get(helper.prunedPrefix, cacheScope)
         : undefined;
       let cacheHit = false;
+      timings.stages.cacheMs = timings.lap();
+      let modelEndedAt: number | undefined;
+      let postStart = 0;
       if (cachedCompletion) {
         cacheHit = true;
         completion = cachedCompletion;
       } else {
-        const multiline =
-          !helper.options.transform || shouldCompleteMultiline(helper);
-
+        if (this.lifecycle.isShutdown) {
+          return undefined; // no new inference once shutdown has begun
+        }
+        this.lifecycle.use(llm);
+        timings.submitted();
         const completionStream =
           this.completionStreamer.streamCompletionWithFilters(
             token,
@@ -253,10 +349,13 @@ export class CompletionProvider {
           completion += update;
         }
 
+        modelEndedAt = timings.now();
+
         // Don't postprocess if aborted
-        if (token.aborted) {
+        if (aborted()) {
           return undefined;
         }
+        postStart = timings.now();
 
         const processedCompletion = helper.options.transform
           ? postprocessCompletion({
@@ -274,7 +373,17 @@ export class CompletionProvider {
         return undefined;
       }
 
+      const timingSummary = timings.finish({
+        cacheHit,
+        snippetCount: snippetCountOf(snippetPayload),
+        strategy: helper.strategy?.kind ?? "generic",
+        modelEndedAt,
+        postMs: postStart ? timings.now() - postStart : undefined,
+      });
+      recordTimings(timingSummary);
+
       const outcome: AutocompleteOutcome = {
+        timings: timingSummary,
         time: Date.now() - startTime,
         contextTime,
         completion,
@@ -288,8 +397,8 @@ export class CompletionProvider {
         filepath: helper.filepath,
         numLines: completion.split("\n").length,
         completionId: helper.input.completionId,
-        gitRepo: await this.ide.getRepoName(helper.filepath),
-        uniqueId: await this.ide.getUniqueId(),
+        gitRepo: await this.repoNameOf(helper.filepath),
+        uniqueId: await this.uniqueId(),
         timestamp: new Date().toISOString(),
         ...helper.options,
       };
@@ -298,13 +407,17 @@ export class CompletionProvider {
         outcome.enabledStaticContextualization = true;
       }
 
-      if (!outcome.cacheHit && helper.options.useCache) {
+      if (aborted()) {
+        return undefined; // shutting down: nothing may reach the editor
+      }
+
+      if (!outcome.cacheHit && useCache) {
         void cache
-          .put(outcome.prefix, outcome.completion)
+          .put(helper.prunedPrefix, outcome.completion, cacheScope)
           .catch((e) => console.warn(`Failed to save to cache: ${e.message}`));
       }
 
-      const ideType = (await this.ide.getIdeInfo()).ideType;
+      const ideType = (await this.ideInfo()).ideType;
       if (ideType === "jetbrains") {
         this.markDisplayed(input.completionId, outcome);
       }

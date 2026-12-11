@@ -6,12 +6,12 @@ import { HelperVars } from "../util/HelperVars";
 
 import { ILLM } from "../../index.js";
 import { DEFAULT_MAX_TOKENS } from "../../llm/constants.js";
+import { getTokenCountingBufferSafety } from "../../llm/countTokens";
+import { countTokensTimed as countTokens } from "../util/AutocompleteTimings";
 import {
-  countTokens,
-  getTokenCountingBufferSafety,
-  pruneLinesFromBottom,
-  pruneLinesFromTop,
-} from "../../llm/countTokens";
+  pruneLinesFromBottomFast as pruneLinesFromBottom,
+  pruneLinesFromTopFast as pruneLinesFromTop,
+} from "../util/prune";
 import { getUriPathBasename } from "../../util/uri";
 import { SnippetPayload } from "../snippets";
 import { AutocompleteSnippet } from "../snippets/types";

@@ -1,13 +1,21 @@
-import { countTokens } from "../../llm/countTokens";
+import { countTokensTimed as countTokens } from "../util/AutocompleteTimings";
 import { SnippetPayload } from "../snippets";
 import {
   AutocompleteCodeSnippet,
   AutocompleteSnippet,
-  AutocompleteSnippetType,
   AutocompleteStaticSnippet,
 } from "../snippets/types";
 import { HelperVars } from "../util/HelperVars";
 import { formatOpenedFilesContext } from "./formatOpenedFilesContext";
+import {
+  SOURCE_SCORE,
+  ScoredSnippet,
+  SnippetSource,
+  TRIMMABLE,
+  dropOverlapping,
+  fitSnippet,
+  rankSnippets,
+} from "./relevance";
 
 import { isValidSnippet } from "./validation";
 
@@ -28,173 +36,189 @@ function filterSnippetsAlreadyInCaretWindow(
   );
 }
 
+const MAX_BASE_SNIPPETS = 6;
+
 export const getSnippets = (
   helper: HelperVars,
   payload: SnippetPayload,
 ): AutocompleteSnippet[] => {
-  const base = filterSnippetsAlreadyInCaretWindow(
-    [
-      ...payload.importDefinitionSnippets,
-      ...payload.rootPathSnippets,
-      ...payload.staticSnippet,
-    ],
-    helper.prunedCaretWindow,
+  const caretWindow = helper.prunedCaretWindow;
+  const importDefinitions = filterSnippetsAlreadyInCaretWindow(
+    payload.importDefinitionSnippets,
+    caretWindow,
+  );
+  const rootPath = filterSnippetsAlreadyInCaretWindow(
+    payload.rootPathSnippets,
+    caretWindow,
+  );
+  const statics = filterSnippetsAlreadyInCaretWindow(
+    payload.staticSnippet,
+    caretWindow,
   );
 
-  const snippets = {
-    clipboard: payload.clipboardSnippets,
-    recentlyVisitedRanges: payload.recentlyVisitedRangesSnippets,
-    recentlyEditedRanges: payload.recentlyEditedRangeSnippets,
-    diff: payload.diffSnippets,
-    recentlyOpenedFiles: payload.recentlyOpenedFileSnippets,
-    // Deterministic order (the previous random shuffle made identical requests produce different
-    // prompts, which defeats server-side prompt caching and made behaviour hard to reproduce).
-    base,
-    skeleton: payload.fileSkeletonSnippets ?? [],
-  };
+  // A source is on when its option is true or a number. The number used to be a priority among
+  // sources; ranking is now by relevance, so it only switches the source on.
+  const scoreOf = (
+    source: SnippetSource,
+    option: boolean | number | undefined,
+  ): number | undefined => (option ? SOURCE_SCORE[source] : undefined);
 
-  // Define snippets with their priorities
-  const snippetConfigs: {
-    key: keyof typeof snippets;
-    enabledOrPriority: boolean | number;
-    defaultPriority: number;
+  const sources: {
+    source: SnippetSource;
+    score: number | undefined;
     snippets: AutocompleteSnippet[];
   }[] = [
     {
-      // Cheap, high-signal structure of the current file (enclosing scope, imports, siblings).
-      key: "skeleton",
-      enabledOrPriority: true,
-      defaultPriority: 0,
-      snippets: snippets.skeleton,
+      source: "importDefinition",
+      score: SOURCE_SCORE.importDefinition,
+      snippets: importDefinitions,
     },
     {
-      key: "clipboard",
-      enabledOrPriority: helper.options.experimental_includeClipboard,
-      defaultPriority: 1,
-      snippets: payload.clipboardSnippets,
+      source: "skeleton",
+      score: SOURCE_SCORE.skeleton,
+      snippets: payload.fileSkeletonSnippets ?? [],
     },
+    { source: "rootPath", score: SOURCE_SCORE.rootPath, snippets: rootPath },
+    { source: "static", score: SOURCE_SCORE.static, snippets: statics },
     {
-      key: "recentlyOpenedFiles",
-      enabledOrPriority: helper.options.useRecentlyOpened,
-      defaultPriority: 2,
-      snippets: payload.recentlyOpenedFileSnippets,
-    },
-    {
-      key: "recentlyVisitedRanges",
-      enabledOrPriority:
-        helper.options.experimental_includeRecentlyVisitedRanges,
-      defaultPriority: 3,
-      snippets: payload.recentlyVisitedRangesSnippets,
-      /* TODO: recentlyVisitedRanges also contain contents from other windows like terminal or output
-      if they are visible. We should handle them separately so that we can control their priority
-      and whether they should be included or not. */
-    },
-    {
-      key: "recentlyEditedRanges",
-      enabledOrPriority:
+      source: "recentlyEdited",
+      score: scoreOf(
+        "recentlyEdited",
         helper.options.experimental_includeRecentlyEditedRanges,
-      defaultPriority: 4,
+      ),
       snippets: payload.recentlyEditedRangeSnippets,
     },
     {
-      key: "diff",
-      enabledOrPriority: helper.options.experimental_includeDiff,
-      defaultPriority: 5,
-      snippets: payload.diffSnippets,
-      // TODO: diff is commonly too large, thus anything lower in priority is not included.
+      source: "recentlyVisited",
+      score: scoreOf(
+        "recentlyVisited",
+        helper.options.experimental_includeRecentlyVisitedRanges,
+      ),
+      snippets: payload.recentlyVisitedRangesSnippets,
     },
     {
-      key: "base",
-      enabledOrPriority: true,
-      defaultPriority: 99, // make sure it's the last one to be processed, but still possible to override
-      snippets: base,
-      // TODO: Add this too to experimental config, maybe move upper in the order, since it's almost
-      // always not inlucded due to diff being commonly large
+      source: "clipboard",
+      score: scoreOf("clipboard", helper.options.experimental_includeClipboard),
+      snippets: payload.clipboardSnippets,
+    },
+    {
+      source: "diff",
+      score: scoreOf("diff", helper.options.experimental_includeDiff),
+      snippets: payload.diffSnippets,
     },
   ];
 
-  // Create a readable order of enabled snippets
-  const snippetOrder = snippetConfigs
-    .filter(({ enabledOrPriority }) => enabledOrPriority)
-    .map(({ key, enabledOrPriority, defaultPriority }) => ({
-      key,
-      priority:
-        typeof enabledOrPriority === "number"
-          ? enabledOrPriority
-          : defaultPriority,
-    }))
-    .sort((a, b) => a.priority - b.priority);
-
-  const finalSnippets = [];
-  let remainingTokenCount = getRemainingTokenCount(helper);
-
-  // tracks already added filepaths for deduplication
-  const addedFilepaths = new Set<string>();
-
-  // Process snippets in priority order
-  for (const { key } of snippetOrder) {
-    // Special handling for recentlyOpenedFiles
-    if (key === "recentlyOpenedFiles" && helper.options.useRecentlyOpened) {
-      // Custom trimming
-      const processedSnippets = formatOpenedFilesContext(
-        payload.recentlyOpenedFileSnippets,
-        remainingTokenCount,
-        helper,
-        finalSnippets,
-        TOKEN_BUFFER,
-      );
-
-      // Add processed snippets to finalSnippets respecting token limits
-      for (const snippet of processedSnippets) {
-        if (!isValidSnippet(snippet)) continue;
-
-        const snippetSize =
-          countTokens(snippet.content, helper.modelName) + TOKEN_BUFFER;
-
-        if (remainingTokenCount >= snippetSize) {
-          finalSnippets.push(snippet);
-          addedFilepaths.add(snippet.filepath);
-          remainingTokenCount -= snippetSize;
-        } else {
-          continue; // Not enough tokens, try again with next snippet
-        }
-      }
-    } else {
-      // Normal processing for other snippet types
-      const snippetsToProcess = snippets[key].filter(
-        (snippet) =>
-          snippet.type !== AutocompleteSnippetType.Code ||
-          !addedFilepaths.has(snippet.filepath),
-      );
-
-      for (const snippet of snippetsToProcess) {
-        if (!isValidSnippet(snippet)) continue;
-
-        const snippetSize =
-          countTokens(snippet.content, helper.modelName) + TOKEN_BUFFER;
-
-        if (remainingTokenCount >= snippetSize) {
-          finalSnippets.push(snippet);
-
-          // The skeleton describes the current file; it must not suppress that file's recently
-          // edited/visited ranges, which are deduplicated by filepath.
-          if (
-            key !== "skeleton" &&
-            (snippet as AutocompleteCodeSnippet).filepath
-          ) {
-            addedFilepaths.add((snippet as AutocompleteCodeSnippet).filepath);
-          }
-
-          remainingTokenCount -= snippetSize;
-        } else {
-          continue; // Not enough tokens, try again with next snippet
-        }
-      }
+  const candidates: ScoredSnippet[] = [];
+  let order = 0;
+  for (const { source, score, snippets } of sources) {
+    if (score === undefined) continue;
+    for (const snippet of snippets) {
+      if (!isValidSnippet(snippet)) continue;
+      // Definitions carry how near the cursor their symbol is used: nearer ranks higher.
+      const bonus =
+        source === "importDefinition"
+          ? ((snippet as AutocompleteCodeSnippet).relevance ?? 0)
+          : 0;
+      candidates.push({
+        snippet,
+        source,
+        score: score + bonus,
+        order: order++,
+      });
     }
-
-    // If we're out of tokens, no need to process more snippet types
-    if (remainingTokenCount <= 0) break;
   }
 
-  return finalSnippets;
+  const ranked = dropOverlapping(rankSnippets(candidates));
+
+  // Recently opened files fill whatever is left, with their own adaptive trimming.
+  const openedEnabled = helper.options.useRecentlyOpened;
+
+  const chosen: ScoredSnippet[] = [];
+  let remainingTokenCount = getRemainingTokenCount(helper);
+  let definitionsKept = 0;
+
+  // The skeleton (enclosing scope, imports, siblings of the current file) is already capped at
+  // half of the room that is left, so setting its share aside up front means definitions can
+  // never push the current file's own context out of the prompt.
+  const skeleton = ranked.find((r) => r.source === "skeleton");
+  let reserved = skeleton
+    ? Math.min(
+        remainingTokenCount,
+        countTokens(skeleton.snippet.content, helper.modelName) + TOKEN_BUFFER,
+      )
+    : 0;
+
+  for (const item of ranked) {
+    if (remainingTokenCount <= 0) break;
+    let { snippet } = item;
+    const isSkeleton = item === skeleton;
+    const room = () => remainingTokenCount - (isSkeleton ? 0 : reserved);
+    if (isSkeleton) reserved = 0;
+    if (
+      item.source === "importDefinition" ||
+      item.source === "rootPath" ||
+      item.source === "static"
+    ) {
+      if (definitionsKept >= MAX_BASE_SNIPPETS) continue;
+    }
+    const size = countTokens(snippet.content, helper.modelName) + TOKEN_BUFFER;
+    if (size <= room()) {
+      chosen.push(item);
+    } else if (TRIMMABLE.has(item.source)) {
+      // A precise definition that is too long is worth more shortened than not at all.
+      const fitted = fitSnippet(
+        snippet.content,
+        room() - TOKEN_BUFFER,
+        (t) => countTokens(t, helper.modelName),
+        helper.modelName,
+      );
+      if (!fitted) continue;
+      snippet = { ...snippet, content: fitted };
+      item.snippet = snippet;
+      chosen.push(item);
+      remainingTokenCount -=
+        countTokens(fitted, helper.modelName) + TOKEN_BUFFER;
+      if (TRIMMABLE.has(item.source)) definitionsKept++;
+      continue;
+    } else {
+      continue; // does not fit: try the next one
+    }
+    remainingTokenCount -= size;
+    if (TRIMMABLE.has(item.source)) definitionsKept++;
+  }
+
+  const finalSnippets: AutocompleteSnippet[] = chosen.map((c) => c.snippet);
+
+  if (openedEnabled && remainingTokenCount > 0) {
+    const processed = formatOpenedFilesContext(
+      payload.recentlyOpenedFileSnippets,
+      remainingTokenCount,
+      helper,
+      finalSnippets,
+      TOKEN_BUFFER,
+    );
+    const opened: AutocompleteSnippet[] = [];
+    for (const snippet of processed) {
+      if (!isValidSnippet(snippet)) continue;
+      const size =
+        countTokens(snippet.content, helper.modelName) + TOKEN_BUFFER;
+      if (remainingTokenCount >= size) {
+        opened.push(snippet);
+        remainingTokenCount -= size;
+      }
+    }
+    // least relevant first: the prompt ends with the most relevant context, next to the cursor
+    return [
+      ...opened,
+      ...chosen
+        .slice()
+        .reverse()
+        .map((c) => c.snippet),
+    ];
+  }
+
+  return chosen
+    .slice()
+    .reverse()
+    .map((c) => c.snippet);
 };

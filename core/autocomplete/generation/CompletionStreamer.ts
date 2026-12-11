@@ -1,5 +1,6 @@
 import { CompletionOptions, ILLM } from "../..";
 import { StreamTransformPipeline } from "../filtering/streamTransforms/StreamTransformPipeline";
+import { completionScope, fingerprint } from "../util/completionScope";
 import { HelperVars } from "../util/HelperVars";
 
 import { GeneratorReuseManager } from "./GeneratorReuseManager";
@@ -11,6 +12,11 @@ export class CompletionStreamer {
 
   constructor(onError: (err: any) => void) {
     this.generatorReuseManager = new GeneratorReuseManager(onError);
+  }
+
+  /** Stops the running generation (used when the extension shuts down). */
+  cancel() {
+    this.generatorReuseManager.currentGenerator?.cancel();
   }
 
   async *streamCompletionWithFilters(
@@ -28,8 +34,24 @@ export class CompletionStreamer {
       this.generatorReuseManager.currentGenerator?.cancel();
 
     // Try to reuse pending requests if what the user typed matches start of completion
+    // The reuse key is the text of the file before the cursor, not the compiled prompt prefix:
+    // the context header in front of it can change between keystrokes without invalidating a
+    // running generation, while a change of file, model, language, multiline mode or of the code
+    // after the cursor does.
+    const reuseScope = [
+      helper.filepath,
+      completionScope(
+        llm.model,
+        helper.lang.name,
+        multiline,
+        helper.prunedSuffix,
+      ),
+      helper.input.rewrite
+        ? `rw${fingerprint(helper.input.injectDetails ?? "")}`
+        : "",
+    ].join("|");
     const generator = this.generatorReuseManager.getGenerator(
-      prefix,
+      helper.fullPrefix,
       (abortSignal: AbortSignal) => {
         const generator = llm.supportsFim()
           ? llm.streamFim(prefix, suffix, abortSignal, completionOptions)
@@ -52,6 +74,7 @@ export class CompletionStreamer {
           : generator;
       },
       multiline,
+      reuseScope,
     );
 
     // LLM
@@ -60,6 +83,7 @@ export class CompletionStreamer {
         if (token.aborted) {
           return;
         }
+        helper.timings?.firstChunk();
         yield update;
       }
     };

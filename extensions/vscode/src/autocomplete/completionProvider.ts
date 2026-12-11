@@ -80,6 +80,11 @@ export class ContinueCompletionProvider
     this.isNextEditActive = false;
   }
 
+  /** Extension shutdown: stop autocomplete and unload its model (see CompletionProvider). */
+  public shutdown(): Promise<void> {
+    return this.completionProvider.shutdown();
+  }
+
   constructor(
     private readonly configHandler: ConfigHandler,
     private readonly ide: VsCodeIde,
@@ -160,6 +165,8 @@ export class ContinueCompletionProvider
     // 1. Typing (chain doesn't exist)
     // 2. Jumping (chain exists, jump was taken)
     // 3. Accepting (chain exists, jump is not taken)
+
+    const receivedAt = Date.now();
 
     /* START OF CONTEXT GATHERING BOILERPLATE */
 
@@ -297,6 +304,7 @@ export class ContinueCompletionProvider
         isUntitledFile: document.isUntitled,
         recentlyVisitedRanges,
         recentlyEditedRanges,
+        receivedAt,
       };
 
       /* END OF CONTEXT GATHERING BOILERPLATE */
@@ -548,6 +556,12 @@ export class ContinueCompletionProvider
           outcome as NextEditOutcome,
         );
       } else {
+        // The suggestion leaves the extension here; what VS Code does with it afterwards cannot
+        // be observed from a provider.
+        const timings = (outcome as AutocompleteOutcome).timings;
+        if (timings) {
+          timings.returnedMs = Date.now() - receivedAt;
+        }
         this.completionProvider.markDisplayed(
           completionId,
           outcome as AutocompleteOutcome,
@@ -757,6 +771,7 @@ export class ContinueCompletionProvider
             recentlyVisitedRanges: this.recentlyVisitedRanges.getSnippets(),
             recentlyEditedRanges:
               await this.recentlyEditedTracker.getRecentlyEditedRanges(),
+            receivedAt: Date.now(),
           },
           abortController.signal,
           true,

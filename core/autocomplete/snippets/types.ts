@@ -13,6 +13,8 @@ interface BaseAutocompleteSnippet {
 export interface AutocompleteCodeSnippet extends BaseAutocompleteSnippet {
   filepath: string;
   type: AutocompleteSnippetType.Code;
+  /** 0-9: how close to the cursor the symbol this snippet defines is used (definitions only). */
+  relevance?: number;
 }
 
 export interface AutocompleteDiffSnippet extends BaseAutocompleteSnippet {

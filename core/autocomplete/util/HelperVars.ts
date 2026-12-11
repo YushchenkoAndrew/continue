@@ -1,15 +1,13 @@
 import { IDE, TabAutocompleteOptions } from "../..";
 import {
-  countTokens,
-  pruneLinesFromBottom,
-  pruneLinesFromTop,
-} from "../../llm/countTokens";
-import {
   AutocompleteLanguageInfo,
   languageForFilepath,
 } from "../constants/AutocompleteLanguageInfo";
+import { CompletionStrategy, detectStrategy } from "../context/strategy";
 import { constructInitialPrefixSuffix } from "../templating/constructPrefixSuffix";
 
+import { RequestTimings, countTokensTimed } from "./AutocompleteTimings";
+import { pruneLinesFromBottomFast, pruneLinesFromTopFast } from "./prune";
 import { AstPath, getAst, getTreePathAtCursor } from "./ast";
 import { AutocompleteInput } from "./types";
 
@@ -21,7 +19,10 @@ export class HelperVars {
   lang: AutocompleteLanguageInfo;
   treePath: AstPath | undefined;
   workspaceUris: string[] = [];
+  /** Stage timings of this request (set by the provider). */
+  timings?: RequestTimings;
 
+  private _strategy: { value: CompletionStrategy | undefined } | undefined;
   private _fileContents: string | undefined;
   private _fileLines: string[] | undefined;
   private _fullPrefix: string | undefined;
@@ -90,7 +91,7 @@ export class HelperVars {
     // Construct basic prefix
     const maxPrefixTokens =
       this.options.maxPromptTokens * this.options.prefixPercentage;
-    const prunedPrefix = pruneLinesFromTop(
+    const prunedPrefix = pruneLinesFromTopFast(
       this.fullPrefix,
       maxPrefixTokens,
       this.modelName,
@@ -98,10 +99,11 @@ export class HelperVars {
 
     // Construct suffix
     const maxSuffixTokens = Math.min(
-      this.options.maxPromptTokens - countTokens(prunedPrefix, this.modelName),
+      this.options.maxPromptTokens -
+        countTokensTimed(prunedPrefix, this.modelName),
       this.options.maxSuffixPercentage * this.options.maxPromptTokens,
     );
-    const prunedSuffix = pruneLinesFromBottom(
+    const prunedSuffix = pruneLinesFromBottomFast(
       this.fullSuffix,
       maxSuffixTokens,
       this.modelName,
@@ -146,6 +148,25 @@ export class HelperVars {
   }
 
   // Fast access
+  /** What is being typed at the cursor (see context/strategy.ts); undefined = generic. */
+  get strategy(): CompletionStrategy | undefined {
+    if (!this._strategy) {
+      const prefix = this.fullPrefix;
+      const suffix = this.fullSuffix;
+      const lineStart = prefix.lastIndexOf("\n") + 1;
+      const lineEnd = suffix.indexOf("\n");
+      this._strategy = {
+        value: detectStrategy(
+          this.filepath,
+          prefix.slice(lineStart),
+          lineEnd < 0 ? suffix : suffix.slice(0, lineEnd),
+          this.fileContents,
+        ),
+      };
+    }
+    return this._strategy.value;
+  }
+
   get filepath() {
     return this.input.filepath;
   }

@@ -89,14 +89,15 @@ export class AutocompleteLruCache {
    * 4. Updates the entry's timestamp (LRU tracking)
    *
    * @param prefix - The prefix to search for
+   * @param scope - Entries only match when stored with the same scope
    * @returns The completion string with prefix removed, or undefined if no match
    */
-  async get(prefix: string): Promise<string | undefined> {
-    const truncatedPrefix = truncateSqliteLikePattern(prefix);
+  async get(prefix: string, scope = ""): Promise<string | undefined> {
+    const query = AutocompleteLruCache.keyFor(prefix, scope);
     let bestMatch: { key: string; entry: CacheEntry } | null = null;
 
     for (const [key, entry] of this.cache.entries()) {
-      if (truncatedPrefix.startsWith(key)) {
+      if (query.startsWith(key)) {
         if (!bestMatch || key.length > bestMatch.key.length) {
           bestMatch = { key, entry };
         }
@@ -105,19 +106,25 @@ export class AutocompleteLruCache {
 
     if (
       bestMatch &&
-      bestMatch.entry.value.startsWith(
-        truncatedPrefix.slice(bestMatch.key.length),
-      )
+      bestMatch.entry.value.startsWith(query.slice(bestMatch.key.length))
     ) {
       bestMatch.entry.timestamp = Date.now();
       this.dirty.add(bestMatch.key);
 
-      return bestMatch.entry.value.slice(
-        truncatedPrefix.length - bestMatch.key.length,
-      );
+      return bestMatch.entry.value.slice(query.length - bestMatch.key.length);
     }
 
     return undefined;
+  }
+
+  /**
+   * The stored key: the scope (what must be identical for an entry to apply: model, language,
+   * suffix, ...) in front of the prefix. Only the prefix is truncated (to its tail, for SQLite
+   * pattern safety), so a long prefix can never cut the scope off.
+   */
+  private static keyFor(prefix: string, scope: string): string {
+    const tail = truncateSqliteLikePattern(prefix);
+    return scope ? `${scope}\u0000${tail}` : tail;
   }
 
   /**
@@ -131,10 +138,11 @@ export class AutocompleteLruCache {
    *
    * @param prefix - The prefix key
    * @param completion - The completion value to cache
+   * @param scope - See get(); an entry is only found again with the same scope
    */
-  async put(prefix: string, completion: string) {
+  async put(prefix: string, completion: string, scope = "") {
     const release = await this.mutex.acquire();
-    const truncatedPrefix = truncateSqliteLikePattern(prefix);
+    const truncatedPrefix = AutocompleteLruCache.keyFor(prefix, scope);
 
     try {
       const now = Date.now();
