@@ -584,6 +584,8 @@ export interface ChatHistoryItem {
   reasoning?: Reasoning;
   appliedRules?: RuleMetadata[];
   conversationSummary?: string;
+  /** Saved result of the council that ran for this user message (opaque to core). */
+  council?: unknown;
 }
 
 export interface LLMFullCompletionOptions extends BaseCompletionOptions {
@@ -818,6 +820,8 @@ export interface Problem {
   filepath: string;
   range: Range;
   message: string;
+  /** Absent when the IDE does not report it. */
+  severity?: "error" | "warning" | "information" | "hint";
 }
 
 export interface Thread {

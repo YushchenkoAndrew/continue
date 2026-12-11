@@ -5,7 +5,15 @@ import { getRuleId } from "core/llm/rules/getSystemMessageWithRules";
 import { ToCoreProtocol } from "core/protocol";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "core/tools/builtIn";
 import { LoopGuard } from "core/util/repetitionDetector";
+import {
+  consumeRecoveryNote,
+  peekRecoveryNote,
+  runtimeOutsideNotes,
+  runtimeStepStarted,
+  runtimeTurnEnded,
+} from "../../util/agentRuntime";
 import { shouldCompact } from "../../util/autoCompaction";
+import { checkOutsideChanges } from "../../util/contextRefresh";
 import { selectActiveTools } from "../selectors/selectActiveTools";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
@@ -23,7 +31,7 @@ import {
   setToolGenerated,
   streamUpdate,
 } from "../slices/sessionSlice";
-import { ThunkApiType } from "../store";
+import { RootState, ThunkApiType } from "../store";
 import { constructMessages } from "../util/constructMessages";
 import {
   executionNotes,
@@ -43,7 +51,9 @@ import {
 } from "../selectors/selectToolCalls";
 import { getBaseSystemMessage } from "../util/getBaseSystemMessage";
 import { autoCompact } from "./autoCompact";
-import { selectCouncilNote } from "./council";
+import { selectStubbedToolOutputs } from "../util/supersededReads";
+import { appendTailNote } from "../util/tailNote";
+import { lastUserMessageId, selectCouncilNote } from "./council";
 import { callToolById } from "./callToolById";
 import { evaluateToolPolicies } from "./evaluateToolPolicies";
 import { preprocessToolCalls } from "./preprocessToolCallArgs";
@@ -115,6 +125,29 @@ async function getMemoryHint(
   }
 }
 
+// The hint can only change when the agent itself saves memory; computing it once per user
+// message keeps it out of the per-step work (two IPC calls) and the system message stable.
+let turnHint: { key: string; hint: string } | undefined;
+
+async function getTurnMemoryHint(
+  sessionId: string,
+  history: RootState["session"]["history"],
+  ide: IDE,
+  activeTools: { function: { name: string } }[],
+): Promise<string> {
+  const names = new Set(activeTools.map((t) => t.function.name));
+  const key = [
+    sessionId,
+    lastUserMessageId(history),
+    names.has(BuiltInToolNames.GetProjectMemory),
+    names.has(BuiltInToolNames.GetTaskState),
+  ].join("|");
+  if (turnHint?.key !== key) {
+    turnHint = { key, hint: await getMemoryHint(ide, activeTools) };
+  }
+  return turnHint.hint;
+}
+
 const LOOP_RETRY_NOTE =
   "\n\nYour previous attempt got stuck repeating itself. Do not re-analyse. Take the single most useful next action now: call a tool, or give a short answer.";
 
@@ -135,7 +168,7 @@ export const streamNormalInput = createAsyncThunk<
     depth?: number;
     /** 0 = normal; 1 = retrying after a detected generation loop */
     loopRetry?: number;
-    /** System-prompt note for a retry after a turn that stopped short of the work */
+    /** Note for a retry after a turn that stopped short of the work (added to the end of the request) */
     executionNote?: string;
   },
   ThunkApiType
@@ -155,6 +188,15 @@ export const streamNormalInput = createAsyncThunk<
 
     if (!selectedChatModel) {
       throw new Error("No chat model selected");
+    }
+
+    // Agent Runtime State: a step is starting (also folds the tool results of the last step)
+    runtimeStepStarted(state.session.id, state.session.history);
+    // Context refresh: files the agent read may have changed under it (user, formatter, tools)
+    let outsideNote = "";
+    if (state.session.mode === "agent") {
+      await checkOutsideChanges(extra.ideMessenger.ide, state.session.id);
+      outsideNote = runtimeOutsideNotes(state.session.id);
     }
 
     // Get tools and apply model-level overrides (disabled, description, etc.)
@@ -204,17 +246,30 @@ export const streamNormalInput = createAsyncThunk<
       };
     }
 
-    // Construct messages (excluding system message)
+    // The system message stays identical across the steps of a turn, so llama.cpp can keep the
+    // processed prompt prefix. Notes that change per step go to the end of the request instead.
     const baseSystemMessage =
       getBaseSystemMessage(state.session.mode, selectedChatModel, activeTools) +
       (state.session.mode === "agent"
-        ? await getMemoryHint(extra.ideMessenger.ide, activeTools)
+        ? await getTurnMemoryHint(
+            state.session.id,
+            state.session.history,
+            extra.ideMessenger.ide,
+            activeTools,
+          )
         : "") +
+      (state.session.mode === "agent" ? selectCouncilNote(state) : "");
+
+    const tailNote =
       (state.session.mode === "agent"
         ? executionNotes(state.session.history)
         : "") +
+      // after an interrupted or failed task: what is known about it, once (see runtimeState)
+      (state.session.mode === "agent" && peekRecoveryNote(state.session.id)
+        ? `\n\n${peekRecoveryNote(state.session.id)}`
+        : "") +
+      (outsideNote ? `\n\n${outsideNote}` : "") +
       (loopRetry > 0 ? LOOP_RETRY_NOTE : "") +
-      (state.session.mode === "agent" ? selectCouncilNote(state) : "") +
       (executionNote ?? "");
 
     const systemMessage = systemToolsFramework
@@ -230,13 +285,23 @@ export const streamNormalInput = createAsyncThunk<
       return { ...item, message: messageWithoutId };
     });
 
-    const { messages, appliedRules, appliedRuleIndex } = constructMessages(
+    const {
+      messages: constructedMessages,
+      appliedRules,
+      appliedRuleIndex,
+    } = constructMessages(
       withoutMessageIds,
       systemMessage,
       state.config.config.rules,
       state.ui.ruleSettings,
       systemToolsFramework,
+      selectStubbedToolOutputs(
+        state.session.id,
+        state.session.history,
+        selectedChatModel.contextLength ?? 8192,
+      ),
     );
+    const messages = appendTailNote(constructedMessages, tailNote);
 
     // TODO parallel tool calls will cause issues with this
     // because there will be multiple tool messages, so which one should have applied rules?
@@ -282,6 +347,9 @@ export const streamNormalInput = createAsyncThunk<
         return;
       }
     }
+
+    // the recovery note is part of the request that is about to be sent
+    consumeRecoveryNote(state.session.id);
 
     const start = Date.now();
     const streamAborter = state.session.streamAborter;
@@ -523,6 +591,7 @@ export const streamNormalInput = createAsyncThunk<
         }
       }
       dispatch(setInactive());
+      runtimeTurnEnded(state1.session.id, getState().session.history, "idle");
     } else if (needsApprovalPolicies.length > 0) {
       const builtInReadonlyAutoApproved = autoApprovedPolicies.filter(
         ({ toolCallState }) =>
@@ -551,6 +620,11 @@ export const streamNormalInput = createAsyncThunk<
       }
 
       dispatch(setInactive());
+      runtimeTurnEnded(
+        state1.session.id,
+        getState().session.history,
+        "approval",
+      );
     } else {
       // auto stream cases increase thunk depth by 1 for debugging
       const state4 = getState();

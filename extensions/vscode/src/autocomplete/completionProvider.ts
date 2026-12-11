@@ -20,6 +20,7 @@ import { NextEditProvider } from "core/nextEdit/NextEditProvider";
 import { NextEditOutcome } from "core/nextEdit/types";
 import { JumpManager } from "../activation/JumpManager";
 import { NextEditWindowManager } from "../activation/NextEditWindowManager";
+import { DraftRewrite, draftHint, type Draft } from "./draftRewrite";
 import { GhostTextAcceptanceTracker } from "./GhostTextAcceptanceTracker";
 import { getDefinitionsFromLsp } from "./lsp";
 import { RecentlyEditedTracker } from "./recentlyEdited";
@@ -182,6 +183,14 @@ export class ContinueCompletionProvider
     // Don't autocomplete with multi-cursor
     if (editor && editor.selections.length > 1) {
       return null;
+    }
+
+    // "Rewrite with autocomplete": an explicit trigger armed by that command
+    if (context.triggerKind === vscode.InlineCompletionTriggerKind.Invoke) {
+      const draft = DraftRewrite.take(document);
+      if (draft) {
+        return this.provideRewrite(editor, document, draft, token);
+      }
     }
 
     const selectedCompletionInfo = context.selectedCompletionInfo;
@@ -707,6 +716,81 @@ export class ContinueCompletionProvider
     }
 
     /* END OF RENDERING BLOCK */
+  }
+
+  /**
+   * Suggests code that replaces `draft`. The model sees the file with the draft cut
+   * out (a blank line where it was), plus the draft itself as a hint, so it fills the
+   * gap instead of continuing after the draft. The suggestion is shown after the
+   * draft's last line; accepting it also deletes the draft (see DraftRewrite).
+   */
+  private async provideRewrite(
+    editor: vscode.TextEditor,
+    document: vscode.TextDocument,
+    draft: Draft,
+    token: vscode.CancellationToken,
+  ): Promise<vscode.InlineCompletionItem[] | null> {
+    const abortController = new AbortController();
+    token.onCancellationRequested(() => abortController.abort());
+    const completionId = uuidv4();
+
+    try {
+      setupStatusBar(undefined, true);
+
+      const lines = document.getText().split("\n");
+      const withoutDraft = [
+        ...lines.slice(0, draft.startLine),
+        "",
+        ...lines.slice(draft.endLine + 1),
+      ].join("\n");
+
+      const outcome =
+        await this.completionProvider.provideInlineCompletionItems(
+          {
+            completionId,
+            filepath: document.uri.toString(),
+            pos: { line: draft.startLine, character: 0 },
+            manuallyPassFileContents: withoutDraft,
+            injectDetails: draftHint(draft),
+            rewrite: true,
+            isUntitledFile: document.isUntitled,
+            recentlyVisitedRanges: this.recentlyVisitedRanges.getSnippets(),
+            recentlyEditedRanges:
+              await this.recentlyEditedTracker.getRecentlyEditedRanges(),
+          },
+          abortController.signal,
+          true,
+        );
+
+      const completion = outcome?.completion?.replace(/^\n+/, "");
+      if (
+        !outcome ||
+        !completion?.trim() ||
+        abortController.signal.aborted ||
+        token.isCancellationRequested
+      ) {
+        return null;
+      }
+
+      this.completionProvider.markDisplayed(completionId, outcome);
+      this._lastShownCompletion = outcome;
+
+      // shown on the line after the draft; the cursor is at the end of its last line
+      const end = document.lineAt(draft.endLine).range.end;
+      const item = new vscode.InlineCompletionItem(
+        "\n" + completion,
+        new vscode.Range(end, end),
+        {
+          title: "Log Autocomplete Outcome",
+          command: "continue.logAutocompleteOutcome",
+          arguments: [completionId, this.completionProvider],
+        },
+      );
+      DraftRewrite.show(editor, draft, completionId);
+      return [item];
+    } finally {
+      stopStatusBarLoading();
+    }
   }
 
   willDisplay(

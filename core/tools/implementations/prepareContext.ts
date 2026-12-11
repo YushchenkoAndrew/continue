@@ -11,6 +11,26 @@ import {
   toRelative,
 } from "../projectIndex/projectIndex";
 import { readBudgetChars } from "./readBudget";
+import {
+  CHANGE_ROLES,
+  ContextGroup,
+  inferRole,
+  renderContextFileLine,
+  renderContextGroups,
+} from "../../util/contextMap";
+
+interface Cand {
+  score: number;
+  why: string[];
+  group: ContextGroup;
+  range?: string;
+  snip?: string;
+}
+const GROUP_RANK: Record<ContextGroup, number> = {
+  change: 0,
+  related: 1,
+  similar: 2,
+};
 
 const DOC_FILES =
   /^(README|CONTRIBUTING|ARCHITECTURE|CLAUDE|AGENTS|CONVENTIONS)(\.[a-z]+)?$|^docs\/[^/]+\.md$/i;
@@ -181,32 +201,143 @@ export const prepareContextImpl: ToolImpl = async (args, extras) => {
   ).map(String);
   const identifiers = [...new Set([...explicitSymbols, ...terms.identifiers])];
 
-  // 1. files: explicit + mentioned in task + semantic
+  // 1. Discovery: files named in the task, semantic hits, same-name siblings, import neighbours
+  //    and name matches, scored and grouped. Deterministic apart from the embedding query.
+  const fileSet = new Set(index.files);
   const mentioned = terms.paths
     .map((p) => toRelative(index, p))
     .map((p) => index.files.find((f) => f === p || f.endsWith("/" + p)))
     .filter((f): f is string => !!f);
-  const focus = [...new Set([...given, ...mentioned])]
-    .filter((f) => index.files.includes(f))
-    .slice(0, 4);
+  const explicit = [...new Set([...given, ...mentioned])].filter((f) =>
+    fileSet.has(f),
+  );
   const hits = await semantic(semanticQuery(task, terms), extras, index);
 
-  out.push("Relevant files:");
-  const seen = new Set<string>();
-  for (const f of focus) {
-    seen.add(f);
-    out.push(`  ${f}  — ${given.includes(f) ? "given" : "named in task"}`);
-  }
+  const cands = new Map<string, Cand>();
+  const add = (
+    path: string,
+    score: number,
+    why: string,
+    group: ContextGroup,
+    extra?: { range?: string; snip?: string },
+  ) => {
+    // tests have their own section below, unless the task named one
+    if (!fileSet.has(path) || (inferRole(path) === "test" && score < 100))
+      return;
+    const c = cands.get(path);
+    if (!c) {
+      cands.set(path, { score, why: [why], group, ...extra });
+      return;
+    }
+    c.score = Math.max(c.score, score);
+    if (GROUP_RANK[group] < GROUP_RANK[c.group]) c.group = group;
+    if (!c.why.includes(why)) c.why.push(why);
+    if (!c.range && extra?.range) Object.assign(c, extra);
+  };
+  const base = (p: string) => p.split("/").pop() ?? p;
+  const stemOf = (p: string) => base(p).split(".")[0];
+
+  for (const f of explicit)
+    add(f, 100, given.includes(f) ? "given" : "named in task", "change");
+  hits.forEach((h, i) =>
+    add(h.path, 60 - i * 4, h.why, "change", { range: h.range, snip: h.snip }),
+  );
+
+  // files that get their outline and imports read: the named ones, then the best semantic hits
+  const focus = [...explicit];
   for (const h of hits) {
-    const key = `${h.path}${h.range}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(
-      `  ${h.path}${h.range ? `:${h.range}` : ""}  — ${h.why}: ${h.snip}`,
-    );
+    if (focus.length >= 4) break;
+    if (
+      fileSet.has(h.path) &&
+      !focus.includes(h.path) &&
+      inferRole(h.path) !== "test"
+    )
+      focus.push(h.path);
   }
-  if (out.length === 1)
-    out.push("  (none found; try codebase or grep_search with specific terms)");
+  focus.splice(4);
+
+  // same file-name stem (supplier-events.controller.ts <-> supplier-events.service.ts, ...dto.ts)
+  for (const f of focus) {
+    const stem = stemOf(f);
+    if (stem.length < 3) continue;
+    const dir = f.slice(0, f.lastIndexOf("/") + 1);
+    index.sourceFiles
+      .filter((p) => p !== f && stemOf(p) === stem && inferRole(p) !== "test")
+      .slice(0, 6)
+      .forEach((p) =>
+        add(
+          p,
+          p.startsWith(dir) ? 50 : 45,
+          `same name as ${base(f)}`,
+          CHANGE_ROLES.has(inferRole(p)) ? "change" : "related",
+        ),
+      );
+  }
+  // import neighbours of the focus files (verified from import statements)
+  for (const f of focus) {
+    (index.importsOf.get(f) ?? [])
+      .slice(0, 6)
+      .forEach((e) => add(e.to, 35, `imported by ${base(f)}`, "related"));
+    (index.importedBy.get(f) ?? [])
+      .slice(0, 5)
+      .forEach((e) => add(e.from, 30, `imports ${base(f)}`, "related"));
+  }
+  // existing code for similar functionality: file names containing a distinctive task word
+  const words = [
+    ...new Set(task.toLowerCase().match(/[a-z][a-z0-9]{4,}/g) ?? []),
+  ]
+    .filter((w) => !STOP.has(w))
+    .slice(0, 8);
+  for (const w of words) {
+    const named = index.sourceFiles.filter(
+      (p) => base(p).toLowerCase().includes(w) && inferRole(p) !== "test",
+    );
+    if (named.length === 0 || named.length > 12) continue; // a word that names everything names nothing
+    named
+      .slice(0, 4)
+      .forEach((p) =>
+        add(
+          p,
+          40,
+          `name matches "${w}"`,
+          focus.length === 0 ? "change" : "similar",
+        ),
+      );
+  }
+
+  const groups: Record<ContextGroup, string[]> = {
+    change: [],
+    related: [],
+    similar: [],
+  };
+  const caps: Record<ContextGroup, number> = {
+    change: 8,
+    related: 6,
+    similar: 5,
+  };
+  [...cands.entries()]
+    .sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]))
+    .forEach(([path, c]) => {
+      if (groups[c.group].length >= caps[c.group]) return;
+      groups[c.group].push(
+        renderContextFileLine(
+          {
+            path,
+            role: inferRole(path),
+            group: c.group,
+            why: c.why.join("; "),
+          },
+          { range: c.range, snip: c.snip },
+        ),
+      );
+    });
+  const sections = renderContextGroups(groups);
+  if (sections.length === 0)
+    out.push(
+      "Relevant files:",
+      "  (none found; try codebase or grep_search with specific terms)",
+    );
+  else out.push(...sections);
 
   // 2. per-file outline + dependencies
   const deps: string[] = [];

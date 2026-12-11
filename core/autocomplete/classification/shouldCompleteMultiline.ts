@@ -14,6 +14,10 @@ function shouldCompleteMultilineBasedOnLanguage(
 }
 
 export function shouldCompleteMultiline(helper: HelperVars) {
+  if (helper.input.rewrite) {
+    return true;
+  }
+
   switch (helper.options.multilineCompletions) {
     case "always":
       return true;

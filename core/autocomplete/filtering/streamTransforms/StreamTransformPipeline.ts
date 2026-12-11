@@ -72,7 +72,10 @@ export class StreamTransformPipeline {
       fullStop,
     );
 
-    const timeoutValue = helper.options.modelTimeout;
+    // a rewrite is only useful whole, so it is not cut at the speed timeout
+    const timeoutValue = helper.input.rewrite
+      ? 120_000
+      : helper.options.modelTimeout;
 
     lineGenerator = showWhateverWeHaveAtXMs(lineGenerator, timeoutValue!);
 

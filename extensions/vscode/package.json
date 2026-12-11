@@ -231,6 +231,11 @@
         "category": "Continue"
       },
       {
+        "command": "continue.rewriteWithAutocomplete",
+        "title": "Continue: Rewrite Code with Autocomplete",
+        "category": "Continue"
+      },
+      {
         "command": "continue.selectFilesAsContext",
         "category": "Continue",
         "title": "Select Files as Context",
@@ -456,6 +461,11 @@
         "mac": "cmd+k cmd+a",
         "key": "ctrl+k ctrl+a",
         "when": "!terminalFocus"
+      },
+      {
+        "command": "continue.dismissDraftRewrite",
+        "key": "escape",
+        "when": "editorTextFocus && inlineSuggestionVisible && continue.draftRewriteVisible"
       },
       {
         "command": "continue.forceAutocomplete",

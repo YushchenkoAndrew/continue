@@ -653,6 +653,9 @@ class VsCodeIde implements IDE {
           end: { line: d.range.end.line, character: d.range.end.character },
         },
         message: d.message,
+        severity: (["error", "warning", "information", "hint"] as const)[
+          d.severity
+        ],
       };
     });
   }

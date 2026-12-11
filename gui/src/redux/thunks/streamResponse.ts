@@ -4,15 +4,23 @@ import { InputModifiers } from "core";
 
 import { v4 as uuidv4 } from "uuid";
 import { resolveEditorContent } from "../../components/mainInput/TipTapEditor/utils/resolveEditorContent";
+import { BuiltInToolNames } from "core/tools/builtIn";
 import { renderChatMessage } from "core/util/messageContent";
+import {
+  prepareTaskContext,
+  shouldPrepareContext,
+} from "../../util/taskContext";
+import { selectActiveTools } from "../selectors/selectActiveTools";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
   resetNextCodeBlockToApplyIndex,
   setActive,
+  setIsGatheringContext,
   submitEditorAndInitAtIndex,
   updateHistoryItemAtIndex,
 } from "../slices/sessionSlice";
 import { ThunkApiType } from "../store";
+import { councilSnapshot } from "../slices/councilSlice";
 import { runCouncilThunk } from "./council";
 import { streamNormalInput } from "./streamNormalInput";
 import { streamThunkWrapper } from "./streamThunkWrapper";
@@ -72,6 +80,31 @@ export const streamResponseThunk = createAsyncThunk<
         ];
         void dispatch(updateFileSymbolsFromFiles(filesForSymbols));
 
+        // Smarter context preparation: find the files, roles and dependencies the task is about
+        // before the model starts, deterministically and without a chat-model call.
+        const taskText = renderChatMessage({ role: "user", content });
+        if (
+          !legacyCommandWithInput &&
+          shouldPrepareContext({
+            text: taskText,
+            mode: getState().session.mode,
+            toolAvailable: selectActiveTools(getState()).some(
+              (t) => t.function.name === BuiltInToolNames.PrepareContext,
+            ),
+          })
+        ) {
+          dispatch(setIsGatheringContext(true));
+          try {
+            const prepared = await prepareTaskContext(
+              extra.ideMessenger,
+              taskText,
+            );
+            if (prepared) selectedContextItems.push(prepared);
+          } finally {
+            dispatch(setIsGatheringContext(false));
+          }
+        }
+
         const messageId = uuidv4();
         dispatch(
           updateHistoryItemAtIndex({
@@ -113,6 +146,17 @@ export const streamResponseThunk = createAsyncThunk<
               if (council.outcome === "cancelled") return;
             } catch (e) {
               console.error("Council failed, continuing without it", e);
+            } finally {
+              // keep the run with its message: it survives reloads and later runs
+              const saved = councilSnapshot(getState().council.run);
+              if (saved?.turnKey === messageId) {
+                dispatch(
+                  updateHistoryItemAtIndex({
+                    index: inputIndex,
+                    updates: { council: saved },
+                  }),
+                );
+              }
             }
           }
         }

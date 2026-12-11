@@ -12,8 +12,19 @@ import {
   trailingIdentical,
 } from "core/util/repetitionDetector";
 
+import { peekRuntime, runtimeToolEvent } from "../../util/agentRuntime";
+import { contextCovers, uncertainRepeatRefusal } from "core/util/runtimeState";
 import { callClientTool } from "../../util/clientTools/callClientTool";
-import { staleFileRefusal } from "../../util/staleFileGuard";
+import {
+  recordFailedEdit,
+  repeatedFailedEditRefusal,
+} from "../../util/failedEditGuard";
+import {
+  overlapRefusal,
+  survivesEarlierEdit,
+  waitForEarlierEdits,
+} from "../../util/editCoordinator";
+import { adoptCurrentFile, staleFileRefusal } from "../../util/staleFileGuard";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
   acceptToolCall,
@@ -99,6 +110,8 @@ export const callToolById = createAsyncThunk<
       toolCallId,
     }),
   );
+  // Agent Runtime State: this operation is now running (and a task waiting for approval is not)
+  runtimeToolEvent(state.session.id, getState().session.history);
 
   let output: ContextItem[] | undefined = undefined;
   let mcpUiState: McpUiState | undefined = undefined;
@@ -110,7 +123,22 @@ export const callToolById = createAsyncThunk<
   // Are caught and passed in output as context items
   // Errors that occur outside specifically calling the tool
   // Should not be caught here - should be handled as normal stream errors
+  // Edits of one step to the same file: refuse a conflicting one, run the others one after the
+  // other, each against the file the previous one left (see editCoordinator).
+  const toolName = toolCallState.toolCall.function.name;
+  let waitedEarlier = false;
+  const overlap = overlapRefusal(getState().session.history, toolCallId);
+  if (!overlap) {
+    const wait = await waitForEarlierEdits(
+      () => getState().session.history,
+      toolCallId,
+    );
+    if (wait === "stopped") return; // stopped or rejected while waiting: nothing to run
+    waitedEarlier = wait === "waited";
+  }
+
   const refusal =
+    overlap ??
     verificationRefusal(
       state.session.history,
       toolCallState.toolCall.function.name,
@@ -122,12 +150,57 @@ export const callToolById = createAsyncThunk<
       toolCallState.toolCall.function.name,
       toolCallState.parsedArgs,
     ) ??
-    (await staleFileRefusal(
+    (await repeatedFailedEditRefusal(
       extra.ideMessenger.ide,
       state.session.id,
+      state.session.history,
+      toolCallId,
       toolCallState.toolCall.function.name,
       toolCallState.parsedArgs,
-    ));
+    )) ??
+    (await (async () => {
+      if (waitedEarlier && survivesEarlierEdit(toolName)) {
+        // anchored on exact text: still valid if the text is still there, which the edit checks
+        await adoptCurrentFile(
+          extra.ideMessenger.ide,
+          state.session.id,
+          toolCallState.parsedArgs,
+        );
+        return undefined;
+      }
+      const stale = await staleFileRefusal(
+        extra.ideMessenger.ide,
+        state.session.id,
+        toolName,
+        toolCallState.parsedArgs,
+      );
+      return stale && waitedEarlier
+        ? `An earlier edit to this file in the same step was applied first, so line numbers and text moved. ${stale}`
+        : stale;
+    })()) ??
+    (() => {
+      const rt = peekRuntime(state.session.id);
+      // context for this task was already prepared: do not discover the same things again
+      if (
+        rt &&
+        toolCallState.toolCall.function.name ===
+          BuiltInToolNames.PrepareContext &&
+        contextCovers(
+          rt,
+          ([] as string[]).concat(toolCallState.parsedArgs?.files ?? []),
+        )
+      ) {
+        return "Context for this task was already prepared: see the task context at the start of the request and the working set in AGENT STATE. Do not repeat the discovery; use file_outline or read_symbol on the files you will change, or pass new files you need.";
+      }
+      return rt
+        ? uncertainRepeatRefusal(
+            rt,
+            toolCallId,
+            toolCallState.toolCall.function.name,
+            toolCallState.parsedArgs,
+          )
+        : undefined;
+    })();
   if (refusal) {
     error = new ContinueError(ContinueErrorReason.Unspecified, refusal);
     streamResponse = true;
@@ -167,6 +240,17 @@ export const callToolById = createAsyncThunk<
         : undefined;
     }
     streamResponse = true;
+  }
+
+  if (error && !refusal) {
+    // A failure of the edit itself (not one of our refusals): remember it, see failedEditGuard.
+    await recordFailedEdit(
+      extra.ideMessenger.ide,
+      state.session.id,
+      toolCallId,
+      toolCallState.toolCall.function.name,
+      toolCallState.parsedArgs,
+    );
   }
 
   if (error) {

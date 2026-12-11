@@ -1,4 +1,5 @@
 import { fetchwithRequestOptions } from "@continuedev/fetch";
+import { affectedImporters } from "./tools/projectIndex/affected";
 import { checkToolConfig } from "./config/toolConfigCheck";
 import * as URI from "uri-js";
 import { v4 as uuidv4 } from "uuid";
@@ -320,6 +321,18 @@ export class Core {
 
     on("history/save", (msg) => {
       historyManager.save(msg.data);
+    });
+
+    on("history/saveRuntime", (msg) => {
+      historyManager.saveRuntime(msg.data.sessionId, msg.data.state);
+    });
+
+    on("history/loadRuntime", (msg) => {
+      return historyManager.loadRuntime(msg.data.sessionId);
+    });
+
+    on("context/affected", async (msg) => {
+      return affectedImporters(this.ide, msg.data.path, msg.data.symbols);
     });
 
     on("history/share", async (msg) => {
@@ -652,6 +665,7 @@ export class Core {
           index: msg.data.index,
           historyManager,
           currentModel,
+          agentState: msg.data.agentState,
         });
         return undefined;
       } catch (error) {

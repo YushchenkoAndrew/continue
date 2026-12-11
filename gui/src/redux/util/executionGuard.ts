@@ -22,7 +22,7 @@ const IMPLEMENT_VERB =
 // Questions and review requests that ask for an answer, not for a change.
 const ANALYSIS_LEAD =
   /^\s*(what|why|how\s+(does|do|is|are|can|would|should)|where|which|who|when|explain|describe|summari[sz]e|review|analy[sz]e|list|tell me|show me|is there|are there|does|do you)\b/i;
-const CONTINUE_LEAD =
+export const CONTINUE_LEAD =
   /^\s*(continue|resume|keep going|go on|finish( it| this)?)\b/i;
 
 const EXPLORE_READS_COMPLEX = 6;

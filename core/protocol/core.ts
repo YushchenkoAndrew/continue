@@ -14,6 +14,7 @@ import {
 import { ProfileDescription } from "../config/ProfileLifecycleManager";
 import { SharedConfigSchema } from "../config/sharedConfig";
 import { GlobalContextModelSelections } from "../util/GlobalContext";
+import type { RuntimeState } from "../util/runtimeState";
 
 import {
   BaseSessionMetadata,
@@ -72,6 +73,12 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "history/delete": [{ id: string }, void];
   "history/load": [{ id: string }, Session];
   "history/save": [Session, void];
+  "history/saveRuntime": [{ sessionId: string; state: RuntimeState }, void];
+  "history/loadRuntime": [{ sessionId: string }, RuntimeState | undefined];
+  "context/affected": [
+    { path: string; symbols: string[] },
+    { affected: string[]; importers: number },
+  ];
   "history/share": [{ id: string; outputDir?: string }, void];
   "history/clear": [undefined, void];
   "devdata/log": [DevDataLogEvent, void];
@@ -259,6 +266,8 @@ export type ToCoreFromIdeOrWebviewProtocol = {
     {
       index: number;
       sessionId: string;
+      /** Rendered Agent Runtime State block (see core/util/runtimeState.ts). */
+      agentState?: string;
     },
     string | undefined,
   ];

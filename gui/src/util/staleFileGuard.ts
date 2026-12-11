@@ -2,6 +2,7 @@ import type { IDE } from "core";
 import { validateSearchAndReplaceFilepath } from "core/edit/searchAndReplace/validateArgs";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { formatNumberedLines } from "core/tools/implementations/readBudget";
+import { runtimeFileChangedOutside, runtimeFileSeen } from "./agentRuntime";
 
 /**
  * Remembers what the model last read or wrote of each file, so an edit can be
@@ -64,6 +65,27 @@ async function resolve(
   }
 }
 
+/** The file URI for a path or URI the model or the IDE gave, or undefined when it does not exist. */
+export function resolveFileUri(
+  ide: IDE,
+  filepath: unknown,
+): Promise<string | undefined> {
+  return resolve(ide, filepath);
+}
+
+/** Fingerprint of a file's current content, or undefined when it cannot be read. */
+export async function fileFingerprint(
+  ide: IDE,
+  filepath: unknown,
+): Promise<string | undefined> {
+  try {
+    const uri = await resolve(ide, filepath);
+    return uri ? fingerprint(await ide.readFile(uri)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Call after a tool finished successfully. Records what the model now knows:
  * for a new file the exact text it wrote (so a later format-on-save counts as a
@@ -84,9 +106,39 @@ export async function recordFileKnowledge(
       isCreate && typeof args?.contents === "string"
         ? args.contents
         : await ide.readFile(uri);
-    remember(`${sessionId}|${uri}`, fingerprint(text));
+    const fp = fingerprint(text);
+    remember(`${sessionId}|${uri}`, fp);
+    let mtime: number | undefined;
+    try {
+      mtime = (await ide.getFileStats([uri]))[uri]?.lastModified;
+    } catch {
+      /* the outside-change check just has nothing to compare */
+    }
+    runtimeFileSeen(sessionId, String(args?.filepath), fp, {
+      read: READS.has(toolName),
+      modified: isCreate || GUARDED.has(toolName),
+      mtime,
+    });
   } catch {
     // best effort: never break a tool call over bookkeeping
+  }
+}
+
+/**
+ * An edit that waited for an earlier edit to the same file is about to run against the file as it
+ * is now. That is the file the earlier edit left, so it is what the model can be taken to know.
+ */
+export async function adoptCurrentFile(
+  ide: IDE,
+  sessionId: string,
+  args: Record<string, unknown> | undefined,
+): Promise<void> {
+  try {
+    const uri = await resolve(ide, args?.filepath);
+    if (!uri) return;
+    remember(`${sessionId}|${uri}`, fingerprint(await ide.readFile(uri)));
+  } catch {
+    /* the guard simply stays as it was */
   }
 }
 
@@ -110,9 +162,11 @@ export async function staleFileRefusal(
     if (known === undefined) return undefined; // never saw it here: nothing to compare
 
     const current = await ide.readFile(uri);
-    if (fingerprint(current) === known) return undefined;
+    const currentFp = fingerprint(current);
+    if (currentFp === known) return undefined;
 
     const name = String(args?.filepath);
+    runtimeFileChangedOutside(sessionId, name, currentFp);
     const head =
       `${name} changed since you last read or wrote it (it was probably formatted on save or edited by the user), ` +
       `so this edit was NOT applied, to avoid editing the wrong place.`;
@@ -121,7 +175,8 @@ export async function staleFileRefusal(
       lines.length <= INLINE_MAX_LINES &&
       current.length <= INLINE_MAX_CHARS
     ) {
-      remember(key, fingerprint(current)); // the model sees it now
+      remember(key, currentFp); // the model sees it now
+      runtimeFileSeen(sessionId, name, currentFp, { read: true });
       return (
         `${head} Its current content is below, with line numbers. Redo the edit against this text.\n\n` +
         formatNumberedLines(lines, 1)

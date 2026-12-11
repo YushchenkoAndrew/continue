@@ -35,6 +35,7 @@ import {
 } from "./autocomplete/statusBar";
 import { ContinueConsoleWebviewViewProvider } from "./ContinueConsoleWebviewViewProvider";
 import { ContinueGUIWebviewViewProvider } from "./ContinueGUIWebviewViewProvider";
+import { DraftRewrite } from "./autocomplete/draftRewrite";
 import { processDiff } from "./diff/processDiff";
 import { VerticalDiffManager } from "./diff/vertical/manager";
 import EditDecorationManager from "./quickEdit/EditDecorationManager";
@@ -476,7 +477,11 @@ const getCommandsMap: (
       completionProvider: CompletionProvider,
     ) => {
       completionProvider.accept(completionId);
+      // a "rewrite" suggestion also removes the draft it replaces
+      void DraftRewrite.onAccept(completionId);
     },
+    "continue.rewriteWithAutocomplete": () => DraftRewrite.start(),
+    "continue.dismissDraftRewrite": () => DraftRewrite.dismiss(),
     "continue.logNextEditOutcomeAccept": (
       completionId: string,
       nextEditLoggingService: NextEditLoggingService,

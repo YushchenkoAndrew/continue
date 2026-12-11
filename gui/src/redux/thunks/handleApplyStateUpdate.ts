@@ -1,6 +1,12 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
 import { ApplyState, ApplyToFilePayload } from "core";
 import { EDIT_MODE_STREAM_ID } from "core/edit/constants";
+import { foldRuntime } from "../../util/agentRuntime";
+import {
+  captureBaseline,
+  discardRefresh,
+  refreshAfterAccept,
+} from "../../util/contextRefresh";
 import { logAgentModeEditOutcome } from "../../util/editOutcomeLogger";
 import {
   selectApplyStateByToolCallId,
@@ -75,6 +81,22 @@ export const handleApplyStateUpdate = createAsyncThunk<
             if (accepted && toolCallState.status !== "errored") {
               const next = nextMultiFileApply(applyState.toolCallId);
               if (next) {
+                const done =
+                  getState().session.codeBlockApplyStates.states.find(
+                    (s) => s.streamId === applyState.streamId,
+                  );
+                // this file is done: refresh what depends on it before the next file is reviewed
+                await refreshAfterAccept({
+                  ide: extra.ideMessenger.ide,
+                  ideMessenger: extra.ideMessenger,
+                  sessionId: getState().session.id,
+                  toolCallId: applyState.toolCallId,
+                  streamId: applyState.streamId,
+                  filepath: done?.filepath ?? applyState.filepath ?? "",
+                  before: done?.originalFileContent,
+                  after: done?.fileContent,
+                  final: false,
+                });
                 void dispatch(applyForEditTool(next));
                 return;
               }
@@ -83,6 +105,11 @@ export const handleApplyStateUpdate = createAsyncThunk<
             }
 
             logToolUsage(toolCallState, accepted, true, extra.ideMessenger);
+            if (!accepted) {
+              // a rejected edit: record the decision now, nothing else will run to fold it
+              foldRuntime(getState().session.id, getState().session.history);
+              discardRefresh(applyState.toolCallId, applyState.streamId);
+            }
 
             // Log edit outcome for Agent Mode
             const newApplyState =
@@ -103,6 +130,22 @@ export const handleApplyStateUpdate = createAsyncThunk<
 
             if (accepted) {
               if (toolCallState.status !== "errored") {
+                // Context refresh: what this edit changed and what may now be outdated
+                const refreshNote = await refreshAfterAccept({
+                  ide: extra.ideMessenger.ide,
+                  ideMessenger: extra.ideMessenger,
+                  sessionId: getState().session.id,
+                  toolCallId: applyState.toolCallId,
+                  streamId: applyState.streamId,
+                  filepath:
+                    newApplyState?.filepath ?? applyState.filepath ?? "",
+                  before: newApplyState?.originalFileContent,
+                  after: newApplyState?.fileContent,
+                  final: true,
+                });
+
+                // Accepted only now: a sibling tool call finishing meanwhile must not see this one
+                // as done while its result (with the context update) is still being prepared.
                 dispatch(
                   acceptToolCall({
                     toolCallId: applyState.toolCallId,
@@ -122,6 +165,7 @@ export const handleApplyStateUpdate = createAsyncThunk<
                           content: `Along with your edits, the editor applied the following auto-formatting:\n\n${applyState.autoFormattingDiff}\n\n(Note: Pay close attention to changes such as single quotes being converted to double quotes, semicolons being removed or added, long lines being broken into multiple lines, adjusting indentation style, adding/removing trailing commas, etc. This will help you ensure future SEARCH/REPLACE operations to this file are accurate.)`,
                           hidden: false,
                         },
+                        ...(refreshNote ? [refreshNote] : []),
                       ],
                     }),
                   );
@@ -139,11 +183,13 @@ export const handleApplyStateUpdate = createAsyncThunk<
                           description: "",
                           hidden: true,
                         },
+                        ...(refreshNote ? [refreshNote] : []),
                       ],
                     }),
                   );
                 }
               } else {
+                discardRefresh(applyState.toolCallId, applyState.streamId);
                 dispatch(
                   updateToolCallOutput({
                     toolCallId: applyState.toolCallId,
@@ -185,6 +231,9 @@ export const applyForEditTool = createAsyncThunk<
       status: "not-started",
     }),
   );
+
+  // what the editor reports for the file before the edit, to tell new problems from old ones
+  await captureBaseline(extra.ideMessenger.ide, streamId, payload.filepath);
 
   let didError = false;
   try {

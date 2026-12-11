@@ -23,6 +23,11 @@ export interface AutocompleteInput {
     range: Range;
   };
   injectDetails?: string;
+  /**
+   * The cursor marks a gap that replaces code the user drafted (see "rewrite with
+   * autocomplete"). Always multiline and never cut short by the speed timeout.
+   */
+  rewrite?: boolean;
 }
 
 export interface AutocompleteOutcome extends TabAutocompleteOptions {
