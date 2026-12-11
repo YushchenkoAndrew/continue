@@ -1,5 +1,7 @@
 import { useContext } from "react";
+import { agentStateBlock } from "core/util/runtimeState";
 import { IdeMessengerContext } from "../context/IdeMessenger";
+import { peekRuntime } from "./agentRuntime";
 import { useAppDispatch, useAppSelector } from "../redux/hooks";
 import {
   setCompactionLoading,
@@ -24,6 +26,7 @@ export const useCompactConversation = () => {
       await ideMessenger.request("conversation/compact", {
         index,
         sessionId: currentSessionId,
+        agentState: agentStateBlock(peekRuntime(currentSessionId)),
       });
 
       // Reload the current session to refresh the conversation state

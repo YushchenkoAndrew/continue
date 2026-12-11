@@ -35,6 +35,16 @@
     var(--vscode-editor-foreground, #e6e6e6) 6%,
     var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e))
   );
+  /* Thinking gets its own quiet accent, distinct from answers and from tool activity. */
+  --chat-thinking: var(
+    --vscode-charts-purple,
+    var(--vscode-textLink-foreground, #b180d7)
+  );
+  --chat-thinking-fill: color-mix(
+    in srgb,
+    var(--chat-thinking) 9%,
+    transparent
+  );
   --chat-radius: 0.75rem;
 }
 

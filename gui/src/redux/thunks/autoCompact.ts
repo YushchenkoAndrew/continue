@@ -1,4 +1,6 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
+import { agentStateBlock } from "core/util/runtimeState";
+import { foldRuntime } from "../../util/agentRuntime";
 import {
   buildCompactionPrompt,
   finalizeSummary,
@@ -47,7 +49,12 @@ export const autoCompact = createAsyncThunk<boolean, void, ThunkApiType>(
         updateHistoryItemAtIndex({
           index: idx,
           updates: {
-            conversationSummary: finalizeSummary(res.content, history, idx),
+            conversationSummary: finalizeSummary(
+              res.content,
+              history,
+              idx,
+              agentStateBlock(foldRuntime(sessionId, history)),
+            ),
           },
         }),
       );

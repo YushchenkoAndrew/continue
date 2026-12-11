@@ -206,9 +206,17 @@ function Details({ run }: { run: CouncilRunState }) {
 }
 
 /** Live and final view of one council run. Driven by events, no polling. */
-export function CouncilPanel() {
-  const run = useAppSelector((s) => s.council.run);
+export function CouncilPanel({
+  turnKey,
+  saved,
+}: {
+  turnKey: string;
+  /** Final copy stored with the message; preferred over the live run once it exists. */
+  saved?: CouncilRunState;
+}) {
+  const live = useAppSelector((s) => s.council.run);
   const [open, setOpen] = useState<boolean | undefined>(undefined);
+  const run = saved ?? (live?.turnKey === turnKey ? live : undefined);
   if (!run) return null;
 
   // open while it works; collapsed once a plan was chosen unless the user opened it

@@ -143,6 +143,11 @@ council:
 
 After pulling this change rebuild `packages/config-yaml` (`npm run build` there) before building core and the GUI, because the schema gained the `council` block.
 
+## Edit safety
+
+- **Stale files.** The GUI remembers what the model last read or wrote of each file (a fingerprint, not the text). If the file differs when the model next edits it (format on save, your own edits), the edit is not applied. The model is handed the file's current content with line numbers (or told to read the part it needs, for large files) and redoes the edit. This guards `edit_existing_file`, `single_find_and_replace`, `multi_edit`, `replace_lines` and `insert_lines`. It costs one file read per edit and no model call. A file the model has not read in the current window is not guarded.
+- **Cut-off tool calls.** If the output limit ends a stream inside a tool call (for example a long `create_new_file`), the call is reported to the model as cut off, with advice to work in smaller pieces, and its broken arguments are no longer sent back to the server. llama.cpp answers HTTP 500 "Failed to parse tool call arguments as JSON" for those. If it keeps happening, raise the model's `maxTokens` in its completion options.
+
 ## Autocomplete
 
 The prompt format (FIM) and the number of tokens are unchanged; what changed is what fills the existing budget and how long it takes to gather.

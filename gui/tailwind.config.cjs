@@ -41,6 +41,8 @@ module.exports = {
           border: "var(--chat-border)",
           fill: "var(--chat-fill)",
           surface: "var(--chat-surface)",
+          thinking: "var(--chat-thinking)",
+          "thinking-fill": "var(--chat-thinking-fill)",
         },
         background: varWithFallback("background"),
         foreground: varWithFallback("foreground"),

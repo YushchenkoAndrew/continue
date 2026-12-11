@@ -9,19 +9,19 @@ import { findLatestPlan, isChangeMade, lastUserIndex } from "./agentPlan";
  * is returned while the agent is idle.
  */
 
-const short = (text: unknown, max = 48): string => {
+export const short = (text: unknown, max = 48): string => {
   const t = String(text ?? "")
     .replace(/\s+/g, " ")
     .trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
 
-const base = (path: unknown): string => {
+export const base = (path: unknown): string => {
   const p = String(path ?? "").replace(/\/+$/, "");
   return p ? (p.split(/[\\/]/).pop() ?? p) : "";
 };
 
-function pick(
+export function pick(
   args: Record<string, unknown> | undefined,
   keys: string[],
 ): string {
@@ -32,9 +32,16 @@ function pick(
   return "";
 }
 
-const FILE_KEYS = ["filepath", "filePath", "path", "uri", "file", "dirPath"];
-const QUERY_KEYS = ["query", "pattern", "regex", "text"];
-const SYMBOL_KEYS = ["symbol", "name", "symbolName"];
+export const FILE_KEYS = [
+  "filepath",
+  "filePath",
+  "path",
+  "uri",
+  "file",
+  "dirPath",
+];
+export const QUERY_KEYS = ["query", "pattern", "regex", "text"];
+export const SYMBOL_KEYS = ["symbol", "name", "symbolName"];
 
 export function describeToolCall(st: ToolCallState): string {
   const name = st.toolCall.function?.name;

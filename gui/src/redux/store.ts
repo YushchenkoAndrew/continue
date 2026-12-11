@@ -15,6 +15,7 @@ import { createFilter } from "redux-persist-transform-filter";
 import autoMergeLevel2 from "redux-persist/lib/stateReconciler/autoMergeLevel2";
 import storage from "redux-persist/lib/storage";
 import { IdeMessenger, IIdeMessenger } from "../context/IdeMessenger";
+import { initRuntimePersistence } from "../util/runtimePersistence";
 import configReducer from "./slices/configSlice";
 import councilReducer from "./slices/councilSlice";
 import editModeStateReducer from "./slices/editState";
@@ -108,6 +109,7 @@ const persistedReducer = persistReducer<ReturnType<typeof rootReducer>>(
 
 export function setupStore(options: { ideMessenger?: IIdeMessenger }) {
   const ideMessenger = options.ideMessenger ?? new IdeMessenger();
+  initRuntimePersistence(ideMessenger);
 
   const logger = createLogger({
     // Customize logger options if needed

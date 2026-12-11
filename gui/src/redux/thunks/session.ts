@@ -3,6 +3,7 @@ import { BaseSessionMetadata, ChatMessage, Session } from "core";
 import { NEW_SESSION_TITLE } from "core/util/constants";
 import { renderChatMessage } from "core/util/messageContent";
 import { IIdeMessenger } from "../../context/IdeMessenger";
+import { restoreRuntime } from "../../util/runtimePersistence";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import { selectSelectedProfile } from "../slices/profilesSlice";
 import {
@@ -104,6 +105,7 @@ export const loadSession = createAsyncThunk<
       );
     }
     const session = await getSession(extra.ideMessenger, sessionId);
+    await restoreRuntime(extra.ideMessenger, sessionId);
     dispatch(newSession(session));
 
     // Restore selected chat model from session, if present
@@ -162,6 +164,7 @@ export const loadLastSession = createAsyncThunk<void, void, ThunkApiType>(
       await new Promise((resolve) => setTimeout(resolve, 1000));
       session = await getSession(extra.ideMessenger, lastSessionId);
     }
+    await restoreRuntime(extra.ideMessenger, lastSessionId);
     dispatch(newSession(session));
     if (session.chatModelTitle) {
       dispatch(selectChatModelForProfile(session.chatModelTitle));

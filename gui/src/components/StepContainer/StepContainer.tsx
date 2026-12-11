@@ -86,12 +86,18 @@ export default function StepContainer(props: StepContainerProps) {
         ) : (
           <>
             {props.item.reasoning?.text?.trim() && (
-              <ThinkingBlockPeek
-                content={props.item.reasoning.text}
-                index={props.index}
-                prevItem={props.index > 0 ? props.item : null}
-                inProgress={!props.item.reasoning?.endAt}
-              />
+              <div className="-mx-1.5">
+                <ThinkingBlockPeek
+                  content={props.item.reasoning.text}
+                  index={props.index}
+                  prevItem={props.index > 0 ? props.item : null}
+                  inProgress={
+                    !props.item.reasoning?.endAt && isStreaming && props.isLast
+                  }
+                  startAt={props.item.reasoning.startAt}
+                  endAt={props.item.reasoning.endAt}
+                />
+              </div>
             )}
 
             <StyledMarkdownPreview

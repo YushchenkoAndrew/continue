@@ -1,15 +1,43 @@
-import { ArrowRightIcon } from "@heroicons/react/24/outline";
 import { ToolCallState } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { useState } from "react";
 import { useAppSelector } from "../../../redux/hooks";
 import { RootState } from "../../../redux/store";
+import { describeActivity } from "../../../util/toolSummary";
+import { ActivityItem, ActivityNode } from "./ActivityItem";
 import FunctionSpecificToolCallDiv from "./FunctionSpecificToolCallDiv";
 import { GroupedToolCallHeader } from "./GroupedToolCallHeader";
 import { McpAppRenderer } from "./MCPAppRenderer";
-import { SimpleToolCallUI } from "./SimpleToolCallUI";
 import { ToolCallDisplay } from "./ToolCallDisplay";
-import { getIconByName, getStatusIcon } from "./utils";
+import { getStatusIcon } from "./utils";
+
+// Tools whose own UI is the point (a diff, a checklist, a question form): it is the body of
+// the activity row and starts expanded.
+const SPECIFIC_CONTENT = new Set<string>([
+  BuiltInToolNames.CreateNewFile,
+  BuiltInToolNames.EditExistingFile,
+  BuiltInToolNames.ReplaceLines,
+  BuiltInToolNames.InsertLines,
+  BuiltInToolNames.ApplyPatch,
+  BuiltInToolNames.UpdatePlan,
+  BuiltInToolNames.AskUser,
+]);
+
+// Tools that draw their own header and status (terminal output, inline diff editors).
+const SELF_HEADED = new Set<string>([
+  BuiltInToolNames.SingleFindAndReplace,
+  BuiltInToolNames.MultiEdit,
+  BuiltInToolNames.RunTerminalCommand,
+]);
+
+/** Vertical line that ties consecutive activities into one timeline. */
+function Timeline({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="border-chat-border relative ml-[17px] mr-2 min-w-0 max-w-full border-0 border-l border-solid">
+      {children}
+    </div>
+  );
+}
 
 interface ToolCallDivProps {
   toolCallStates: ToolCallState[];
@@ -41,97 +69,83 @@ export function ToolCallDiv({
     const tool = availableTools.find(
       (tool) => toolCallState.toolCall.function?.name === tool.function.name,
     );
-    const functionName = toolCallState.toolCall.function?.name;
-    const icon =
-      functionName && tool?.toolCallIcon
-        ? getIconByName(tool.toolCallIcon)
-        : undefined;
+    const functionName = toolCallState.toolCall.function?.name ?? "";
 
     if (toolCallState.mcpUiState) {
       return (
-        <ToolCallDisplay
-          icon={getStatusIcon(toolCallState.status)}
-          tool={tool}
-          toolCallState={toolCallState}
-          historyIndex={historyIndex}
-        >
-          <McpAppRenderer toolCallState={toolCallState} />
-        </ToolCallDisplay>
+        <ActivityNode status={describeActivity(toolCallState).status}>
+          <ToolCallDisplay
+            icon={getStatusIcon(toolCallState.status)}
+            tool={tool}
+            toolCallState={toolCallState}
+            historyIndex={historyIndex}
+          >
+            <McpAppRenderer toolCallState={toolCallState} />
+          </ToolCallDisplay>
+        </ActivityNode>
       );
     }
 
-    if (icon) {
+    if (SELF_HEADED.has(functionName)) {
       return (
-        <SimpleToolCallUI
-          tool={tool}
-          toolCallState={toolCallState}
-          icon={toolCallState.status === "generated" ? ArrowRightIcon : icon}
-          historyIndex={historyIndex}
-        />
-      );
-    }
-
-    // Trying this out while it's an experimental feature
-    // Obviously missing the truncate and args buttons
-    // All the info from args is displayed here
-    // But we'd need a nicer place to put the truncate button and the X icon when tool call fails
-    if (
-      functionName === BuiltInToolNames.SingleFindAndReplace ||
-      functionName === BuiltInToolNames.MultiEdit ||
-      functionName === BuiltInToolNames.RunTerminalCommand
-    ) {
-      return (
-        <div className="flex flex-col px-1">
+        <ActivityNode status={describeActivity(toolCallState).status}>
           <FunctionSpecificToolCallDiv
             toolCallState={toolCallState}
             historyIndex={historyIndex}
           />
-        </div>
+        </ActivityNode>
       );
     }
 
+    const specific = SPECIFIC_CONTENT.has(functionName);
     return (
-      <ToolCallDisplay
-        icon={getStatusIcon(toolCallState.status)}
+      <ActivityItem
         tool={tool}
         toolCallState={toolCallState}
         historyIndex={historyIndex}
+        defaultOpen={specific}
       >
-        <FunctionSpecificToolCallDiv
-          toolCallState={toolCallState}
-          historyIndex={historyIndex}
-        />
-      </ToolCallDisplay>
+        {specific ? (
+          <FunctionSpecificToolCallDiv
+            toolCallState={toolCallState}
+            historyIndex={historyIndex}
+          />
+        ) : undefined}
+      </ActivityItem>
     );
   };
 
   if (shouldShowGroupedUI) {
     return (
-      <div className="border-chat-border rounded-chat mx-2 my-1 min-w-0 max-w-full border px-3 pb-0 pt-2">
+      <div className="mx-4 my-0.5 min-w-0 max-w-full">
         <GroupedToolCallHeader
           toolCallStates={toolCallStates}
           activeCalls={pendingCalls.length > 0 ? pendingCalls : activeCalls}
           open={open}
           onToggle={() => setOpen(!open)}
         />
-        <div
-          className={`overflow-y-auto transition-all duration-300 ease-in-out ${
-            open ? "max-h-[50vh] opacity-100" : "max-h-0 opacity-0"
-          }`}
-        >
-          {toolCallStates.map((toolCallState) => (
-            <div className="py-0.5 pl-5" key={toolCallState.toolCallId}>
-              {renderToolCall(toolCallState)}
-            </div>
-          ))}
-        </div>
+        {open && (
+          <Timeline>
+            {toolCallStates.map((toolCallState) => (
+              <div key={toolCallState.toolCallId}>
+                {renderToolCall(toolCallState)}
+              </div>
+            ))}
+          </Timeline>
+        )}
       </div>
     );
   }
 
-  return toolCallStates.map((toolCallState) => (
-    <div className="py-0.5" key={toolCallState.toolCallId}>
-      {renderToolCall(toolCallState)}
+  return (
+    <div className="my-0.5">
+      <Timeline>
+        {toolCallStates.map((toolCallState) => (
+          <div key={toolCallState.toolCallId}>
+            {renderToolCall(toolCallState)}
+          </div>
+        ))}
+      </Timeline>
     </div>
-  ));
+  );
 }

@@ -1,4 +1,9 @@
 import { ChatHistoryItem } from "core";
+import {
+  buildCompactionLedger,
+  endsInLatestTask,
+  stripLedger,
+} from "core/util/compactionLedger";
 import { renderChatMessage } from "core/util/messageContent";
 
 /** Compact when the prompt uses this share of the usable context, or core already pruned. */
@@ -110,7 +115,7 @@ export function buildCompactionPrompt(
   for (let i = endIdx; i >= 0; i--) {
     const s = history[i].conversationSummary;
     if (s) {
-      previous = s;
+      previous = stripLedger(s);
       break;
     }
   }
@@ -124,17 +129,27 @@ export function buildCompactionPrompt(
 }
 
 /**
- * The latest user request is re-attached verbatim: a summariser can distort it,
- * and it is the single most important thing to preserve.
+ * Two things are attached by code, not by the summariser: the Agent Runtime State block (plan,
+ * working set, recent operations, last error, next step; shared with manual compaction), or, when
+ * there is none for this task, the ledger rebuilt from the history; and the latest user request
+ * verbatim, which a summariser can distort and which is the single most important thing to
+ * preserve.
  */
 export function finalizeSummary(
   briefing: string,
   history: ChatHistoryItem[],
   endIdx: number,
+  agentState = "",
 ): string {
   const lastUser = lastUserTextBefore(history, endIdx);
-  const body = briefing.trim();
-  return lastUser
-    ? `${body}\n\nLATEST USER REQUEST (verbatim):\n${clip(lastUser, 3000)}`
-    : body;
+  const parts = [briefing.trim()];
+  const carried =
+    agentState && endsInLatestTask(history, endIdx)
+      ? agentState
+      : buildCompactionLedger(history, endIdx);
+  if (carried) parts.push(carried);
+  if (lastUser) {
+    parts.push(`LATEST USER REQUEST (verbatim):\n${clip(lastUser, 3000)}`);
+  }
+  return parts.join("\n\n");
 }

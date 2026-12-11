@@ -40,7 +40,10 @@ export function consolidate(args: {
 
   const ok = winner.evidence.filter((e) => e.status === "verified");
   const bad = winner.evidence.filter(
-    (e) => e.status === "file-missing" || e.status === "out-of-range",
+    (e) =>
+      e.status === "file-missing" ||
+      e.status === "out-of-range" ||
+      e.status === "symbol-missing",
   );
   if (ok.length) {
     out.push(

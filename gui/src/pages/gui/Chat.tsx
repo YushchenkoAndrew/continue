@@ -25,6 +25,7 @@ import { PlanRoadmap } from "../../components/PlanRoadmap";
 import { ChatHeader } from "../../components/ChatHeader";
 import { LiveActivity } from "../../components/LiveActivity";
 import { CouncilPanel } from "../../components/council/CouncilPanel";
+import type { CouncilRunState } from "../../redux/slices/councilSlice";
 import { ToolConfigNotice } from "../../components/ToolConfigNotice";
 import { useOnboardingCard } from "../../components/OnboardingCard";
 import StepContainer from "../../components/StepContainer";
@@ -425,8 +426,14 @@ export function Chat() {
               >
                 {renderChatHistoryItem(item, index)}
               </ErrorBoundary>
-              {councilTurnKey !== undefined &&
-                item.message.id === councilTurnKey && <CouncilPanel />}
+              {(item.council !== undefined ||
+                (councilTurnKey !== undefined &&
+                  item.message.id === councilTurnKey)) && (
+                <CouncilPanel
+                  turnKey={item.message.id}
+                  saved={item.council as CouncilRunState | undefined}
+                />
+              )}
               {index === history.length - 1 && <InlineErrorMessage />}
             </div>
           ))}

@@ -179,7 +179,11 @@ export function createGuiCouncilRuntime(opts: {
       try {
         if (await ideMessenger.ide.fileExists(uri)) {
           const content = await ideMessenger.ide.readFile(uri);
-          return { exists: true, lineCount: content.split("\n").length };
+          return {
+            exists: true,
+            lineCount: content.split("\n").length,
+            text: content,
+          };
         }
       } catch {
         // try the next candidate

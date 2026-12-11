@@ -1,5 +1,9 @@
 import { ChatHistoryItem, ILLM, ToolResultChatMessage } from "..";
-import { latestPlanFromHistory } from "../tools/memory/plan";
+import {
+  buildCompactionLedger,
+  endsInLatestTask,
+  stripLedger,
+} from "./compactionLedger";
 import { HistoryManager } from "./history";
 import { stripImages } from "./messageContent";
 
@@ -8,6 +12,8 @@ export interface CompactionParams {
   index: number;
   historyManager: HistoryManager;
   currentModel: ILLM;
+  /** Rendered Agent Runtime State block from the GUI, which holds the live state. */
+  agentState?: string;
 }
 
 /**
@@ -22,6 +28,7 @@ export async function compactConversation({
   index,
   historyManager,
   currentModel,
+  agentState,
 }: CompactionParams): Promise<void> {
   // Get the current session
   const session = historyManager.load(sessionId);
@@ -79,7 +86,7 @@ export async function compactConversation({
   if (summaryContent) {
     messages.unshift({
       role: "user",
-      content: `Previous conversation summary:\n\n${summaryContent}`,
+      content: `Previous conversation summary:\n\n${stripLedger(summaryContent)}`,
     });
   }
 
@@ -96,13 +103,15 @@ export async function compactConversation({
     {},
   );
 
-  // The plan checklist is copied verbatim rather than left to the summarizer to paraphrase.
-  const plan = latestPlanFromHistory(historyUpToIndex);
+  // The plan checklist, working set and last tool error are appended exactly, not left to the
+  // summarizer to paraphrase (same as automatic compaction): the Agent Runtime State when it
+  // covers this task, otherwise the ledger rebuilt from the history.
+  const ledger =
+    agentState && endsInLatestTask(session.history, index)
+      ? agentState
+      : buildCompactionLedger(session.history, index);
   const summary =
-    stripImages(response.content) +
-    (plan
-      ? `\n\nCurrent plan (update with update_plan, do not recreate):\n${plan}`
-      : "");
+    stripImages(response.content) + (ledger ? `\n\n${ledger}` : "");
 
   // Update the target message with the conversation summary
   const updatedHistory = [...session.history];

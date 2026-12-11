@@ -64,7 +64,7 @@ export interface EvidenceItem {
 }
 
 export type EvidenceStatus =
-  "verified" | "file-missing" | "out-of-range" | "unchecked";
+  "verified" | "file-missing" | "out-of-range" | "symbol-missing" | "unchecked";
 
 export interface VerifiedEvidence extends EvidenceItem {
   status: EvidenceStatus;
@@ -172,6 +172,8 @@ export interface CouncilChatResponse {
 export interface FileInfo {
   exists: boolean;
   lineCount?: number;
+  /** File text, used to check that symbols named in a claim really occur in it. */
+  text?: string;
 }
 
 /** Everything the orchestrator needs from its host. Keeps it provider-agnostic. */

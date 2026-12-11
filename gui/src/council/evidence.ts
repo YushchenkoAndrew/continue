@@ -1,6 +1,23 @@
 import { CouncilRuntime, Proposal, VerifiedEvidence } from "./types";
 
 /**
+ * True when the claim names code identifiers in backticks and none of them occurs
+ * in the cited file. Requiring all of them to be absent keeps this free of false
+ * alarms when a claim also mentions a symbol that lives in another file.
+ */
+function symbolsAbsent(claim: string, text: string | undefined): boolean {
+  if (!text) return false;
+  const names = [...claim.matchAll(/`([A-Za-z_$][\w$]*)(?:\(\))?`/g)].map(
+    (m) => m[1],
+  );
+  if (!names.length) return false;
+  return names.every(
+    (n) =>
+      !new RegExp(`(?<![\\w$])${n.replace(/\$/g, "\\$")}(?![\\w$])`).test(text),
+  );
+}
+
+/**
  * Deterministic evidence check: do the cited files exist and are the cited
  * line ranges inside them? No model is involved, so a confident but invented
  * reference cannot score well.
@@ -31,6 +48,8 @@ export async function verifyProposalEvidence(
         (e.endLine ?? e.startLine) < e.startLine)
     ) {
       status = "out-of-range";
+    } else if (symbolsAbsent(e.claim, info.text)) {
+      status = "symbol-missing";
     } else {
       status = "verified";
     }

@@ -132,7 +132,7 @@ function countTokens(
 }
 
 // https://community.openai.com/t/how-to-calculate-the-tokens-when-using-function-call/266573/10
-function countToolsTokens(tools: Tool[], modelName: string): number {
+function computeToolsTokens(tools: Tool[], modelName: string): number {
   const count = (value: string) =>
     encodingForModel(modelName).encode(value).length;
 
@@ -176,7 +176,7 @@ function countToolsTokens(tools: Tool[], modelName: string): number {
   return numTokens + 12;
 }
 
-function countChatMessageTokens(
+function computeChatMessageTokens(
   modelName: string,
   chatMessage: ChatMessage,
 ): number {
@@ -214,6 +214,115 @@ function countChatMessageTokens(
       tokens += countTokens(chatMessage.toolCallId, modelName);
     }
   }
+  return tokens;
+}
+
+/**
+ * Token counts are cached by content, not object identity: messages reach core as new objects
+ * on every request, and a long conversation is otherwise tokenized again in full at every agent
+ * step (the llama tokenizer used for Gemma/Qwen costs about half a second per 45K tokens).
+ * The key holds everything the count depends on, so an edited message can never reuse a stale
+ * count. Least-recently-used entries are evicted to keep both the entry count and the total
+ * size of the keys bounded.
+ */
+class CountCache {
+  private readonly map = new Map<string, number>();
+  private chars = 0;
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly maxChars: number,
+    private readonly maxKeyChars: number,
+  ) {}
+
+  get(key: string): number | undefined {
+    const value = this.map.get(key);
+    if (value !== undefined) {
+      this.map.delete(key); // keep insertion order = recency
+      this.map.set(key, value);
+    }
+    return value;
+  }
+
+  set(key: string, value: number): void {
+    if (key.length > this.maxKeyChars) {
+      return; // too large to be worth holding on to
+    }
+    if (this.map.delete(key)) {
+      this.chars -= key.length;
+    }
+    this.map.set(key, value);
+    this.chars += key.length;
+    while (this.map.size > this.maxEntries || this.chars > this.maxChars) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.map.delete(oldest);
+      this.chars -= oldest.length;
+    }
+  }
+}
+
+const messageTokenCache = new CountCache(4000, 6_000_000, 1_000_000);
+const toolsTokenCache = new CountCache(8, 600_000, 200_000);
+
+/** Length-prefixed so that field boundaries are unambiguous. */
+function keyPart(value: unknown): string {
+  const text = typeof value === "string" ? value : "";
+  return `${text.length}:${text}`;
+}
+
+function contentKey(content: MessageContent | undefined): string {
+  if (!content) return "0:";
+  if (typeof content === "string") return keyPart(content);
+  // Images count as a fixed number of tokens, so their data is not part of the key.
+  return keyPart(
+    content
+      .map((part) => (part.type === "text" ? `t${keyPart(part.text)}` : "i"))
+      .join(""),
+  );
+}
+
+function messageKey(modelName: string, msg: ChatMessage): string {
+  const toolCalls =
+    "toolCalls" in msg && msg.toolCalls ? JSON.stringify(msg.toolCalls) : "";
+  const thinking =
+    msg.role === "thinking"
+      ? keyPart(msg.redactedThinking) + keyPart(msg.signature)
+      : "";
+  const toolCallId = msg.role === "tool" ? keyPart(msg.toolCallId) : "";
+  return [
+    keyPart(modelName),
+    msg.role,
+    contentKey(msg.content),
+    keyPart(toolCalls),
+    thinking,
+    toolCallId,
+  ].join("|");
+}
+
+function countChatMessageTokens(
+  modelName: string,
+  chatMessage: ChatMessage,
+): number {
+  const key = messageKey(modelName, chatMessage);
+  const cached = messageTokenCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const tokens = computeChatMessageTokens(modelName, chatMessage);
+  messageTokenCache.set(key, tokens);
+  return tokens;
+}
+
+function countToolsTokens(tools: Tool[], modelName: string): number {
+  // The count reads each tool's name, description and parameters, all inside `function`.
+  const key = `${keyPart(modelName)}|${JSON.stringify(tools.map((t) => t.function))}`;
+  const cached = toolsTokenCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const tokens = computeToolsTokens(tools, modelName);
+  toolsTokenCache.set(key, tokens);
   return tokens;
 }
 

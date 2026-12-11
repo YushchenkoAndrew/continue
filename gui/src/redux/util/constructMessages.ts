@@ -40,6 +40,8 @@ export function constructMessages(
   availableRules: RuleWithSource[],
   rulePolicies: RulePolicies,
   useSystemToolsFramework?: SystemMessageToolsFramework,
+  /** Tool-call id -> text sent instead of that call's output (superseded reads). */
+  stubbedToolOutputs?: ReadonlyMap<string, string>,
 ): {
   messages: ChatMessage[];
   appliedRules: RuleMetadata[];
@@ -108,7 +110,17 @@ export function constructMessages(
         const { userMessage, assistantMessage } =
           convertToolCallStatesToSystemCallsAndOutput(
             item.message,
-            item.toolCallStates ?? [],
+            (item.toolCallStates ?? []).map((st) => {
+              const stub = stubbedToolOutputs?.get(st.toolCall.id ?? "");
+              return stub
+                ? {
+                    ...st,
+                    output: [
+                      { name: "Omitted", description: "", content: stub },
+                    ],
+                  }
+                : st;
+            }),
             useSystemToolsFramework,
           );
         msgs.push({
@@ -147,6 +159,12 @@ export function constructMessages(
             }
           } else if (toolCallState.status === "errored") {
             content = ERRORED_TOOL_CALL_OUTPUT_MESSAGE;
+          }
+
+          // Superseded reads: same message, shorter content (pairing is unchanged).
+          const stub = stubbedToolOutputs?.get(toolCall.id ?? "");
+          if (stub && status === "done") {
+            content = stub;
           }
 
           msgs.push({

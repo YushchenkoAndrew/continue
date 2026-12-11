@@ -44,6 +44,31 @@ export interface CouncilState {
   run?: CouncilRunState;
 }
 
+/**
+ * Compact, final copy of a run for the chat history, so the panel survives a reload
+ * and stays on its own turn when later turns start new runs. Raw model output is
+ * kept only for malformed proposals, and cut short.
+ */
+export function councilSnapshot(
+  run: CouncilRunState | undefined,
+): CouncilRunState | undefined {
+  if (!run) return undefined;
+  const slim = (ps: Proposal[]) =>
+    ps.map((p) => ({
+      ...p,
+      raw: p.malformed ? p.raw?.slice(0, 1500) : undefined,
+    }));
+  return {
+    ...run,
+    running: false,
+    proposals: slim(run.proposals),
+    result: run.result && {
+      ...run.result,
+      proposals: slim(run.result.proposals),
+    },
+  };
+}
+
 export const INITIAL_COUNCIL_STATE: CouncilState = { enabled: false };
 
 const TERMINAL: CouncilAgentStatus[] = ["completed", "failed", "cancelled"];

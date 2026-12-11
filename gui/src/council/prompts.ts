@@ -92,7 +92,7 @@ export function reviewMessages(
     sharedContext ? `# Shared context\n${sharedContext}` : "",
     `# Task\n${task}`,
     `# Proposals (authors are hidden)\n${proposals.map(renderProposalForReview).join("\n\n")}`,
-    `Criteria: ${CRITERIA.join(", ")}. Evidence marked file-missing or out-of-range is wrong; score correctness accordingly.`,
+    `Criteria: ${CRITERIA.join(", ")}. Evidence marked file-missing, out-of-range or symbol-missing is wrong; score correctness accordingly.`,
     REVIEW_FORMAT,
   ]
     .filter(Boolean)

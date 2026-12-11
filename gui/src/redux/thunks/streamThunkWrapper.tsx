@@ -1,6 +1,7 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
 
 import StreamErrorDialog from "../../pages/gui/StreamError";
+import { runtimeStopped } from "../../util/agentRuntime";
 import { analyzeError } from "../../util/errorAnalysis";
 
 const OVERLOADED_RETRIES = 3;
@@ -50,6 +51,9 @@ export const streamThunkWrapper = createAsyncThunk<
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         await dispatch(cancelStream());
       } else {
+        // the error ended the task (a failed operation alone never does); cancelStream below
+        // then closes whatever was still running
+        runtimeStopped(getState().session.id, getState().session.history, true);
         await dispatch(cancelStream());
         dispatch(setDialogMessage(<StreamErrorDialog error={e} />));
         dispatch(setShowDialog(true));

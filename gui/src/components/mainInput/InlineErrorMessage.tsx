@@ -14,9 +14,9 @@ export default function InlineErrorMessage() {
   if (inlineErrorMessage === "out-of-context") {
     return (
       <div
-        className={`border-border relative m-2 flex flex-col rounded-md border border-solid bg-transparent p-4`}
+        className={`border-chat-border rounded-chat relative mx-3 my-2 flex flex-col gap-1 border border-solid bg-transparent px-3 py-2 text-xs`}
       >
-        <p className={`thread-message text-error text-center`}>
+        <p className={`thread-message text-error m-0 text-center`}>
           {`Message exceeds context limit.`}
         </p>
         <div className="text-description flex flex-row items-center justify-center gap-1.5 px-3">

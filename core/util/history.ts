@@ -6,9 +6,11 @@ import { ListHistoryOptions } from "../protocol/core.js";
 import { NEW_SESSION_TITLE } from "./constants.js";
 import {
   getSessionFilePath,
+  getSessionRuntimePath,
   getSessionsFolderPath,
   getSessionsListPath,
 } from "./paths.js";
+import type { RuntimeState } from "./runtimeState.js";
 function safeParseArray<T>(
   value: string,
   errorMessage: string = "Error parsing array",
@@ -57,7 +59,36 @@ export class HistoryManager {
     return sessions;
   }
 
+  /** Written atomically: a crash mid-write must not destroy the previous state. */
+  saveRuntime(sessionId: string, state: RuntimeState) {
+    const file = getSessionRuntimePath(sessionId);
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state));
+    fs.renameSync(tmp, file);
+  }
+
+  loadRuntime(sessionId: string): RuntimeState | undefined {
+    try {
+      const file = getSessionRuntimePath(sessionId);
+      if (!fs.existsSync(file)) {
+        return undefined;
+      }
+      const state = JSON.parse(fs.readFileSync(file, "utf8"));
+      return state?.v === 1 && state.sessionId === sessionId
+        ? state
+        : undefined;
+    } catch (e) {
+      console.log(`Error loading runtime state: ${e}`);
+      return undefined;
+    }
+  }
+
   delete(sessionId: string) {
+    try {
+      fs.rmSync(getSessionRuntimePath(sessionId), { force: true });
+    } catch {
+      // best effort
+    }
     // Delete a session
     const sessionFile = getSessionFilePath(sessionId);
     if (!fs.existsSync(sessionFile)) {

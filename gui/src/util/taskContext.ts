@@ -1,4 +1,4 @@
-import { ContextItem, ToolCall } from "core";
+import { ContextItemWithId, ToolCall } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { PREPARED_CONTEXT_NAME } from "core/util/contextMap";
 import { IIdeMessenger } from "../context/IdeMessenger";
@@ -38,7 +38,7 @@ export function shouldPrepareContext(params: {
 export async function prepareTaskContext(
   ideMessenger: IIdeMessenger,
   task: string,
-): Promise<ContextItem | undefined> {
+): Promise<ContextItemWithId | undefined> {
   const toolCall: ToolCall = {
     id: `prepare-${Date.now()}`,
     type: "function",
@@ -59,6 +59,7 @@ export async function prepareTaskContext(
     const text = res.content.contextItems[0]?.content;
     if (!text?.trim()) return undefined;
     return {
+      id: { providerTitle: "prepared-context", itemId: toolCall.id },
       name: PREPARED_CONTEXT_NAME,
       description: "Files and symbols likely relevant to this task",
       content: `Task context, found automatically from the project (no model involved; verify before relying on it):\n${text}`,

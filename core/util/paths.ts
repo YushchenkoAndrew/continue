@@ -103,6 +103,11 @@ export function getSessionFilePath(sessionId: string): string {
   return path.join(getSessionsFolderPath(), `${sessionId}.json`);
 }
 
+/** Agent Runtime State of a session, saved separately because it is written mid-turn. */
+export function getSessionRuntimePath(sessionId: string): string {
+  return path.join(getSessionsFolderPath(), `${sessionId}.runtime.json`);
+}
+
 export function getSessionsListPath(): string {
   const filepath = path.join(getSessionsFolderPath(), "sessions.json");
   if (!fs.existsSync(filepath)) {
