@@ -96,12 +96,30 @@ export const readSymbolImpl: ToolImpl = async (args, extras) => {
 
   if (matches.length === 0) {
     const names = [...new Set(entries.map((e) => e.name))].slice(0, 25);
+    // The outline is built from patterns and can miss an unusual declaration. Point at the
+    // lines that look like one so the model can read them with read_file instead of giving up.
+    const leaf =
+      symbol
+        .split(/[.#:]+/)
+        .filter(Boolean)
+        .pop() ?? symbol;
+    const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const declLike = new RegExp(
+      `^(?:(?:export|public|private|protected|static|async|readonly|override|abstract|get|set|function|def|func|fn)\\s+)*${escaped}\\s*[(<=:]`,
+    );
+    const hits = splitLines(content)
+      .map((line, i) => ({ line: line.trim(), n: i + 1 }))
+      .filter((l) => declLike.test(l.line))
+      .slice(0, 3)
+      .map((l) => `line ${l.n}: ${l.line.slice(0, 100)}`);
     throw new ContinueError(
       ContinueErrorReason.Unspecified,
       `Symbol "${symbol}" not found in ${resolved.displayPath}.` +
-        (names.length
-          ? ` Known symbols: ${names.join(", ")}.`
-          : " Use file_outline or read_file."),
+        (hits.length
+          ? ` A declaration may exist but was not recognised (${hits.join("; ")}); use read_file with startLine/endLine.`
+          : names.length
+            ? ` Known symbols: ${names.join(", ")}.`
+            : " Use file_outline or read_file."),
     );
   }
 

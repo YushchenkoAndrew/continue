@@ -319,6 +319,51 @@ function indentEnd(lines: string[], declIdx: number): number {
   return last;
 }
 
+/**
+ * A method head can span lines (one parameter per line, as Prettier writes them):
+ *
+ *   async getStages(
+ *     eventId: string,
+ *   ): Promise<Stage[]> {
+ *
+ * Returns the line where the parameter list closes and the body opens, or -1 when `declIdx` is not
+ * a method head (a call such as `foo(a, () => {`, an overload or abstract signature ending in `;`).
+ */
+function methodHeadEnd(lines: string[], declIdx: number): number {
+  let depth = 0;
+  let opened = false;
+  const last = Math.min(lines.length, declIdx + 40);
+  for (let k = declIdx; k < last; k++) {
+    const t = lines[k].trim();
+    if (
+      k > declIdx &&
+      (t === "" ||
+        t.startsWith("//") ||
+        t.startsWith("*") ||
+        t.startsWith("/*"))
+    ) {
+      continue;
+    }
+    for (const ch of t) {
+      if (ch === "(") {
+        depth++;
+        opened = true;
+      } else if (ch === ")") {
+        depth--;
+      }
+    }
+    if (!opened) return -1;
+    if (depth <= 0) {
+      if (/\{\s*$/.test(t)) return k;
+      // body brace on the next line (C-family braces on their own line)
+      const next = (lines[k + 1] ?? "").trim();
+      return !t.endsWith(";") && next === "{" ? k : -1;
+    }
+    if (t.endsWith(";")) return -1;
+  }
+  return -1;
+}
+
 function extendOverLeadingTrivia(lines: string[], declIdx: number): number {
   let start = declIdx;
   for (let i = declIdx - 1; i >= 0; i--) {
@@ -389,15 +434,14 @@ export function buildOutline(
         }
       }
     }
-    if (
-      !match &&
-      methodRe &&
-      depth >= 1 &&
-      /[{]\s*$/.test(t) &&
-      !t.endsWith(";")
-    ) {
+    if (!match && methodRe && depth >= 1 && !t.endsWith(";")) {
       const m = t.match(methodRe);
-      if (m && m[1] && !NOT_A_METHOD.has(m[1])) {
+      if (
+        m &&
+        m[1] &&
+        !NOT_A_METHOD.has(m[1]) &&
+        methodHeadEnd(lines, i) >= 0
+      ) {
         match = { name: m[1], kind: "method" };
       }
     }
