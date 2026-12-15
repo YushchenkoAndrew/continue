@@ -67,7 +67,7 @@ export const readSymbolTool: Tool = {
   function: {
     name: BuiltInToolNames.ReadSymbol,
     description:
-      'Read one function/class/method by name (e.g. "Class.method"), with line numbers.',
+      'Read one function/class/method by name (e.g. "Class.method"), with line numbers. Follows imported names to where they are declared.',
     parameters: {
       type: "object",
       required: ["filepath", "symbol"],

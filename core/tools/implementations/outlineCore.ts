@@ -541,3 +541,41 @@ export function findSymbolEntries(
   const lower = leaf.toLowerCase();
   return entries.filter((e) => e.name.toLowerCase().includes(lower));
 }
+
+/**
+ * An entry for a declaration whose line is already known (from a language server, say) but that
+ * the pattern rules did not recognise. Extent and leading comments/decorators are found the same
+ * way as for recognised declarations.
+ */
+export function entryAtLine(
+  content: string,
+  filepath: string,
+  declLine: number, // 1-based
+  name: string,
+): OutlineEntry {
+  const lines = content.split(/\r?\n/);
+  const i = Math.min(Math.max(declLine - 1, 0), Math.max(lines.length - 1, 0));
+  const t = (lines[i] ?? "").trim();
+  const indentBased = INDENT_LANGS.has(extOf(filepath));
+  const kind: OutlineKind = /\bclass\b/.test(t)
+    ? "class"
+    : /\binterface\b/.test(t)
+      ? "interface"
+      : /\benum\b/.test(t)
+        ? "enum"
+        : /\btype\b/.test(t)
+          ? "type"
+          : /\b(?:function|def|fn|func)\b|\(.*\)\s*(?::[^=]+)?\{?\s*$/.test(t)
+            ? "function"
+            : "const";
+  const endIdx = indentBased ? indentEnd(lines, i) : braceEnd(lines, i);
+  return {
+    name,
+    kind,
+    startLine: extendOverLeadingTrivia(lines, i) + 1,
+    declLine: i + 1,
+    endLine: endIdx + 1,
+    depth: 0,
+    signature: t.length > 140 ? t.slice(0, 140) + "…" : t,
+  };
+}
