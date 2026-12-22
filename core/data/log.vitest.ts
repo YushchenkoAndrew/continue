@@ -166,6 +166,7 @@ describe("DataLogger", () => {
     it("should actually write data to the local file", async () => {
       // Call the method to log data locally
       await dataLogger.logLocalData(TEST_EVENT);
+      await dataLogger.localLog.flush(); // writing happens in the background
 
       // Verify the file was created
       const filepath = getDevDataFilePath(TEST_EVENT.name, SCHEMA);
@@ -178,9 +179,12 @@ describe("DataLogger", () => {
       expect(fileContent).toContain('"eventName":"tokensGenerated"');
     });
 
-    it("should write agent interaction data to local file", async () => {
+    it("should write agent interaction data to local file when full logging is on", async () => {
+      process.env.CONTINUE_DEV_DATA_LOG = "full";
       // Call the method to log data locally
       await dataLogger.logLocalData(TEST_AGENT_INTERACTION_EVENT);
+      await dataLogger.localLog.flush();
+      delete process.env.CONTINUE_DEV_DATA_LOG;
 
       // Verify the file was created
       const filepath = getDevDataFilePath(
@@ -195,6 +199,133 @@ describe("DataLogger", () => {
       expect(fileContent).toContain('"prompt":"Hello, world!"');
       expect(fileContent).toContain('"completion":"Hello, world!"');
       expect(fileContent).toContain('"tools":["test-tool1"]');
+    });
+
+    it("does not write prompts or completions by default", async () => {
+      const filepath = getDevDataFilePath(
+        TEST_AGENT_INTERACTION_EVENT.name,
+        SCHEMA,
+      );
+      const before = fs.existsSync(filepath)
+        ? fs.readFileSync(filepath, "utf8").length
+        : 0;
+      await dataLogger.logLocalData({
+        name: "chatInteraction",
+        data: {
+          ...TEST_AGENT_INTERACTION_EVENT.data,
+          prompt: "SECRET-PROMPT-TEXT",
+          completion: "SECRET-COMPLETION-TEXT",
+        },
+      } as DevDataLogEvent);
+      await dataLogger.localLog.flush();
+      const added = fs.readFileSync(filepath, "utf8").slice(before);
+      expect(added).toContain('"eventName":"chatInteraction"');
+      expect(added).not.toContain("SECRET-PROMPT-TEXT");
+      expect(added).not.toContain("SECRET-COMPLETION-TEXT");
+    });
+
+    describe("file paths and identifiers in the local log", () => {
+      const ABS = "/home/alice/secret-project/src/payments/charge.ts";
+      const event = (): DevDataLogEvent =>
+        ({
+          name: "editInteraction",
+          data: {
+            prompt: "SECRET-PROMPT-TEXT",
+            completion: "SECRET-COMPLETION-TEXT",
+            modelProvider: "openai",
+            modelName: "gpt-4",
+            modelTitle: "gpt-4",
+            filepath: ABS,
+          },
+        }) as DevDataLogEvent;
+
+      async function logged(env: Record<string, string>) {
+        const filepath = getDevDataFilePath("editInteraction", SCHEMA);
+        const before = fs.existsSync(filepath)
+          ? fs.readFileSync(filepath, "utf8").length
+          : 0;
+        Object.assign(process.env, env);
+        try {
+          await dataLogger.logLocalData(event());
+          await dataLogger.localLog.flush();
+        } finally {
+          for (const k of Object.keys(env)) delete process.env[k];
+        }
+        return fs.readFileSync(filepath, "utf8").slice(before);
+      }
+
+      it("keeps only the extension of a path by default, and blanks the user token", async () => {
+        const added = await logged({});
+        expect(added).toContain('"filepath":"*.ts"');
+        expect(added).not.toContain("alice");
+        expect(added).not.toContain("secret-project");
+        expect(added).not.toContain("test-user-token");
+        expect(added).not.toContain("SECRET-PROMPT-TEXT");
+      });
+
+      it("writes a stable hash with CONTINUE_DEV_DATA_PATHS=hash", async () => {
+        const a = await logged({ CONTINUE_DEV_DATA_PATHS: "hash" });
+        const b = await logged({ CONTINUE_DEV_DATA_PATHS: "hash" });
+        const hashA = /"filepath":"([0-9a-f]{12}\.ts)"/.exec(a)?.[1];
+        expect(hashA).toBeDefined();
+        expect(/"filepath":"([^"]*)"/.exec(b)?.[1]).toBe(hashA);
+        expect(a).not.toContain("alice");
+      });
+
+      it("writes the path only when asked to (paths=full, or full logging)", async () => {
+        expect(await logged({ CONTINUE_DEV_DATA_PATHS: "full" })).toContain(
+          ABS,
+        );
+        const full = await logged({ CONTINUE_DEV_DATA_LOG: "full" });
+        expect(full).toContain(ABS);
+        expect(full).toContain("SECRET-PROMPT-TEXT");
+      });
+    });
+
+    it("writes nothing when logging is off", async () => {
+      const filepath = getDevDataFilePath(TEST_EVENT.name, SCHEMA);
+      const size = () =>
+        fs.existsSync(filepath) ? fs.statSync(filepath).size : 0;
+      await dataLogger.logLocalData(TEST_EVENT); // default mode: one line
+      await dataLogger.localLog.flush();
+      const before = size();
+      expect(before).toBeGreaterThan(0);
+
+      process.env.CONTINUE_DEV_DATA_LOG = "off";
+      await dataLogger.logLocalData(TEST_EVENT);
+      await dataLogger.localLog.flush();
+      delete process.env.CONTINUE_DEV_DATA_LOG;
+      expect(size()).toBe(before);
+    });
+  });
+
+  describe("file destinations", () => {
+    it("receive the data of the configured level, written in the background", async () => {
+      const destDir = fs.mkdtempSync(path.join(tempDir, "dest-"));
+      const destination = `file://${destDir}`;
+      await dataLogger.logToOneDestination(
+        { destination, schema: SCHEMA, level: "noCode" } as any,
+        {
+          name: "editInteraction",
+          data: {
+            prompt: "SECRET-PROMPT-TEXT",
+            completion: "SECRET-COMPLETION-TEXT",
+            modelProvider: "openai",
+            modelName: "gpt-4",
+            modelTitle: "gpt-4",
+            filepath: "/home/alice/x/y.ts",
+          },
+        } as DevDataLogEvent,
+      );
+      await dataLogger.destinationLog.flush();
+      const text = fs.readFileSync(
+        path.join(destDir, SCHEMA, "editInteraction.jsonl"),
+        "utf8",
+      );
+      expect(text).toContain('"eventName":"editInteraction"');
+      expect(text).toContain('"modelName":"gpt-4"');
+      expect(text).not.toContain("SECRET-PROMPT-TEXT");
+      expect(text).not.toContain("SECRET-COMPLETION-TEXT");
     });
   });
 

@@ -1,5 +1,13 @@
 import { ctxItemToRifWithContents } from "core/commands/util";
-import { memo, useEffect, useMemo, useRef } from "react";
+import {
+  Fragment,
+  memo,
+  MutableRefObject,
+  ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { useRemark } from "react-remark";
 import rehypeKatex from "rehype-katex";
 import remarkMath from "remark-math";
@@ -17,12 +25,15 @@ import { useAppSelector } from "../../redux/hooks";
 import { selectUIConfig } from "../../redux/slices/configSlice";
 import { getContextItemsFromHistory } from "../../redux/thunks/updateFileSymbols";
 import { getFontSize } from "../../util";
+import { markdownProbe } from "../../util/markdownProbe";
+import { renderProbe } from "../../util/renderProbe";
+import { samePrefix } from "../../util/historyPrefix";
 import { ToolTip } from "../gui/Tooltip";
 import FilenameLink from "./FilenameLink";
 import "./katex.css";
 import "./markdown.css";
 import MermaidBlock from "./MermaidBlock";
-import { rehypeHighlightPlugin } from "./rehypeHighlightPlugin";
+import { rehypeHighlightWhen } from "./rehypeHighlightPlugin";
 import { SecureImageComponent } from "./SecureImageComponent";
 import { StepContainerPreToolbar } from "./StepContainerPreToolbar";
 import SymbolLink from "./SymbolLink";
@@ -30,6 +41,7 @@ import { SyntaxHighlightedPre } from "./SyntaxHighlightedPre";
 import { isSymbolNotRif, matchCodeToSymbolOrFile } from "./utils";
 import { fixDoubleDollarNewLineLatex } from "./utils/fixDoubleDollarLatex";
 import { patchNestedMarkdown } from "./utils/patchNestedMarkdown";
+import { MarkdownSegmenter } from "./utils/markdownSegmenter";
 import { remarkTables } from "./utils/remarkTables";
 
 const StyledMarkdown = styled.div<{
@@ -214,6 +226,12 @@ interface StyledMarkdownPreviewProps {
   toolCallId?: string;
   expandCodeblocks?: boolean;
   collapsible?: boolean;
+  /**
+   * The source is still being streamed. Finished blocks are then rendered once and kept, and only
+   * the last block is re-processed. When this turns false the whole message is rendered in one
+   * pass, which is exactly what a message that was never streamed gets.
+   */
+  streaming?: boolean;
 }
 
 const HLJS_LANGUAGE_CLASSNAME_PREFIX = "language-";
@@ -244,44 +262,37 @@ function getCodeChildrenContent(children: any) {
   return undefined;
 }
 
-const StyledMarkdownPreview = memo(function StyledMarkdownPreview(
-  props: StyledMarkdownPreviewProps,
-) {
-  // The refs are a workaround because rehype options are stored on initiation
-  // So they won't use the most up-to-date state values
-  // So in this case we just put them in refs
+/** State that every block of one message shares. */
+interface SharedMarkdownState {
+  pastFileInfoRef: MutableRefObject<{ symbols: any[]; rifs: any[] }>;
+  itemIndexRef: MutableRefObject<number | undefined>;
+  codeblockStreamIds: MutableRefObject<string[]>;
+}
 
-  // The logic here is to get file names from
-  // 1. Context items found in past messages
-  // 2. Toolbar Codeblocks found in past messages
-  const history = useAppSelector((state) => state.session.history);
-  const allSymbols = useAppSelector((state) => state.session.symbols);
-  const pastFileInfo = useMemo(() => {
-    const index = props.itemIndex;
-    if (index === undefined) {
-      return {
-        symbols: [],
-        rifs: [],
-      };
-    }
-    const pastContextItems = getContextItemsFromHistory(history, index);
-    const rifs = pastContextItems.map((item) =>
-      ctxItemToRifWithContents(item, true),
-    );
-    const symbols = Object.entries(allSymbols)
-      .filter((e) => pastContextItems.find((item) => item.uri!.value === e[0]))
-      .map((f) => f[1])
-      .flat();
+interface MarkdownBodyProps extends Omit<
+  StyledMarkdownPreviewProps,
+  "source" | "streaming"
+> {
+  source: string;
+  /** Code blocks in the blocks before this one, so `data-codeblockindex` stays message-global. */
+  codeBlocksBefore: number;
+  /** This is the last top-level node of the message (decides `data-islastcodeblock`). */
+  isLastBlock: boolean;
+  highlight: boolean;
+  allSymbols: unknown;
+  shared: SharedMarkdownState;
+}
 
-    return {
-      symbols,
-      rifs,
-    };
-  }, [props.itemIndex, history, allSymbols]);
-  const pastFileInfoRef = useUpdatingRef(pastFileInfo);
-  const itemIndexRef = useUpdatingRef(props.itemIndex);
-
-  const codeblockStreamIds = useRef<string[]>([]);
+/**
+ * Renders one piece of Markdown through the full remark/rehype pipeline. For a message that is not
+ * streaming this is the whole message; while streaming it is one block of it.
+ */
+const MarkdownBody = memo(function MarkdownBody(props: MarkdownBodyProps) {
+  const { pastFileInfoRef, itemIndexRef, codeblockStreamIds } = props.shared;
+  // Read when the pipeline runs: the processor is built once (see the note in useRemark options)
+  const codeBlocksBeforeRef = useUpdatingRef(props.codeBlocksBefore);
+  const isLastBlockRef = useUpdatingRef(props.isLastBlock);
+  const highlightRef = useUpdatingRef(props.highlight);
 
   const [reactContent, setMarkdownSource] = useRemark({
     remarkPlugins: [
@@ -294,7 +305,8 @@ const StyledMarkdownPreview = memo(function StyledMarkdownPreview(
       ],
       () => (tree: any) => {
         const lastNode = tree.children[tree.children.length - 1];
-        const lastCodeNode = lastNode.type === "code" ? lastNode : null;
+        const lastCodeNode =
+          isLastBlockRef.current && lastNode?.type === "code" ? lastNode : null;
 
         visit(tree, "code", (node: any) => {
           if (!node.lang) {
@@ -320,14 +332,14 @@ const StyledMarkdownPreview = memo(function StyledMarkdownPreview(
     rehypePlugins: [
       rehypeKatex as any,
       {},
-      rehypeHighlightPlugin(),
+      rehypeHighlightWhen(() => highlightRef.current),
       // Note: An empty obj is the default behavior, but leaving this here for scaffolding to
       // add unsupported languages in the future. We will need to install the `lowlight` package
       // to use the `common` language set in addition to unsupported languages.
       // https://github.com/highlightjs/highlight.js/blob/main/SUPPORTED_LANGUAGES.md
       () => {
-        let codeBlockIndex = 0;
         return (tree) => {
+          let codeBlockIndex = codeBlocksBeforeRef.current;
           visit(tree, { tagName: "pre" }, (node: any) => {
             // Add an index (0, 1, 2, etc...) to each code block.
             node.properties = { "data-codeblockindex": codeBlockIndex };
@@ -431,22 +443,132 @@ const StyledMarkdownPreview = memo(function StyledMarkdownPreview(
   });
 
   useEffect(() => {
-    setMarkdownSource(
-      // some patches to source markdown are applied here:
-      fixDoubleDollarNewLineLatex(patchNestedMarkdown(props.source ?? "")),
+    markdownProbe(props.source.length, () => setMarkdownSource(props.source));
+  }, [props.source, props.allSymbols, props.isLastBlock, props.highlight]);
+
+  return <>{reactContent}</>;
+});
+
+const StyledMarkdownPreview = memo(function StyledMarkdownPreview(
+  props: StyledMarkdownPreviewProps,
+) {
+  renderProbe("StyledMarkdownPreview");
+  // The refs are a workaround because rehype options are stored on initiation
+  // So they won't use the most up-to-date state values
+  // So in this case we just put them in refs
+
+  // The logic here is to get file names from
+  // 1. Context items found in past messages
+  // 2. Toolbar Codeblocks found in past messages
+  // Only the messages up to this one matter here. Subscribing to the whole history made every
+  // message in the conversation recompute this on every streamed update (measured: ~2 ms per
+  // update at 60 messages, ~7.5 ms at 120); with the prefix check only the streaming message does.
+  const prefixLength = (props.itemIndex ?? -1) + 1;
+  const history = useAppSelector(
+    (state) => state.session.history,
+    (a, b) => samePrefix(a, b, prefixLength),
+  );
+  const allSymbols = useAppSelector((state) => state.session.symbols);
+  const pastFileInfo = useMemo(() => {
+    const index = props.itemIndex;
+    if (index === undefined) {
+      return {
+        symbols: [],
+        rifs: [],
+      };
+    }
+    const pastContextItems = getContextItemsFromHistory(history, index);
+    const rifs = pastContextItems.map((item) =>
+      ctxItemToRifWithContents(item, true),
     );
-  }, [props.source, allSymbols]);
+    const symbols = Object.entries(allSymbols)
+      .filter((e) => pastContextItems.find((item) => item.uri!.value === e[0]))
+      .map((f) => f[1])
+      .flat();
+
+    return {
+      symbols,
+      rifs,
+    };
+  }, [props.itemIndex, history, allSymbols]);
+  const pastFileInfoRef = useUpdatingRef(pastFileInfo);
+  const itemIndexRef = useUpdatingRef(props.itemIndex);
+  const codeblockStreamIds = useRef<string[]>([]);
+  const shared = useMemo<SharedMarkdownState>(
+    () => ({ pastFileInfoRef, itemIndexRef, codeblockStreamIds }),
+    [],
+  );
+
+  // some patches to source markdown are applied here:
+  const source = useMemo(
+    () => fixDoubleDollarNewLineLatex(patchNestedMarkdown(props.source ?? "")),
+    [props.source],
+  );
+
+  const segmenter = useRef<MarkdownSegmenter>();
+  const segmentation = useMemo(() => {
+    if (!props.streaming) return null;
+    segmenter.current ??= new MarkdownSegmenter();
+    return segmenter.current.update(source);
+  }, [source, props.streaming]);
+  if (!props.streaming) segmenter.current = undefined;
 
   const uiConfig = useAppSelector(selectUIConfig);
   const codeWrapState = uiConfig?.codeWrap ? "pre-wrap" : "pre";
+
+  const {
+    source: _source,
+    streaming: _streaming,
+    className: _className,
+    scrollLocked: _scrollLocked,
+    itemIndex: _itemIndex,
+    useParentBackgroundColor,
+    ...bodyProps
+  } = props;
+
+  let content: ReactNode;
+  if (!segmentation) {
+    content = (
+      <MarkdownBody
+        {...bodyProps}
+        source={source}
+        codeBlocksBefore={0}
+        isLastBlock
+        highlight
+        allSymbols={allSymbols}
+        shared={shared}
+      />
+    );
+  } else {
+    // Finished blocks keep their keys and props, so React skips them. The newline between blocks
+    // is what the single-pass renderer puts between top-level nodes.
+    const blocks = [...segmentation.blocks, segmentation.tail];
+    content = blocks.map((block, i) => {
+      const isTail = i === blocks.length - 1;
+      return (
+        <Fragment key={block.start}>
+          {i > 0 && "\n"}
+          <MarkdownBody
+            {...bodyProps}
+            source={block.source}
+            codeBlocksBefore={block.codeBlocksBefore}
+            isLastBlock={isTail}
+            highlight={!(isTail && segmentation.tailHasOpenFence)}
+            allSymbols={allSymbols}
+            shared={shared}
+          />
+        </Fragment>
+      );
+    });
+  }
 
   return (
     <StyledMarkdown
       fontSize={getFontSize()}
       whiteSpace={codeWrapState}
-      bgColor={props.useParentBackgroundColor ? "" : vscBackground}
+      bgColor={useParentBackgroundColor ? "" : vscBackground}
     >
-      {reactContent}
+      {content}
     </StyledMarkdown>
   );
 });

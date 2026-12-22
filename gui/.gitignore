@@ -27,3 +27,7 @@ dist-ssr
 coverage
 # Sentry Config File
 .env.sentry-build-plugin
+
+# benchmark output
+dist-bench
+bench-results

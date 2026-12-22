@@ -10,7 +10,7 @@ import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { resolveInputPath } from "../../util/pathResolver";
 import { findUriInDirs } from "../../util/uri";
 import { getStringArg } from "../parseArgs";
-import { resolvePosition } from "../languageIntel/position";
+import { resolvePosition } from "../languageIntel/indexedPosition";
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -67,8 +67,13 @@ async function prepare(args: any, extras: ToolExtras) {
   }
   throwIfFileIsSecurityConcern(resolved.displayPath);
   const content = await extras.ide.readFile(resolved.uri);
-  const pos = resolvePosition(content, resolved.displayPath, args);
-  return { uri: resolved.uri, pos, display: resolved.displayPath };
+  const pos = await resolvePosition(extras.ide, resolved.uri, content, args);
+  return {
+    uri: resolved.uri,
+    pos,
+    display: resolved.displayPath,
+    note: pos.note,
+  };
 }
 
 async function formatLocations(
@@ -99,8 +104,14 @@ async function formatLocations(
   return rows.join("\n") + footer;
 }
 
-function result(name: string, content: string) {
-  return [{ name, description: name, content }];
+function result(name: string, content: string, note?: string) {
+  return [
+    {
+      name,
+      description: name,
+      content: note ? `${note}\n${content}` : content,
+    },
+  ];
 }
 
 function makeLocationTool(
@@ -108,7 +119,7 @@ function makeLocationTool(
   label: string,
 ): ToolImpl {
   return async (args, extras) => {
-    const { uri, pos, display } = await prepare(args, extras);
+    const { uri, pos, display, note } = await prepare(args, extras);
     const res = await extras.ide.languageQuery!({
       kind,
       filepath: uri,
@@ -119,6 +130,7 @@ function makeLocationTool(
       return result(
         label,
         `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
+        note,
       );
     }
     const locs = res.locations ?? [];
@@ -126,6 +138,7 @@ function makeLocationTool(
       return result(
         label,
         `No ${label.toLowerCase()} found for ${display}:${pos.line + 1}:${pos.character + 1}. ${res.message ?? ""}`.trim(),
+        note,
       );
     }
     const limit = clampInt(args.limit, DEFAULT_LIMIT, 1, MAX_LIMIT);
@@ -133,6 +146,7 @@ function makeLocationTool(
     return result(
       label,
       `${locs.length} result(s), verified by the language provider:\n${await formatLocations(locs, extras, offset, limit)}`,
+      note,
     );
   };
 }
@@ -149,7 +163,7 @@ export const getImplementationsImpl = makeLocationTool(
 );
 
 export const getHoverInfoImpl: ToolImpl = async (args, extras) => {
-  const { uri, pos } = await prepare(args, extras);
+  const { uri, pos, note } = await prepare(args, extras);
   const res = await extras.ide.languageQuery!({
     kind: "hover",
     filepath: uri,
@@ -160,12 +174,14 @@ export const getHoverInfoImpl: ToolImpl = async (args, extras) => {
     return result(
       "Hover",
       `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
+      note,
     );
   }
   const text = res.hover ?? res.message ?? "No hover information.";
   return result(
     "Hover",
     text.length > 1800 ? text.slice(0, 1800) + "\n…[truncated]" : text,
+    note,
   );
 };
 
@@ -192,7 +208,7 @@ async function formatCalls(
 }
 
 export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
-  const { uri, pos } = await prepare(args, extras);
+  const { uri, pos, note } = await prepare(args, extras);
   const direction =
     args.direction === "incoming" || args.direction === "outgoing"
       ? args.direction
@@ -211,6 +227,7 @@ export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
       return result(
         "Call hierarchy",
         `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
+        note,
       );
     }
     const calls = res.calls ?? [];
@@ -226,5 +243,5 @@ export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
           : "(none)"),
     );
   }
-  return result("Call hierarchy", sections.join("\n"));
+  return result("Call hierarchy", sections.join("\n"), note);
 };

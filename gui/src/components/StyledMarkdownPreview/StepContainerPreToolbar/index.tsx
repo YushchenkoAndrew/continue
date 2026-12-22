@@ -13,6 +13,7 @@ import {
   selectApplyStateByToolCallId,
 } from "../../../redux/slices/sessionSlice";
 import { getFontSize } from "../../../util";
+import { renderProbe } from "../../../util/renderProbe";
 import Spinner from "../../gui/Spinner";
 import { isTerminalCodeBlock } from "../utils";
 import { ApplyActions } from "./ApplyActions";
@@ -56,8 +57,11 @@ export function StepContainerPreToolbar({
   disableManualApply,
   collapsible,
 }: StepContainerPreToolbarProps) {
+  renderProbe("CodeBlockToolbar");
   const ideMessenger = useContext(IdeMessengerContext);
-  const history = useAppSelector((state) => state.session.history);
+  // Only the length is needed (isLastItem). Selecting the whole array re-rendered every code-block
+  // toolbar on every streamed update.
+  const historyLength = useAppSelector((state) => state.session.history.length);
   const [isExpanded, setIsExpanded] = useState(expanded ?? true);
 
   const [relativeFilepathUri, setRelativeFilepathUri] = useState<string | null>(
@@ -126,8 +130,8 @@ export function StepContainerPreToolbar({
   const isStreaming = useAppSelector((store) => store.session.isStreaming);
 
   const isLastItem = useMemo(() => {
-    return itemIndex === history.length - 1;
-  }, [history.length, itemIndex]);
+    return itemIndex === historyLength - 1;
+  }, [historyLength, itemIndex]);
 
   const isGeneratingCodeBlock = isLastItem && isLastCodeblock && isStreaming;
 

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Continue rendering benchmark</title>
+    <style>
+      /* a dark VS Code theme, so layout and colours resemble the real webview */
+      :root {
+        --vscode-font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+        --vscode-font-size: 13px;
+        --vscode-editor-font-family: Menlo, Consolas, "DejaVu Sans Mono", monospace;
+        --vscode-editor-background: #1e1e1e;
+        --vscode-sideBar-background: #252526;
+        --vscode-editor-foreground: #d4d4d4;
+        --vscode-foreground: #cccccc;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #252526;
+        color: #cccccc;
+        font-family: var(--vscode-font-family);
+        font-size: 13px;
+      }
+      #root {
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./bench.tsx"></script>
+  </body>
+</html>

@@ -1,6 +1,8 @@
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { validateSearchAndReplaceFilepath } from "core/edit/searchAndReplace/validateArgs";
-import { resolvePosition } from "core/tools/languageIntel/position";
+import { resolvePositionWith } from "core/tools/languageIntel/position";
+import { extractWithLanguageServer } from "core/tools/symbols/lspProvider";
+import { emptyIndex } from "core/tools/symbols/types";
 import { applyTextEdits } from "core/tools/languageIntel/textEdits";
 import { applyForEditTool } from "../../redux/thunks/handleApplyStateUpdate";
 import { ClientToolImpl } from "./callClientTool";
@@ -29,7 +31,28 @@ export const renameSymbolImpl: ClientToolImpl = async (
   }
   const uri = await validateSearchAndReplaceFilepath(args.filepath, ide);
   const content = await ide.readFile(uri);
-  const pos = resolvePosition(content, String(args.filepath), args);
+  // The GUI has no parser: the symbol index is the language server's document symbols alone.
+  // When that is unavailable the position falls back to a labelled guess, refused below.
+  const pos = await resolvePositionWith(
+    async (text) => {
+      const r = await extractWithLanguageServer(ide, uri, "", text);
+      return r.ok
+        ? r.index
+        : emptyIndex(uri, "", text.split(/\r?\n/).length, "unsupported", [
+            r.reason,
+          ]);
+    },
+    content,
+    args,
+  );
+  if (pos.note) {
+    // The position was a guess (first mention of a name the symbol index could not place).
+    // Renaming the wrong occurrence is a write, so a precise position is required here.
+    throw new ContinueError(
+      ContinueErrorReason.Unspecified,
+      `${pos.note} Rename needs an exact target: pass line (and column) of the symbol to rename. Nothing was changed.`,
+    );
+  }
 
   const res = await ide.languageQuery({
     kind: "rename",

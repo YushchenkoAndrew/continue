@@ -32,7 +32,7 @@ export const fileOutlineTool: Tool = {
   function: {
     name: BuiltInToolNames.FileOutline,
     description:
-      "List classes/functions/methods of a file with line ranges. Use first on large files.",
+      "List the declarations of a file (classes, members, functions, types) with line ranges. Use first on large files.",
     parameters: {
       type: "object",
       required: ["filepath"],
@@ -42,6 +42,10 @@ export const fileOutlineTool: Tool = {
           description: "Path relative to workspace root",
         },
         query: { type: "string", description: "Optional name filter" },
+        offset: {
+          type: "number",
+          description: "Skip this many entries (for long outlines)",
+        },
       },
     },
   },
@@ -67,7 +71,7 @@ export const readSymbolTool: Tool = {
   function: {
     name: BuiltInToolNames.ReadSymbol,
     description:
-      'Read one function/class/method by name (e.g. "Class.method"), with line numbers. Follows imported names to where they are declared.',
+      'Read one declaration of a file by name (e.g. "Class.method"), with line numbers. Only reads this file; for an imported name use find_definition.',
     parameters: {
       type: "object",
       required: ["filepath", "symbol"],

@@ -1,9 +1,11 @@
 import type {
+  LanguageQueryDocumentSymbol,
   LanguageQuery,
   LanguageQueryCall,
   LanguageQueryLocation,
   LanguageQueryResult,
 } from "core";
+import { hashText } from "core/util/textHash";
 import * as vscode from "vscode";
 
 const PROVIDER_COMMANDS: Partial<Record<LanguageQuery["kind"], string>> = {
@@ -61,6 +63,124 @@ function hoverText(hovers: vscode.Hover[] | undefined): string {
     .join("\n\n");
 }
 
+const SYMBOL_TIMEOUT_MS = 5000;
+
+function toSymbolRange(r: vscode.Range) {
+  return {
+    startLine: r.start.line,
+    startCharacter: r.start.character,
+    endLine: r.end.line,
+    endCharacter: r.end.character,
+  };
+}
+
+function fromDocumentSymbol(
+  s: vscode.DocumentSymbol,
+): LanguageQueryDocumentSymbol {
+  return {
+    name: s.name,
+    detail: s.detail || undefined,
+    kind: s.kind,
+    range: toSymbolRange(s.range),
+    selectionRange: toSymbolRange(s.selectionRange),
+    children: (s.children ?? []).map(fromDocumentSymbol),
+  };
+}
+
+/**
+ * Providers answer with DocumentSymbol[] (a tree) or SymbolInformation[] (flat, with
+ * containerName). Both become one tree; the flat form is nested by range containment.
+ */
+function symbolTree(raw: any[]): LanguageQueryDocumentSymbol[] {
+  if (raw.length === 0) return [];
+  if (!("location" in raw[0]))
+    return (raw as vscode.DocumentSymbol[]).map(fromDocumentSymbol);
+
+  const flat = (raw as vscode.SymbolInformation[])
+    .map((s) => ({
+      name: s.name,
+      detail: s.containerName || undefined,
+      kind: s.kind,
+      range: toSymbolRange(s.location.range),
+      selectionRange: toSymbolRange(s.location.range),
+      children: [] as LanguageQueryDocumentSymbol[],
+    }))
+    // enclosing symbols first: earlier start, then larger extent
+    .sort(
+      (a, b) =>
+        a.range.startLine - b.range.startLine ||
+        a.range.startCharacter - b.range.startCharacter ||
+        b.range.endLine - a.range.endLine ||
+        b.range.endCharacter - a.range.endCharacter,
+    );
+  const roots: LanguageQueryDocumentSymbol[] = [];
+  const stack: LanguageQueryDocumentSymbol[] = [];
+  const contains = (
+    o: LanguageQueryDocumentSymbol,
+    i: LanguageQueryDocumentSymbol,
+  ) =>
+    (o.range.startLine < i.range.startLine ||
+      (o.range.startLine === i.range.startLine &&
+        o.range.startCharacter <= i.range.startCharacter)) &&
+    (o.range.endLine > i.range.endLine ||
+      (o.range.endLine === i.range.endLine &&
+        o.range.endCharacter >= i.range.endCharacter));
+  for (const sym of flat) {
+    while (stack.length > 0 && !contains(stack[stack.length - 1], sym))
+      stack.pop();
+    (stack.length > 0 ? stack[stack.length - 1].children : roots).push(sym);
+    stack.push(sym);
+  }
+  return roots;
+}
+
+async function documentSymbols(uri: vscode.Uri): Promise<LanguageQueryResult> {
+  const document = await vscode.workspace.openTextDocument(uri);
+  // The snapshot the provider is asked about: version and text as the editor holds them now.
+  const version = document.version;
+  const textHash = hashText(document.getText());
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), SYMBOL_TIMEOUT_MS);
+  });
+  const answer = Promise.resolve(
+    vscode.commands.executeCommand<any[]>(
+      "vscode.executeDocumentSymbolProvider",
+      uri,
+    ),
+  );
+  const raw = await Promise.race([answer, timeout]).finally(() =>
+    clearTimeout(timer),
+  );
+  if (raw === "timeout") {
+    return {
+      supported: false,
+      message:
+        "The document symbol provider did not answer in time (still starting?).",
+    };
+  }
+  // An edit while the provider was working means its ranges may describe a different text.
+  if (document.version !== version) {
+    return {
+      supported: false,
+      message: "The document changed while its symbols were being computed.",
+    };
+  }
+  if (!raw || raw.length === 0) {
+    return {
+      supported: false,
+      message:
+        "No document symbol provider answered for this file (language extension missing or not ready).",
+    };
+  }
+  return {
+    supported: true,
+    symbols: symbolTree(raw),
+    documentVersion: version,
+    textHash,
+  };
+}
+
 function symbolKindName(kind: vscode.SymbolKind): string {
   return (vscode.SymbolKind[kind] ?? "symbol").toLowerCase();
 }
@@ -115,6 +235,8 @@ export async function runLanguageQuery(
   const uri = vscode.Uri.parse(query.filepath);
   const position = new vscode.Position(query.line, query.character);
   try {
+    if (query.kind === "documentSymbols") return await documentSymbols(uri);
+
     // Providers only answer for documents the extension host knows about.
     await vscode.workspace.openTextDocument(uri);
 

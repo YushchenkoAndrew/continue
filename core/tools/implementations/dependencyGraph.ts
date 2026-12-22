@@ -1,7 +1,7 @@
 import { ToolImpl } from ".";
 import { ToolExtras } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
-import { resolvePosition } from "../languageIntel/position";
+import { resolvePosition } from "../languageIntel/indexedPosition";
 import {
   getProjectIndex,
   toFileUri,
@@ -56,8 +56,15 @@ async function symbolUsage(
 ): Promise<string> {
   const uri = toFileUri(index, target);
   const content = await extras.ide.readFile(uri);
-  const pos = resolvePosition(content, target, { symbol });
-  if (extras.ide.languageQuery) {
+  // The symbol may be ambiguous or absent in the target file; the textual fallback below then
+  // applies (and is labelled as inferred), as it did when no language provider was available.
+  let pos: Awaited<ReturnType<typeof resolvePosition>> | undefined;
+  try {
+    pos = await resolvePosition(extras.ide, uri, content, { symbol });
+  } catch {
+    pos = undefined;
+  }
+  if (extras.ide.languageQuery && pos) {
     const res = await extras.ide.languageQuery({
       kind: "references",
       filepath: uri,
@@ -76,7 +83,7 @@ async function symbolUsage(
           ([f, ls]) =>
             `  ${f}: lines ${ls.slice(0, 6).join(",")}${ls.length > 6 ? ` (+${ls.length - 6})` : ""}`,
         );
-      return `Uses of ${symbol} (verified by language provider, ${res.locations.length} refs in ${byFile.size} files):\n${rows.join("\n")}`;
+      return `${pos.note ? `${pos.note}\n` : ""}Uses of ${symbol} (verified by language provider, ${res.locations.length} refs in ${byFile.size} files):\n${rows.join("\n")}`;
     }
   }
   // Fallback: textual mention in importing files. Explicitly labelled as inferred.

@@ -313,7 +313,8 @@ export type LanguageQueryKind =
   | "hover"
   | "incomingCalls"
   | "outgoingCalls"
-  | "rename";
+  | "rename"
+  | "documentSymbols";
 
 /** Position-based query answered by the IDE's registered language providers (0-based). */
 export interface LanguageQuery {
@@ -343,10 +344,40 @@ export interface LanguageQueryTextEdit extends LanguageQueryLocation {
   newText: string;
 }
 
+/**
+ * One node of a document's symbol tree as the IDE's providers report it (0-based positions).
+ * Hierarchical and flat provider answers are both returned as a tree.
+ */
+export interface LanguageQueryDocumentSymbol {
+  name: string;
+  detail?: string;
+  kind: number; // SymbolKind
+  range: {
+    startLine: number;
+    startCharacter: number;
+    endLine: number;
+    endCharacter: number;
+  };
+  selectionRange: {
+    startLine: number;
+    startCharacter: number;
+    endLine: number;
+    endCharacter: number;
+  };
+  children: LanguageQueryDocumentSymbol[];
+}
+
 export interface LanguageQueryResult {
   /** false when no provider answered (language extension missing / not ready) */
   supported: boolean;
   message?: string;
+  /**
+   * documentSymbols: the tree, and the identity of the document snapshot it was computed for
+   * (the editor's document version, and a hash of its text from core/util/textHash).
+   */
+  symbols?: LanguageQueryDocumentSymbol[];
+  documentVersion?: number;
+  textHash?: string;
   locations?: LanguageQueryLocation[];
   hover?: string;
   calls?: LanguageQueryCall[];

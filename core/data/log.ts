@@ -15,6 +15,12 @@ import { Core } from "../core.js";
 import { ContinueConfig, IdeInfo, IdeSettings } from "../index.js";
 import { getDevDataFilePath } from "../util/paths.js";
 import { joinPathsToUri } from "../util/uri.js";
+import {
+  makeSaltProvider,
+  readPathMode,
+  sanitizeForLocalLog,
+} from "./devDataSanitize.js";
+import { BoundedAppendLog, readDevDataSettings } from "./devDataWriter.js";
 
 const DEFAULT_DEV_DATA_LEVEL: DataLogLevel = "all";
 export const LOCAL_DEV_DATA_VERSION = "0.2.0";
@@ -68,20 +74,56 @@ export class DataLogger {
     return newBody;
   }
 
+  /**
+   * Local files in ~/.continue/dev_data. By default only the "noCode" form of each event is kept
+   * (no prompts, completions or code). Full content is written only when the user sets
+   * CONTINUE_DEV_DATA_LOG=full; see devDataWriter.ts for the size limits and rotation.
+   */
+  readonly localLog = new BoundedAppendLog({
+    settings: () => readDevDataSettings(),
+  });
+
+  /**
+   * Files that the user configured as `data:` destinations. Written like the local log (queued,
+   * appended in the background, never blocking or failing the request) but never rotated away
+   * silently below a generous size, because the user chose to collect this data.
+   */
+  readonly destinationLog = new BoundedAppendLog({
+    settings: () => ({
+      mode: "metrics",
+      maxFileBytes: 256 * 1024 * 1024,
+      maxFiles: 5,
+      paths: "full",
+    }),
+  });
+
+  private readonly pathSalt = makeSaltProvider(() =>
+    path.dirname(
+      path.dirname(getDevDataFilePath("autocomplete", LOCAL_DEV_DATA_VERSION)),
+    ),
+  );
+
   async logLocalData(event: DevDataLogEvent) {
     try {
+      const { mode } = readDevDataSettings();
+      if (mode === "off") return;
+      const level = mode === "full" ? "all" : "noCode";
+      const localSchema =
+        devDataVersionedSchemas[LOCAL_DEV_DATA_VERSION][level][event.name];
+
+      if (!localSchema) {
+        // an event type without a content-free form is not written in the default mode
+        if (mode === "full") {
+          throw new Error(
+            `Schema ${LOCAL_DEV_DATA_VERSION} doesn't exist at level "all"`,
+          );
+        }
+        return;
+      }
       const filepath: string = getDevDataFilePath(
         event.name,
         LOCAL_DEV_DATA_VERSION,
       );
-      const localSchema =
-        devDataVersionedSchemas[LOCAL_DEV_DATA_VERSION]["all"][event.name];
-
-      if (!localSchema) {
-        throw new Error(
-          `Schema ${LOCAL_DEV_DATA_VERSION} doesn't exist at level "all"`,
-        );
-      }
 
       const eventDataWithBaseValues = await this.addBaseValues(
         event.data,
@@ -92,9 +134,16 @@ export class DataLogger {
 
       const parsed = localSchema?.safeParse(eventDataWithBaseValues);
       if (parsed?.success) {
-        fs.writeFileSync(filepath, `${JSON.stringify(parsed.data)}\n`, {
-          flag: "a",
-        });
+        // Paths and the user token are removed unless the user opted in to full logging or to
+        // full paths (see devDataSanitize.ts)
+        const { paths } = readDevDataSettings();
+        const record =
+          mode === "full" || paths === "full"
+            ? parsed.data
+            : sanitizeForLocalLog(parsed.data, { paths, salt: this.pathSalt });
+        // queued and written in the background, size-limited and rotated: never blocks the
+        // request and a failing disk never fails it
+        this.localLog.write(filepath, JSON.stringify(record));
       }
     } catch (error) {
       console.error("Error logging local dev data:", error);
@@ -102,7 +151,7 @@ export class DataLogger {
   }
 
   async logDevData(event: DevDataLogEvent) {
-    // Local logs (always on for all levels)
+    // Local log: content-free by default, see logLocalData
     await this.logLocalData(event);
 
     // Remote logs
@@ -216,16 +265,15 @@ export class DataLogger {
           );
         }
       } else if (uriComponents.scheme === "file") {
-        // Write to jsonc file for local file URIs
+        // Write to jsonl file for local file URIs. This is the data at the configured level, like
+        // the http destinations get (it used to be the unfiltered event, so a "noCode" file
+        // destination still received prompts and code), and it is written in the background.
         const dirUri = joinPathsToUri(dataConfig.destination, schema);
         const dirPath = fileURLToPath(dirUri);
 
-        if (!fs.existsSync(dirPath)) {
-          fs.mkdirSync(dirPath, { recursive: true });
-        }
+        await fs.promises.mkdir(dirPath, { recursive: true });
         const filepath = path.join(dirPath, `${event.name}.jsonl`);
-        const jsonLine = JSON.stringify(event.data);
-        fs.writeFileSync(filepath, `${jsonLine}\n`, { flag: "a" });
+        this.destinationLog.write(filepath, JSON.stringify(parsed));
       } else {
         throw new Error(`Unsupported URI scheme ${uriComponents.scheme}`);
       }

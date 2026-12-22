@@ -147,6 +147,7 @@ function ThinkingBlockPeek({
                     useParentBackgroundColor
                     source={content}
                     itemIndex={index}
+                    streaming={inProgress}
                   />
                 </MarkdownWrapper>
               ))}

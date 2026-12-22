@@ -1,10 +1,11 @@
 import { ChatHistoryItem } from "core";
 import { renderChatMessage, stripImages } from "core/util/messageContent";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { useDispatch } from "react-redux";
 import { useAppSelector } from "../../redux/hooks";
 import { selectUIConfig } from "../../redux/slices/configSlice";
 import { deleteMessage } from "../../redux/slices/sessionSlice";
+import { renderProbe } from "../../util/renderProbe";
 import ThinkingBlockPeek from "../mainInput/belowMainInput/ThinkingBlockPeek";
 import StyledMarkdownPreview from "../StyledMarkdownPreview";
 import ConversationSummary from "./ConversationSummary";
@@ -18,7 +19,12 @@ interface StepContainerProps {
   latestSummaryIndex?: number;
 }
 
-export default function StepContainer(props: StepContainerProps) {
+/**
+ * Memoized: while the newest message streams, the older messages have unchanged props (Redux keeps
+ * their objects as they were), so they are not rendered again on every state update.
+ */
+function StepContainerImpl(props: StepContainerProps) {
+  renderProbe("StepContainer");
   const dispatch = useDispatch();
   const [isTruncated, setIsTruncated] = useState(false);
   const isStreaming = useAppSelector((state) => state.session.isStreaming);
@@ -104,6 +110,7 @@ export default function StepContainer(props: StepContainerProps) {
               isRenderingInStepContainer
               source={stripImages(props.item.message.content)}
               itemIndex={props.index}
+              streaming={isStreaming && props.isLast}
             />
           </>
         )}
@@ -143,3 +150,5 @@ export default function StepContainer(props: StepContainerProps) {
     </div>
   );
 }
+
+export default memo(StepContainerImpl);

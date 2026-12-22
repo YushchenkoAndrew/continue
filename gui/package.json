@@ -48,6 +48,7 @@
     "handlebars": "^4.7.8",
     "lodash": "^4.17.23",
     "lowlight": "^3.3.0",
+    "mdast-util-from-markdown": "^2.0.2",
     "mermaid": "^11.10.0",
     "minisearch": "^7.0.2",
     "mustache": "^4.2.0",

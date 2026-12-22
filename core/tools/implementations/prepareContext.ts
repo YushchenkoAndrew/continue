@@ -1,8 +1,8 @@
 import { ToolImpl } from ".";
 import { RangeInFile, ToolExtras } from "../..";
 import { retrieveContextItemsFromEmbeddings } from "../../context/retrieval/retrieval";
-import { buildOutline, findSymbolEntries } from "./outlineCore";
-import { resolvePosition } from "../languageIntel/position";
+import { resolveSymbol } from "../symbols/resolve";
+import { symbolIndex } from "../symbols/SymbolIndexService";
 import { memoryPaths } from "../memory/memoryStore";
 import {
   getProjectIndex,
@@ -349,12 +349,25 @@ export const prepareContextImpl: ToolImpl = async (args, extras) => {
     } catch {
       continue;
     }
-    const outline = buildOutline(content, f);
-    const top = outline
-      .filter((e) => e.depth === 0)
+    const file = await symbolIndex.load(
+      extras.ide,
+      toFileUri(index, f),
+      content,
+    );
+    const top = file.index.roots
       .slice(0, 12)
-      .map((e) => `${e.kind} ${e.name} ${e.declLine}-${e.endLine}`);
-    if (top.length) symbolRows.push(`  ${f}: ${top.join("; ")}`);
+      .map(
+        (n) =>
+          `${n.kind} ${n.name} ${n.range.startLine + 1}-${n.range.endLine + 1}`,
+      );
+    if (file.index.status === "unsupported")
+      symbolRows.push(
+        `  ${f}: (symbols unavailable for this file type; use read_file)`,
+      );
+    else if (top.length)
+      symbolRows.push(
+        `  ${f}: ${top.join("; ")}${file.index.status === "partial" ? " (outline incomplete)" : ""}`,
+      );
     const imps = (index.importsOf.get(f) ?? [])
       .slice(0, 6)
       .map((e) => `${e.to}:${e.line}`);
@@ -370,38 +383,40 @@ export const prepareContextImpl: ToolImpl = async (args, extras) => {
       }`,
     );
 
-    // 3. named symbols located in this file (verified by outline; references via provider)
+    // 3. named symbols located in this file (verified by the symbol index; references via provider)
     for (const id of identifiers) {
-      const entry = findSymbolEntries(outline, id).find(
-        (e) => e.name === id.split(/[.#:]/).pop(),
-      );
-      if (!entry) continue;
-      let refs = "";
-      if (extras.ide.languageQuery) {
-        try {
-          const pos = resolvePosition(content, f, {
-            symbol: entry.name,
-            line: entry.declLine,
-          });
-          const res = await extras.ide.languageQuery({
-            kind: "references",
-            filepath: toFileUri(index, f),
-            line: pos.line,
-            character: pos.character,
-          });
-          if (res.supported && res.locations) {
-            const files = new Set(
-              res.locations.map((l) => toRelative(index, l.filepath)),
-            );
-            refs = `; ${res.locations.length} references in ${files.size} files (verified)`;
+      const res = resolveSymbol(file.index, id);
+      const found =
+        res.status === "found"
+          ? [res.match]
+          : res.status === "ambiguous"
+            ? res.matches.slice(0, 3)
+            : [];
+      for (const m of found) {
+        let refs = "";
+        if (extras.ide.languageQuery) {
+          try {
+            const at = m.node.selectionRange ?? m.node.range;
+            const r = await extras.ide.languageQuery({
+              kind: "references",
+              filepath: toFileUri(index, f),
+              line: at.startLine,
+              character: at.startColumn,
+            });
+            if (r.supported && r.locations) {
+              const files = new Set(
+                r.locations.map((l) => toRelative(index, l.filepath)),
+              );
+              refs = `; ${r.locations.length} references in ${files.size} files (verified)`;
+            }
+          } catch {
+            /* provider optional */
           }
-        } catch {
-          /* provider optional */
         }
+        symbolRows.push(
+          `  ${m.node.kind} ${m.node.qualifiedName} at ${f}:${m.node.range.startLine + 1}-${m.node.range.endLine + 1}${refs}`,
+        );
       }
-      symbolRows.push(
-        `  ${entry.kind} ${entry.name} at ${f}:${entry.declLine}-${entry.endLine}${refs}`,
-      );
     }
   }
   if (symbolRows.length) out.push("Symbols:", ...symbolRows.slice(0, 20));
