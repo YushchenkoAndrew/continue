@@ -120,3 +120,44 @@ node bench/run.mjs ... --replay 1 --rates 40         # whole stream once per (ty
 - The matrix streams the last `window x rate` tokens of a preloaded response of the given size, so it measures the steady-state cost of one update at that response size. The replay mode streams the whole response in seeded random chunks and also dumps the DOM before and after the message is marked finished.
 - Per condition: Redux updates, React commits and component render time (Profiler), Markdown parses and cumulative parse time, long tasks (>50 ms), script/layout/style time (DevTools metrics), time to render the final message, DOM node count and scroll distance from the bottom.
 - To compare two builds, build each one with this directory, run both with the same options on the same machine without anything else running, and compare the JSON files. Compare medians of several runs for anything you intend to quote.
+
+# Autocomplete pipeline benchmark (Phase 4)
+
+`core/autocomplete/bench/acBench.vitest.ts` drives the real `CompletionProvider` with a **fake model** (time to first token 120 ms, 15 ms per chunk) and an in-memory IDE, 150 ms debounce. It measures what the extension adds around the model, never how fast your model is. It is skipped unless `AC_BENCH=1`:
+
+```bash
+cd core
+AC_BENCH=1 AC_BENCH_REPS=10 AC_BENCH_OUT=/tmp/ac.json npx vitest run autocomplete/bench/acBench.vitest.ts
+# optional: AC_BENCH_TTFT, AC_BENCH_CHUNK, AC_BENCH_DEBOUNCE (ms)
+```
+
+To compare two builds, copy the bench file into a worktree of the other build and run it there with the same settings; alternate the runs, because a few percent of drift between runs is normal on a shared machine.
+
+Scenarios: empty file, inside a function, 200 KB TypeScript file, imported types, nested functions, backspacing and moving between visited positions, rapid typing (12 keystrokes, 40 ms apart), a stale (cancelled) request, a slow model (TTFT 1.5 s), multiline, two concurrent requests, repeat/forced requests, and rich vs fast context profile. Requests that must reach the model carry unique text right after the cursor, inside the prompt window, so the cache cannot answer them (an earlier version put it at the end of the file, where the window cut it off, and measured cache hits on the large files).
+
+## Measured: Phase 3 tree (`e24b370`) vs Phase 4 tree, 5 alternating runs each, 10 repetitions per run, medians
+
+Synthetic model, so absolute numbers say nothing about llama.cpp. IDE calls per request were identical (5.3 / 7.3).
+
+| Scenario                                                        | Phase 3                                     | Phase 4                                  | Note                                                                                                                                                                                                  |
+| --------------------------------------------------------------- | ------------------------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repeat of a cached request (debounce 150 ms)                    | 158 ms                                      | 1.2 ms                                   | cache is checked before debounce and context                                                                                                                                                          |
+| Backspacing / moving between 8 visited positions, mean per step | 153 ms                                      | 0.9 ms                                   | 1 model request for 9 steps in both                                                                                                                                                                   |
+| Manual trigger on a cached request                              | 4.5 ms, never reached the model             | 153 ms, reached the model                | intended: manual trigger asks the model again                                                                                                                                                         |
+| Cancelled request: model request aborted                        | 0 of 3 (5 runs)                             | 3 of 3 (5 runs), 550 ms after the cancel | grace of `debounceDelay + 400` ms so typing-through can still reuse it                                                                                                                                |
+| Cancel → provider returns                                       | 3.5 ms                                      | 6.6 ms                                   | small cost of the extra bookkeeping                                                                                                                                                                   |
+| Empty file / inside function / nested functions, total p50      | 138.5 / 139.3 / 139.0 ms                    | 138.4 / 139.4 / 138.9 ms                 | unchanged (dominated by the fake model)                                                                                                                                                               |
+| 200 KB file, total p50                                          | 218 ms                                      | 215 ms                                   | unchanged                                                                                                                                                                                             |
+| 200 KB file, rich vs fast profile, total p50                    | rich 208 ms (fast ignored: 213 ms)          | rich 226 ms, **fast 148 ms**             | fast skips the parse: about 60 ms less here. Rich ran about 8 % slower than Phase 3 in this scenario but not in the one above; this is inside the run-to-run spread, a small cost cannot be ruled out |
+| Rapid typing, 12 keystrokes                                     | 1 model request, 1 completion               | same                                     |                                                                                                                                                                                                       |
+| Slow model (TTFT 1.5 s)                                         | 1625 ms                                     | 1626 ms                                  |                                                                                                                                                                                                       |
+| Multiline                                                       | 258 ms                                      | 258 ms                                   |                                                                                                                                                                                                       |
+| Two concurrent requests                                         | the second answers, the first is superseded | same                                     | by design: one generation slot                                                                                                                                                                        |
+
+`contextTime` is not comparable between the two trees for large files: the syntax tree is now parsed inside the context step (and skipped by the fast profile), it used to be parsed before it.
+
+Not measured here: real llama.cpp latency, VS Code's rendering of the suggestion, acceptance rate (needs real use; the inspector counts accepted and not-accepted-within-10-s completions), memory of the cache beyond its entry limit, and the real extension host.
+
+## Measuring on your machine
+
+Turn the inspector on (`Continue: Autocomplete Inspector`), work normally for a while, and open it again: counters and per-request reasons, with the stage timings (debounce, context, prompt, queue, time to first token, generation, post-processing) of the last requests. Compare with `contextProfile: fast` and with different `fimFormat` values using the same files.

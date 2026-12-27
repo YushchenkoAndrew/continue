@@ -1,30 +1,29 @@
 import { expect, test } from "vitest";
 import { BuiltInToolNames } from "./builtIn";
-import { getConfigDependentToolDefinitions } from "./index";
+import {
+  getBaseToolDefinitions,
+  getConfigDependentToolDefinitions,
+} from "./index";
 
-test("web_search replaces the hosted search_web tool by default", async () => {
-  const tools = await getConfigDependentToolDefinitions({
-    rules: [],
-    enableExperimentalTools: false,
-    isRemote: false,
-    modelName: "",
-    ide: {} as any,
-  });
-
-  // search_web (hosted proxy) is only offered with experimental tools;
-  // the local web_search tool is part of the base tool set.
-  expect(
-    tools.find((tool) => tool.function.name === BuiltInToolNames.SearchWeb),
-  ).toBeUndefined();
-  const withExperimental = await getConfigDependentToolDefinitions({
-    rules: [],
-    enableExperimentalTools: true,
-    isRemote: false,
-    modelName: "",
-    ide: {} as any,
-  });
-  const searchWebTool = withExperimental.find(
-    (tool) => tool.function.name === BuiltInToolNames.SearchWeb,
-  );
-  expect(searchWebTool?.displayTitle).toBe("Search Web");
+test("the only web search is web_search, which asks first and names its destination", async () => {
+  for (const enableExperimentalTools of [false, true]) {
+    const tools = [
+      ...getBaseToolDefinitions(),
+      ...(await getConfigDependentToolDefinitions({
+        rules: [],
+        enableExperimentalTools,
+        isRemote: false,
+        modelName: "",
+        ide: {} as any,
+      })),
+    ];
+    const names = tools.map((t) => t.function.name);
+    // the hosted-proxy tool that ran without asking is gone
+    expect(names).not.toContain(BuiltInToolNames.SearchWeb);
+    const search = tools.find(
+      (t) => t.function.name === BuiltInToolNames.WebSearch,
+    )!;
+    expect(search.defaultToolPolicy).toBe("allowedWithPermission");
+    expect(search.wouldLikeTo).toContain("DuckDuckGo");
+  }
 });

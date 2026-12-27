@@ -38,30 +38,32 @@ export async function activateExtension(context: vscode.ExtensionContext) {
     void context.globalState.update("hasBeenInstalled", true);
   }
 
-  // Register config.yaml schema by removing old entries and adding new one (uri.fsPath changes with each version)
-  const yamlMatcher = ".continue/**/*.yaml";
-  const yamlConfig = vscode.workspace.getConfiguration("yaml");
-  const yamlSchemas = yamlConfig.get<object>("schemas", {});
-
-  const newPath = vscode.Uri.joinPath(
+  // Register the config.yaml schema through the YAML extension's contributor API. Writing
+  // `yaml.schemas` into the user's settings.json on every start fails (and shows errors) when
+  // settings are managed declaratively or the file has unsaved edits, and the schema path
+  // changes with every install anyway. Not awaited: it must not delay activation.
+  const schemaUri = vscode.Uri.joinPath(
     context.extension.extensionUri,
     "config-yaml-schema.json",
   ).toString();
-
-  try {
-    await yamlConfig.update(
-      "schemas",
-      {
-        ...yamlSchemas,
-        [newPath]: [yamlMatcher],
-      },
-      vscode.ConfigurationTarget.Global,
-    );
-  } catch (error) {
-    console.error(
-      "Failed to register Continue config.yaml schema, most likely, YAML extension is not installed",
-      error,
-    );
+  const yamlExtension = vscode.extensions.getExtension("redhat.vscode-yaml");
+  if (yamlExtension) {
+    void Promise.resolve(yamlExtension.activate())
+      .then((yamlApi: any) => {
+        yamlApi?.registerContributor?.(
+          "continue",
+          (resource: string) =>
+            /\/\.continue\/.*\.ya?ml$/.test(resource) ? schemaUri : undefined,
+          () => undefined,
+          "Continue config.yaml",
+        );
+      })
+      .catch((error: unknown) =>
+        console.warn(
+          "Could not register the Continue config.yaml schema",
+          error,
+        ),
+      );
   }
 
   const api = new VsCodeContinueApi(vscodeExtension);

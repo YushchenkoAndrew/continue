@@ -4,9 +4,9 @@ import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 export const webSearchTool: Tool = {
   type: "function",
   displayTitle: "Web Search",
-  wouldLikeTo: "search the web for: {{{ query }}}",
-  isCurrently: "searching the web for: {{{ query }}}",
-  hasAlready: "searched the web for: {{{ query }}}",
+  wouldLikeTo: "search DuckDuckGo for: {{{ query }}}",
+  isCurrently: "searching DuckDuckGo for: {{{ query }}}",
+  hasAlready: "searched DuckDuckGo for: {{{ query }}}",
   readonly: true,
   isInstant: false,
   group: BUILT_IN_GROUP_NAME,

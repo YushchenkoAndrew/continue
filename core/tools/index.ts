@@ -42,6 +42,15 @@ export const getBaseToolDefinitions = () => [
   toolDefinitions.getTaskStateTool,
   toolDefinitions.updatePlanTool,
   toolDefinitions.askUserTool,
+  // read-only Git (only sent to the model when the conversation is about Git)
+  toolDefinitions.gitStatusTool,
+  toolDefinitions.gitLogTool,
+  toolDefinitions.gitShowTool,
+  toolDefinitions.gitDiffTool,
+  toolDefinitions.gitFileHistoryTool,
+  toolDefinitions.gitBlameTool,
+  toolDefinitions.gitChangedFilesTool,
+  toolDefinitions.gitSearchCommitsTool,
   // misc
   toolDefinitions.runTerminalCommandTool,
   toolDefinitions.createRuleBlock,
@@ -65,7 +74,6 @@ export const getConfigDependentToolDefinitions = async (
       toolDefinitions.readFileRangeTool,
       toolDefinitions.editFileTool,
       toolDefinitions.singleFindAndReplaceTool,
-      toolDefinitions.searchWebTool,
       toolDefinitions.fetchUrlContentTool,
     );
   }

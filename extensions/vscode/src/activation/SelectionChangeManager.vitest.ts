@@ -115,6 +115,17 @@ describe("SelectionChangeManager", () => {
   beforeEach(() => {
     vi.resetAllMocks();
 
+    // Next Edit is on in these tests: without its window manager, cursor moves are ignored.
+    // (resetAllMocks also drops the implementations given in vi.mock, so set them again.)
+    vi.mocked(NextEditWindowManager.isInstantiated).mockReturnValue(true);
+    vi.mocked(NextEditWindowManager.getInstance).mockReturnValue({
+      hasAccepted: vi.fn().mockReturnValue(false),
+    } as any);
+    vi.mocked(JumpManager.getInstance).mockReturnValue({
+      isJumpInProgress: vi.fn().mockReturnValue(false),
+      wasJumpJustAccepted: vi.fn().mockReturnValue(false),
+    } as any);
+
     // Setup mock implementations
     mockDeleteChain = vi.fn();
     mockEnqueueUnprocessed = vi.fn();
@@ -402,6 +413,17 @@ describe("SelectionChangeManager", () => {
         ],
         kind: undefined,
       };
+    });
+
+    it("should do nothing at all while Next Edit is off", async () => {
+      vi.mocked(NextEditWindowManager.isInstantiated).mockReturnValue(false);
+      const handler = vi.fn().mockResolvedValue(true);
+      selectionChangeManager.registerListener("spy", handler);
+
+      await selectionChangeManager.handleSelectionChange(mockEvent);
+
+      expect(handler).not.toHaveBeenCalled();
+      expect(mockDeleteChain).not.toHaveBeenCalled();
     });
 
     it("should queue event if already processing", async () => {

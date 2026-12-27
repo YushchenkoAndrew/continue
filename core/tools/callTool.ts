@@ -44,7 +44,16 @@ import { readFileRangeImpl } from "./implementations/readFileRange";
 import { readSkillImpl } from "./implementations/readSkill";
 import { requestRuleImpl } from "./implementations/requestRule";
 import { runTerminalCommandImpl } from "./implementations/runTerminalCommand";
-import { searchWebImpl } from "./implementations/searchWeb";
+import {
+  gitBlameImpl,
+  gitChangedFilesImpl,
+  gitDiffImpl,
+  gitFileHistoryImpl,
+  gitLogImpl,
+  gitSearchCommitsImpl,
+  gitShowImpl,
+  gitStatusImpl,
+} from "./implementations/git";
 import { viewDiffImpl } from "./implementations/viewDiff";
 import { viewRepoMapImpl } from "./implementations/viewRepoMap";
 import { viewSubdirectoryImpl } from "./implementations/viewSubdirectory";
@@ -227,8 +236,8 @@ export async function callBuiltInTool(
       return await fileGlobSearchImpl(args, extras);
     case BuiltInToolNames.RunTerminalCommand:
       return await runTerminalCommandImpl(args, extras);
-    case BuiltInToolNames.SearchWeb:
-      return await searchWebImpl(args, extras);
+    case BuiltInToolNames.SearchWeb: // older sessions: same as web_search
+      return await webSearchImpl(args, extras);
     case BuiltInToolNames.FetchUrlContent:
       return await fetchUrlContentImpl(args, extras);
     case BuiltInToolNames.ViewDiff:
@@ -291,6 +300,22 @@ export async function callBuiltInTool(
       return await getTaskStateImpl(args, extras);
     case BuiltInToolNames.UpdatePlan:
       return await updatePlanImpl(args, extras);
+    case BuiltInToolNames.GitStatus:
+      return await gitStatusImpl(args, extras);
+    case BuiltInToolNames.GitLog:
+      return await gitLogImpl(args, extras);
+    case BuiltInToolNames.GitShow:
+      return await gitShowImpl(args, extras);
+    case BuiltInToolNames.GitDiff:
+      return await gitDiffImpl(args, extras);
+    case BuiltInToolNames.GitFileHistory:
+      return await gitFileHistoryImpl(args, extras);
+    case BuiltInToolNames.GitBlame:
+      return await gitBlameImpl(args, extras);
+    case BuiltInToolNames.GitChangedFiles:
+      return await gitChangedFilesImpl(args, extras);
+    case BuiltInToolNames.GitSearchCommits:
+      return await gitSearchCommitsImpl(args, extras);
     default:
       throw new Error(`Tool "${functionName}" not found`);
   }

@@ -104,6 +104,15 @@ export function describeToolCall(st: ToolCallState): string {
       return `Renaming ${of(symbol, "a symbol")}`;
     case T.ViewDiff:
       return "Reviewing modified files";
+    case T.GitStatus:
+    case T.GitLog:
+    case T.GitShow:
+    case T.GitDiff:
+    case T.GitFileHistory:
+    case T.GitBlame:
+    case T.GitChangedFiles:
+    case T.GitSearchCommits:
+      return "Reading the repository history";
     case T.RunTerminalCommand:
       return `Running ${short(pick(args, ["command"]), 40) || "a command"}`;
     case T.RunTests:

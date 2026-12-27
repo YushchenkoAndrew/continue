@@ -1,6 +1,6 @@
 import { ToolCallState } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { useAppSelector } from "../../../redux/hooks";
 import { RootState } from "../../../redux/store";
 import { describeActivity } from "../../../util/toolSummary";
@@ -44,7 +44,7 @@ interface ToolCallDivProps {
   historyIndex: number;
 }
 
-export function ToolCallDiv({
+export const ToolCallDiv = memo(function ToolCallDiv({
   toolCallStates,
   historyIndex,
 }: ToolCallDivProps) {
@@ -148,4 +148,4 @@ export function ToolCallDiv({
       </Timeline>
     </div>
   );
-}
+});

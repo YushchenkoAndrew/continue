@@ -379,6 +379,15 @@ export function describeActivity(st: ToolCallState): ToolActivity {
       return make("edit", "Renaming", symbol);
     case T.ViewDiff:
       return make("review", "Reviewing changes");
+    case T.GitStatus:
+    case T.GitLog:
+    case T.GitShow:
+    case T.GitDiff:
+    case T.GitFileHistory:
+    case T.GitBlame:
+    case T.GitChangedFiles:
+    case T.GitSearchCommits:
+      return make("review", "Reading Git history", file);
     case T.RunTerminalCommand:
       return make("run", "Running", short(pick(args, ["command"]), 60));
     case T.RunTests:

@@ -6,7 +6,7 @@ import { emptyIndex } from "core/tools/symbols/types";
 import { applyTextEdits } from "core/tools/languageIntel/textEdits";
 import { applyForEditTool } from "../../redux/thunks/handleApplyStateUpdate";
 import { ClientToolImpl } from "./callClientTool";
-import { startMultiFileApply } from "./multiFileApply";
+import { applyAsTransaction, startMultiFileApply } from "./multiFileApply";
 
 const MAX_FILES = 40;
 
@@ -92,9 +92,17 @@ export const renameSymbolImpl: ClientToolImpl = async (
     files.push({
       filepath: fileEdit.filepath,
       text: applyTextEdits(current, fileEdit.edits),
+      base: current,
       label: `${fileEdit.filepath.split("/").pop()} (${fileEdit.edits.length} change${fileEdit.edits.length === 1 ? "" : "s"})`,
     });
   }
+  const together = await applyAsTransaction(
+    toolCallId,
+    "Rename symbol",
+    files,
+    extras,
+  );
+  if (together) return together;
   void extras.dispatch(
     applyForEditTool(startMultiFileApply(toolCallId, files)),
   );

@@ -156,6 +156,11 @@ export const tabAutocompleteOptionsSchema = z.object({
   useRecentlyEdited: z.boolean(),
   disableInFiles: z.array(z.string()).optional(),
   useImports: z.boolean().optional(),
+  contextProfile: z.enum(["fast", "rich"]).optional(),
+  fimFormat: z.string().optional(),
+  useNativeInfill: z.boolean().optional(),
+  cachePersist: z.boolean().optional(),
+  cacheRetentionMinutes: z.number().positive().optional(),
   // Experimental options: true = enabled, false = disabled, number = enabled w priority
   experimental_includeClipboard: z.union([z.boolean(), z.number()]).optional(),
   experimental_includeRecentlyVisitedRanges: z

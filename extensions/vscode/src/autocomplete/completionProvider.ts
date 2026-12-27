@@ -23,6 +23,13 @@ import { NextEditWindowManager } from "../activation/NextEditWindowManager";
 import { DraftRewrite, draftHint, type Draft } from "./draftRewrite";
 import { GhostTextAcceptanceTracker } from "./GhostTextAcceptanceTracker";
 import { getDefinitionsFromLsp } from "./lsp";
+import { AutocompleteInspector } from "core/autocomplete/util/AutocompleteInspector";
+import {
+  RequestSnapshot,
+  reconcile,
+} from "core/autocomplete/util/requestSnapshot";
+
+import { editorStateAt } from "./editorState";
 import { RecentlyEditedTracker } from "./recentlyEdited";
 import { RecentlyVisitedRangesService } from "./RecentlyVisitedRangesService";
 import {
@@ -68,6 +75,8 @@ export class ContinueCompletionProvider
 
   public recentlyVisitedRanges: RecentlyVisitedRangesService;
   public recentlyEditedTracker: RecentlyEditedTracker;
+  /** Number of the newest completion request seen by VS Code (for stale-answer checks). */
+  private requestGeneration = 0;
 
   private isNextEditActive: boolean = false;
   private usingFullFileDiff: boolean = true;
@@ -294,7 +303,19 @@ export class ContinueCompletionProvider
       const filepath = document.uri.toString();
       const recentlyVisitedRanges = this.recentlyVisitedRanges.getSnippets();
       let recentlyEditedRanges =
-        await this.recentlyEditedTracker.getRecentlyEditedRanges();
+        await this.recentlyEditedTracker.getRecentlyEditedRanges({
+          uri: filepath,
+          line: position.line,
+        });
+
+      // What the editor looked like when this request was made. The answer is checked against it
+      // before it is handed to VS Code (see the reconcile call below).
+      const generation = ++this.requestGeneration;
+      const snapshot: RequestSnapshot = {
+        ...editorStateAt(document, position, !editor.selection.isEmpty),
+        generation,
+        completionId,
+      };
 
       const ctx = {
         completionId,
@@ -545,8 +566,39 @@ export class ContinueCompletionProvider
         outcome,
       );
       if (!willDisplay) {
+        AutocompleteInspector.get().markStale(
+          completionId,
+          signal.aborted
+            ? "the editor cancelled the request"
+            : "the suggestion does not extend the selected list item",
+        );
         return null;
       }
+
+      // The answer may arrive after the document changed without VS Code cancelling the request
+      // (a formatter, another extension, a paste). Show it only if it still fits the cursor.
+      // Autocomplete only: next edit suggestions replace a region and follow their own checks.
+      let typedAhead = 0;
+      if (!this.isNextEditActive && !selectedCompletionInfo) {
+        const state = editorStateAt(
+          document,
+          editor.selection.active,
+          !editor.selection.isEmpty,
+        );
+        const verdict = reconcile(
+          snapshot,
+          state,
+          outcome.completion,
+          this.requestGeneration,
+        );
+        if (verdict.action === "discard") {
+          AutocompleteInspector.get().markStale(completionId, verdict.reason);
+          return null;
+        }
+        typedAhead = verdict.typedAhead;
+        outcome.completion = verdict.completion;
+      }
+      AutocompleteInspector.get().markReturnedToEditor(completionId);
 
       // Marking the outcome as displayed saves the current outcome as a value of the key completionId.
       // NOTE: It seems like autocomplete relies on this to be considered accepted.
@@ -579,7 +631,9 @@ export class ContinueCompletionProvider
       // If we are using autocomplete instead of next edit, we just render a ghost text.
 
       // Construct the range/text to show
-      const startPos = selectedCompletionInfo?.range.start ?? position;
+      const startPos =
+        selectedCompletionInfo?.range.start ??
+        (typedAhead > 0 ? editor.selection.active : position);
       let range = new vscode.Range(startPos, startPos);
       let completionText = outcome.completion;
 

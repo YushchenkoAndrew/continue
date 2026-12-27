@@ -56,13 +56,17 @@ vi.mock("../getStopTokens", () => ({
 let templateOverride: any = "{{prefix}}|{{suffix}}";
 let compileFnOverride: ((...args: any[]) => [string, string]) | undefined;
 let completionOptionsOverride: Record<string, any> | undefined;
-vi.mock("../AutocompleteTemplate", () => ({
-  getTemplateForModel: () => ({
+vi.mock("../AutocompleteTemplate", () => {
+  const current = () => ({
     template: templateOverride,
     compilePrefixSuffix: compileFnOverride,
     completionOptions: completionOptionsOverride ?? {},
-  }),
-}));
+  });
+  return {
+    getTemplateForModel: current,
+    resolveTemplate: () => ({ id: "mock", template: current() }),
+  };
+});
 
 // ---------- Imports after mocks ----------
 import { renderPrompt, renderPromptWithTokenLimit } from "..";
@@ -231,7 +235,17 @@ describe("renderPromptWithTokenLimit parity & pruning", () => {
       llm: undefined,
     });
 
-    expect(res2).toEqual(res1);
+    // the limited variant also hands out the parts for llama.cpp's /infill
+    expect(res2).toEqual({
+      ...res1,
+      infill: res2.infill,
+      contextFiles: [],
+    });
+    expect(res2.infill).toEqual({
+      prefix: "PRUNED_PREFIX",
+      suffix: "PRUNED_SUFFIX",
+      extra: [],
+    });
   });
 
   it("prunes prefix/suffix to respect small context length", () => {

@@ -14,7 +14,9 @@ import DocsContextProvider from "./DocsContextProvider";
 import FileContextProvider from "./FileContextProvider";
 import FileTreeContextProvider from "./FileTreeContextProvider";
 import FolderContextProvider from "./FolderContextProvider";
+import CommitsContextProvider from "./CommitsContextProvider";
 import GitCommitContextProvider from "./GitCommitContextProvider";
+import GitContextProvider from "./GitContextProvider";
 import GitHubIssuesContextProvider from "./GitHubIssuesContextProvider";
 import GitLabMergeRequestContextProvider from "./GitLabMergeRequestContextProvider";
 import GoogleContextProvider from "./GoogleContextProvider";
@@ -69,6 +71,8 @@ export const Providers: (typeof BaseContextProvider)[] = [
   WebContextProvider,
   MCPContextProvider,
   GitCommitContextProvider,
+  GitContextProvider,
+  CommitsContextProvider,
   ClipboardContextProvider,
   RulesContextProvider,
 ];

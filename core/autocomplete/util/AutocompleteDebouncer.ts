@@ -5,6 +5,20 @@ export class AutocompleteDebouncer {
   private currentRequestId: string | undefined = undefined;
   private supersede: ((debounced: boolean) => void) | undefined = undefined;
 
+  /**
+   * A newer request was answered without waiting (from the cache): the one still waiting is
+   * obsolete and must not start a model request.
+   */
+  cancelPending() {
+    if (this.debounceTimeout) {
+      clearTimeout(this.debounceTimeout);
+      this.debounceTimeout = undefined;
+    }
+    this.currentRequestId = undefined;
+    this.supersede?.(true);
+    this.supersede = undefined;
+  }
+
   async delayAndShouldDebounce(debounceDelay: number): Promise<boolean> {
     // Generate a unique ID for this request
     const requestId = uuidv4();

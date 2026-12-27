@@ -14,6 +14,7 @@ import {
   getContinueUtilsPath,
 } from "../../../util/paths";
 import { PageData } from "./DocsCrawler";
+import { ALLOW_ALL, RobotsPolicy, fetchRobots } from "./robots";
 
 export class ChromiumCrawler {
   private readonly LINK_GROUP_SIZE = 2;
@@ -38,10 +39,15 @@ export class ChromiumCrawler {
     );
   }
 
+  private robots: RobotsPolicy = ALLOW_ALL;
+
   async *crawl(): AsyncGenerator<PageData> {
     console.debug(
       `[${(this.constructor as any).name}] Crawling site: ${this.startUrl}`,
     );
+
+    this.robots = await fetchRobots(this.startUrl.origin);
+    if (!this.robots.isAllowed(this.startUrl.pathname)) return;
 
     const stats = await PCR(ChromiumInstaller.PCR_CONFIG);
     const browser = await stats.puppeteer.launch({
@@ -170,6 +176,7 @@ export class ChromiumCrawler {
         (newUrl) =>
           newUrl !== null &&
           this.isValidHostAndPath(newUrl, curUrl) &&
+          this.robots.isAllowed(newUrl.pathname) &&
           newUrl !== curUrl,
       )
       .map((newUrl) => (newUrl as URL).href);

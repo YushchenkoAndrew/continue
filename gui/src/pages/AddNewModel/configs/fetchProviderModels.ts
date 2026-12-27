@@ -103,13 +103,19 @@ export async function fetchProviderModels(
   return models.map((m) => toGenericPackage(m, provider));
 }
 
-export async function initializeDynamicModels(ideMessenger: IIdeMessenger) {
-  const ollamaAutodetect = {
-    ...models.AUTODETECT,
-    params: { ...models.AUTODETECT.params, title: "Ollama" },
-  };
-
-  if (providers.ollama) {
+/**
+ * The Ollama library and the OpenRouter catalogue are read from their websites. That happens only
+ * for the provider the user has picked in the form, never just because the form was opened.
+ */
+export async function initializeDynamicModels(
+  ideMessenger: IIdeMessenger,
+  provider: string,
+) {
+  if (provider === "ollama" && providers.ollama) {
+    const ollamaAutodetect = {
+      ...models.AUTODETECT,
+      params: { ...models.AUTODETECT.params, title: "Ollama" },
+    };
     providers.ollama.popularPackages = [
       ollamaAutodetect,
       ...ollamaStaticModels,
@@ -132,13 +138,15 @@ export async function initializeDynamicModels(ideMessenger: IIdeMessenger) {
     }
   }
 
-  try {
-    const fetched = await fetchModels(ideMessenger, "openrouter");
-    const packages = fetched.map(toOpenRouterPackage);
-    if (packages.length > 0 && providers.openrouter) {
-      providers.openrouter.packages = packages;
+  if (provider === "openrouter" && providers.openrouter) {
+    try {
+      const fetched = await fetchModels(ideMessenger, "openrouter");
+      const packages = fetched.map(toOpenRouterPackage);
+      if (packages.length > 0) {
+        providers.openrouter.packages = packages;
+      }
+    } catch (error) {
+      console.error("Failed to initialize OpenRouter models:", error);
     }
-  } catch (error) {
-    console.error("Failed to initialize OpenRouter models:", error);
   }
 }

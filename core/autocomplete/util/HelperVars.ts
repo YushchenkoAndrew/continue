@@ -6,6 +6,7 @@ import {
 import { CompletionStrategy, detectStrategy } from "../context/strategy";
 import { constructInitialPrefixSuffix } from "../templating/constructPrefixSuffix";
 
+import { RequestTrace } from "./AutocompleteInspector";
 import { RequestTimings, countTokensTimed } from "./AutocompleteTimings";
 import { pruneLinesFromBottomFast, pruneLinesFromTopFast } from "./prune";
 import { AstPath, getAst, getTreePathAtCursor } from "./ast";
@@ -21,6 +22,8 @@ export class HelperVars {
   workspaceUris: string[] = [];
   /** Stage timings of this request (set by the provider). */
   timings?: RequestTimings;
+  /** What the inspector records about this request (set by the provider). */
+  trace?: RequestTrace;
 
   private _strategy: { value: CompletionStrategy | undefined } | undefined;
   private _fileContents: string | undefined;
@@ -42,7 +45,40 @@ export class HelperVars {
     this.lang = languageForFilepath(input.filepath);
   }
 
-  private async init() {
+  private treeParsed?: Promise<void>;
+
+  /**
+   * Parse the file for the syntax-tree path at the cursor. Done lazily (and once): a completion
+   * answered from the cache never needs it, and on a large file it is the most expensive step
+   * before the model request. Callers that read `treePath` await this first.
+   */
+  ensureTree(): Promise<void> {
+    return (this.treeParsed ??= this.parseTree());
+  }
+
+  private async parseTree() {
+    if (this.disposed) {
+      return;
+    }
+    try {
+      const ast = await getAst(
+        this.filepath,
+        this.fullPrefix + this.fullSuffix,
+      );
+      if (ast) {
+        if (this.disposed) {
+          ast.delete?.();
+          return;
+        }
+        this.tree = ast;
+        this.treePath = await getTreePathAtCursor(ast, this.fullPrefix.length);
+      }
+    } catch (e) {
+      console.error("Failed to parse AST", e);
+    }
+  }
+
+  private async init(parseTree: boolean) {
     // Don't do anything if already initialized
     if (this._fileContents !== undefined) {
       return;
@@ -65,14 +101,8 @@ export class HelperVars {
     this._prunedPrefix = prunedPrefix;
     this._prunedSuffix = prunedSuffix;
 
-    try {
-      const ast = await getAst(this.filepath, fullPrefix + fullSuffix);
-      if (ast) {
-        this.tree = ast;
-        this.treePath = await getTreePathAtCursor(ast, fullPrefix.length);
-      }
-    } catch (e) {
-      console.error("Failed to parse AST", e);
+    if (parseTree) {
+      await this.ensureTree();
     }
   }
 
@@ -81,9 +111,10 @@ export class HelperVars {
     options: TabAutocompleteOptions,
     modelName: string,
     ide: IDE,
+    settings: { deferTree?: boolean } = {},
   ): Promise<HelperVars> {
     const instance = new HelperVars(input, options, modelName, ide);
-    await instance.init();
+    await instance.init(!settings.deferTree);
     return instance;
   }
 

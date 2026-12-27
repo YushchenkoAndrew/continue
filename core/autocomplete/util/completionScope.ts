@@ -10,7 +10,8 @@ export function fingerprint(text: string): string {
 
 /**
  * What must be the same for a cached or still-running completion to be valid for a new request:
- * the model, the language, whether multiline is allowed, and the code after the cursor.
+ * the model, the language, whether multiline is allowed, the prompt format and settings, and the
+ * code after the cursor.
  * (The prefix is compared separately: a longer prefix may continue an earlier completion.)
  */
 export function completionScope(
@@ -18,6 +19,9 @@ export function completionScope(
   language: string,
   multiline: boolean,
   suffix: string,
+  /** The prompt format and generation settings (see promptSettingsKey): a completion made with
+   *  another format or other settings must not be reused. */
+  settings = "",
 ): string {
-  return `${model}|${language}|${multiline ? "m" : "s"}|${suffix.length}.${fingerprint(suffix)}`;
+  return `${model}|${language}|${multiline ? "m" : "s"}|${suffix.length}.${fingerprint(suffix)}${settings ? `|${settings}` : ""}`;
 }

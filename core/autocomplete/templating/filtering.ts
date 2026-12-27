@@ -19,11 +19,42 @@ import {
 
 import { isValidSnippet } from "./validation";
 
+/**
+ * The context budget moves in steps. Were it exact, every keystroke would change it by a token
+ * or two and with it how much of a context file is kept, which changes the start of the prompt
+ * and throws away the server's prompt cache.
+ */
+const BUDGET_STEP = 64;
+
 const getRemainingTokenCount = (helper: HelperVars): number => {
   const tokenCount = countTokens(helper.prunedCaretWindow, helper.modelName);
+  const remaining = helper.options.maxPromptTokens - tokenCount;
 
-  return helper.options.maxPromptTokens - tokenCount;
+  return remaining > BUDGET_STEP
+    ? remaining - (remaining % BUDGET_STEP)
+    : remaining;
 };
+
+/** Sources whose content changes while the user types or moves around. */
+const VOLATILE: ReadonlySet<SnippetSource> = new Set<SnippetSource>([
+  "recentlyEdited",
+  "recentlyVisited",
+  "clipboard",
+  "diff",
+]);
+
+/**
+ * Prompt order: least relevant first, and everything that changes between keystrokes after
+ * everything that does not. llama.cpp reuses its cache only up to the first difference, so a
+ * changing snippet in front makes it reprocess all the context behind it.
+ */
+function promptOrder(chosen: ScoredSnippet[]): AutocompleteSnippet[] {
+  const reversed = chosen.slice().reverse();
+  return [
+    ...reversed.filter((c) => !VOLATILE.has(c.source)),
+    ...reversed.filter((c) => VOLATILE.has(c.source)),
+  ].map((c) => c.snippet);
+}
 
 const TOKEN_BUFFER = 10; // We may need extra tokens for snippet description etc.
 
@@ -207,18 +238,8 @@ export const getSnippets = (
         remainingTokenCount -= size;
       }
     }
-    // least relevant first: the prompt ends with the most relevant context, next to the cursor
-    return [
-      ...opened,
-      ...chosen
-        .slice()
-        .reverse()
-        .map((c) => c.snippet),
-    ];
+    return [...opened, ...promptOrder(chosen)];
   }
 
-  return chosen
-    .slice()
-    .reverse()
-    .map((c) => c.snippet);
+  return promptOrder(chosen);
 };

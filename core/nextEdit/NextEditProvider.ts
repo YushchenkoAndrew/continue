@@ -546,6 +546,7 @@ export class NextEditProvider {
       llm,
       prefix: helper.prunedPrefix,
       suffix: helper.prunedSuffix,
+      filepath: helper.filepath,
     });
 
     // Return early if postprocessing filtered out the completion.

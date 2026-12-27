@@ -34,6 +34,17 @@ import { resolveEditorContent } from "../../components/mainInput/TipTapEditor/ut
 import { MockIdeMessenger } from "../../context/MockIdeMessenger";
 import { getRootStateWithClaude } from "./streamResponse.test";
 
+/**
+ * The symbol update started for the context items is not awaited, so where its "fulfilled" action
+ * lands among the others depends on timing. It is checked for, but not for its position.
+ */
+const SYMBOLS_DONE = "symbols/updateFromContextItems/fulfilled";
+function inOrder(actions: any[]): any[] {
+  const type = (a: any) => (typeof a === "string" ? a : a.type);
+  expect(actions.map(type)).toContain(SYMBOLS_DONE);
+  return actions.filter((a) => type(a) !== SYMBOLS_DONE);
+}
+
 const mockGetBaseSystemMessage = vi.mocked(getBaseSystemMessage);
 
 const mockResolveEditorContent = vi.mocked(resolveEditorContent);
@@ -257,7 +268,7 @@ describe("streamResponseThunk", () => {
 
     // Verify exact action sequence for this error path
     const dispatchedActions = mockStore.getActions();
-    expect(dispatchedActions).toEqual([
+    expect(inOrder(dispatchedActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: {
@@ -345,15 +356,6 @@ describe("streamResponseThunk", () => {
       },
       {
         type: "session/setInactive",
-        payload: undefined,
-      },
-      {
-        type: "symbols/updateFromContextItems/fulfilled",
-        meta: {
-          arg: [],
-          requestId: expect.any(String),
-          requestStatus: "fulfilled",
-        },
         payload: undefined,
       },
       {
@@ -599,7 +601,7 @@ describe("streamResponseThunk", () => {
 
     // Verify exact action sequence for compilation error with dialog
     const dispatchedActions = mockStore.getActions();
-    expect(dispatchedActions).toEqual([
+    expect(inOrder(dispatchedActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: {
@@ -679,15 +681,6 @@ describe("streamResponseThunk", () => {
       },
       {
         type: "session/setInlineErrorMessage",
-        payload: undefined,
-      },
-      {
-        type: "symbols/updateFromContextItems/fulfilled",
-        meta: {
-          arg: [],
-          requestId: expect.any(String),
-          requestStatus: "fulfilled",
-        },
         payload: undefined,
       },
       {

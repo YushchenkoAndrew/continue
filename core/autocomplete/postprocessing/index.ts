@@ -1,6 +1,13 @@
 import { longestCommonSubsequence } from "../../util/lcs.js";
 import { lineIsRepeated } from "../filtering/streamTransforms/lineStream.js";
 
+import {
+  lexRulesFor,
+  matchBrackets,
+  PAIRS,
+  scanBrackets,
+} from "./delimiters.js";
+
 import type { ILLM } from "../../index.js";
 
 function rewritesLineAbove(completion: string, prefix: string): boolean {
@@ -90,19 +97,29 @@ function removeBackticks(completion: string): string {
 }
 
 const CLOSER_ONLY_LINE = /^[)\]}]+[;,]?$/;
-const count = (text: string, chars: string) =>
-  [...text].reduce((n, c) => n + (chars.includes(c) ? 1 : 0), 0);
+
+const indentOf = (line: string) => /^[ \t]*/.exec(line)![0];
 
 /**
- * A multi-line completion that ends with a closing line the code after the cursor already has
- * (`}` at the end of the completion and `}` as the next line of the file) would leave two. The
- * last line is dropped when it only closes brackets the completion never opened and is the same
- * as the next non-blank line of the suffix. Brackets are counted by character (strings are not
- * parsed), so this only acts when both conditions hold; anything else is left untouched.
+ * A multi-line completion that ends with closing lines the code after the cursor already has
+ * (`}` at the end of the completion and `}` as the next line of the file) would leave two of each.
+ * Those last lines are dropped, but only when every condition holds:
+ *
+ * - the lines equal the next lines of the suffix, including their indentation;
+ * - none of their closers belongs to a bracket the completion itself opened;
+ * - each closer that has an opener before the cursor has one on a line with that same
+ *   indentation, so it is the block the suffix is about to close and not an inner one;
+ * - no closer is of the wrong type (malformed output is left as it is).
+ *
+ * Brackets inside strings and comments are never counted or removed. When in doubt nothing is
+ * removed: an
+ * extra closer in a suggestion is visible to the user, a missing one breaks the code.
  */
 export function trimDuplicateClosers(
   completion: string,
   suffix: string,
+  prefix = "",
+  filepath?: string,
 ): string {
   const lines = completion.split("\n");
   if (lines.length < 2) return completion;
@@ -110,55 +127,189 @@ export function trimDuplicateClosers(
   const suffixLines = suffix.split("\n");
   // text after the cursor on the same line is replaced by the completion, not followed by it
   if (suffixLines[0].trim() !== "") return completion;
-  const nextLine = suffixLines.find((l) => l.trim() !== "")?.trim();
-  if (!nextLine || !CLOSER_ONLY_LINE.test(nextLine)) return completion;
 
-  let end = lines.length;
-  while (end > 0 && lines[end - 1].trim() === "") end--;
-  if (end < 2) return completion;
+  const following: string[] = [];
+  for (const line of suffixLines) {
+    if (line.trim() === "") continue;
+    if (!CLOSER_ONLY_LINE.test(line.trim())) break;
+    following.push(line.trimEnd());
+  }
+  if (following.length === 0) return completion;
 
-  const last = lines[end - 1].trim();
-  if (last !== nextLine) return completion;
+  // indices of the completion's non-blank lines; the first line continues the cursor's line
+  const filled = lines
+    .map((line, index) => ({ line: line.trimEnd(), index }))
+    .filter((l) => l.line.trim() !== "");
 
-  const before = lines.slice(0, end - 1).join("\n");
-  const depth = count(before, "([{") - count(before, ")]}");
-  if (depth > 0) return completion; // the closer matches something this completion opened
+  const text = prefix + completion;
+  const brackets = scanBrackets(text, lexRulesFor(filepath));
+  const inCode = new Set(brackets.map((b) => b.offset));
+  const { openerOf, mismatched } = matchBrackets(brackets);
 
-  return lines
-    .slice(0, end - 1)
-    .join("\n")
-    .replace(/\s+$/, "");
+  const lineStartOffset = (index: number) =>
+    prefix.length +
+    lines.slice(0, index).reduce((sum, line) => sum + line.length + 1, 0);
+  const lineIndentAt = (offset: number) => {
+    const start = text.lastIndexOf("\n", offset - 1) + 1;
+    return indentOf(text.slice(start));
+  };
+
+  const isDuplicate = (index: number, expected: string): boolean => {
+    const line = lines[index].trimEnd();
+    if (index === 0 || line !== expected) return false;
+    const start = lineStartOffset(index);
+    const indent = indentOf(line);
+    for (let i = indent.length; i < line.length; i++) {
+      if (!(line[i] in PAIRS)) continue; // the trailing ; or ,
+      const offset = start + i;
+      // text of a string or a comment is not a closer at all
+      if (!inCode.has(offset) || mismatched.has(offset)) return false;
+      const opener = openerOf.get(offset);
+      // no opener: it was opened above the prompt window, or is one too many
+      if (opener === undefined) continue;
+      if (opener >= prefix.length) return false; // the completion opened it: required
+      if (lineIndentAt(opener) !== indent) return false;
+    }
+    return true;
+  };
+
+  for (let k = Math.min(following.length, filled.length - 1); k >= 1; k--) {
+    const tail = filled.slice(-k);
+    if (tail.every((l, i) => isDuplicate(l.index, following[i]))) {
+      return lines.slice(0, tail[0].index).join("\n").replace(/\s+$/, "");
+    }
+  }
+  return completion;
 }
 
-export function postprocessCompletion({
+/**
+ * Control tokens of the common FIM and chat formats. Their appearance means the model ran past the
+ * end of the completion, so the text is cut at the first one (never mid-word: only these exact
+ * strings are recognised).
+ */
+const SPECIAL_TOKENS = [
+  "<|endoftext|>",
+  "<|im_start|>",
+  "<|im_end|>",
+  "<|fim_prefix|>",
+  "<|fim_middle|>",
+  "<|fim_suffix|>",
+  "<|fim_pad|>",
+  "<|file_sep|>",
+  "<|repo_name|>",
+  "<|eot_id|>",
+  "<fim_prefix>",
+  "<fim_middle>",
+  "<fim_suffix>",
+  "<fim_pad>",
+  "<file_sep>",
+  "<|file_separator|>",
+];
+
+export function stripSpecialTokens(completion: string): string {
+  let cut = completion.length;
+  for (const token of SPECIAL_TOKENS) {
+    const at = completion.indexOf(token);
+    if (at >= 0 && at < cut) cut = at;
+  }
+  return cut === completion.length ? completion : completion.slice(0, cut);
+}
+
+/**
+ * The model began its answer with the line the cursor is already on. Only removed when that line
+ * has at least this many non-blank characters, so short or common starts are never touched.
+ */
+const MIN_REPEATED_LINE_CHARS = 8;
+export function removeRepeatedLinePrefix(
+  completion: string,
+  prefix: string,
+): string {
+  const lineStart = prefix.lastIndexOf("\n") + 1;
+  const currentLine = prefix.slice(lineStart);
+  if (
+    currentLine.trim().length >= MIN_REPEATED_LINE_CHARS &&
+    completion.startsWith(currentLine)
+  ) {
+    return completion.slice(currentLine.length);
+  }
+  return completion;
+}
+
+export type DiscardReason =
+  | "blank"
+  | "only-whitespace"
+  | "repeats-line-above"
+  | "extreme-repetition"
+  | "empty-after-cleanup";
+
+export interface PostprocessResult {
+  completion?: string;
+  discarded?: DiscardReason;
+  /** What was cleaned up, for the inspector. */
+  changes: string[];
+}
+
+export function postprocessCompletion(args: {
+  completion: string;
+  llm: ILLM;
+  prefix: string;
+  suffix: string;
+  filepath?: string;
+}): string | undefined {
+  return postprocessCompletionDetailed(args).completion;
+}
+
+export function postprocessCompletionDetailed({
   completion,
   llm,
   prefix,
   suffix,
+  filepath,
 }: {
   completion: string;
   llm: ILLM;
   prefix: string;
   suffix: string;
-}): string | undefined {
+  filepath?: string;
+}): PostprocessResult {
+  const changes: string[] = [];
+  const discard = (discarded: DiscardReason): PostprocessResult => ({
+    discarded,
+    changes,
+  });
+
+  // control tokens the stop sequences did not catch
+  const withoutTokens = stripSpecialTokens(completion);
+  if (withoutTokens !== completion) {
+    completion = withoutTokens;
+    changes.push("special-token");
+  }
+
   // Don't return empty
   if (isBlank(completion)) {
-    return undefined;
+    return discard("blank");
   }
 
   // Don't return whitespace
   if (isOnlyWhitespace(completion)) {
-    return undefined;
+    return discard("only-whitespace");
   }
 
   // Dont return if it's just a repeat of the line above
   if (rewritesLineAbove(completion, prefix)) {
-    return undefined;
+    return discard("repeats-line-above");
   }
 
   // Filter out repetitions of many lines in a row
   if (isExtremeRepetition(completion)) {
-    return undefined;
+    return discard("extreme-repetition");
+  }
+
+  // The model started over from the beginning of the current line
+  const withoutRepeat = removeRepeatedLinePrefix(completion, prefix);
+  if (withoutRepeat !== completion) {
+    completion = withoutRepeat;
+    changes.push("repeated-line-prefix");
   }
 
   if (llm.model.includes("codestral")) {
@@ -235,12 +386,16 @@ export function postprocessCompletion({
   }
 
   // Remove markdown code block delimiters
-  completion = removeBackticks(completion);
+  const unfenced = removeBackticks(completion);
+  if (unfenced !== completion) changes.push("code-fence");
+  completion = unfenced;
 
-  completion = trimDuplicateClosers(completion, suffix);
+  const trimmed = trimDuplicateClosers(completion, suffix, prefix, filepath);
+  if (trimmed !== completion) changes.push("duplicate-closer");
+  completion = trimmed;
   if (isBlank(completion)) {
-    return undefined;
+    return discard("empty-after-cleanup");
   }
 
-  return completion;
+  return { completion, changes };
 }

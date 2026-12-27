@@ -1,9 +1,17 @@
 import { CompletionOptions, ILLM } from "../..";
 import { StreamTransformPipeline } from "../filtering/streamTransforms/StreamTransformPipeline";
+import { AutocompleteInspector } from "../util/AutocompleteInspector";
 import { completionScope, fingerprint } from "../util/completionScope";
 import { HelperVars } from "../util/HelperVars";
+import { promptSettingsKey } from "../util/promptSettingsKey";
 
 import { GeneratorReuseManager } from "./GeneratorReuseManager";
+import {
+  InfillInput,
+  InfillUnsupportedError,
+  infillRefused,
+  streamInfill,
+} from "./nativeInfill";
 import { stopAfterMaxProcessingTime } from "./utils";
 
 export class CompletionStreamer {
@@ -28,6 +36,7 @@ export class CompletionStreamer {
     multiline: boolean,
     completionOptions: Partial<CompletionOptions> | undefined,
     helper: HelperVars,
+    infill?: InfillInput,
   ) {
     // Full stop means to stop the LLM's generation, instead of just truncating the displayed completion
     const fullStop = () =>
@@ -45,6 +54,7 @@ export class CompletionStreamer {
         helper.lang.name,
         multiline,
         helper.prunedSuffix,
+        promptSettingsKey(helper.options, llm.model, completionOptions),
       ),
       helper.input.rewrite
         ? `rw${fingerprint(helper.input.injectDetails ?? "")}`
@@ -53,12 +63,24 @@ export class CompletionStreamer {
     const generator = this.generatorReuseManager.getGenerator(
       helper.fullPrefix,
       (abortSignal: AbortSignal) => {
-        const generator = llm.supportsFim()
-          ? llm.streamFim(prefix, suffix, abortSignal, completionOptions)
-          : llm.streamComplete(prompt, abortSignal, {
-              ...completionOptions,
-              raw: true,
-            });
+        AutocompleteInspector.get().ownRequest(abortSignal);
+        const viaPrompt = () =>
+          llm.supportsFim()
+            ? llm.streamFim(prefix, suffix, abortSignal, completionOptions)
+            : llm.streamComplete(prompt, abortSignal, {
+                ...completionOptions,
+                raw: true,
+              });
+        const generator =
+          infill && helper.options.useNativeInfill && !infillRefused(llm)
+            ? infillOrPrompt(
+                llm,
+                infill,
+                abortSignal,
+                { ...llm.completionOptions, ...completionOptions },
+                viaPrompt,
+              )
+            : viaPrompt();
 
         /**
          * This transformer applies even on reused generator. We are deliberately
@@ -75,6 +97,7 @@ export class CompletionStreamer {
       },
       multiline,
       reuseScope,
+      !helper.input.forced,
     );
 
     // LLM
@@ -104,5 +127,22 @@ export class CompletionStreamer {
     for await (const update of transformedGenerator) {
       yield update;
     }
+  }
+}
+
+/** `/infill`, or the ordinary request when the server turns it down before sending any text. */
+async function* infillOrPrompt(
+  llm: ILLM,
+  input: InfillInput,
+  signal: AbortSignal,
+  options: Partial<CompletionOptions>,
+  viaPrompt: () => AsyncGenerator<string>,
+): AsyncGenerator<string> {
+  try {
+    yield* streamInfill(llm, input, signal, options);
+  } catch (e) {
+    if (!(e instanceof InfillUnsupportedError)) throw e;
+    console.warn(`[autocomplete] /infill not used: ${e.message}`);
+    yield* viaPrompt();
   }
 }

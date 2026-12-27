@@ -542,10 +542,18 @@ export function getTemplateForModel(model: string): AutocompleteTemplate {
     lowerCaseModel.includes("starchat") ||
     lowerCaseModel.includes("octocoder") ||
     lowerCaseModel.includes("stable") ||
-    lowerCaseModel.includes("codeqwen") ||
-    lowerCaseModel.includes("qwen")
+    lowerCaseModel.includes("codeqwen")
   ) {
     return stableCodeFimTemplate;
+  }
+
+  // Any other Qwen model (qwen3, qwen3.5, ...) shares the Qwen tokenizer. Its fill-in-the-middle
+  // markers are `<|fim_prefix|>` etc.; the StableCode form (`<fim_prefix>`) is not a special token
+  // there and would be read as ordinary text. This is a format choice from the model family: it
+  // does not make a model that was not trained for fill-in-the-middle capable of it. Use
+  // `fimFormat` or `template` in the autocomplete options to override.
+  if (lowerCaseModel.includes("qwen")) {
+    return qwenCoderFimTemplate;
   }
 
   if (lowerCaseModel.includes("codestral")) {
@@ -579,4 +587,49 @@ export function getTemplateForModel(model: string): AutocompleteTemplate {
   }
 
   return stableCodeFimTemplate;
+}
+
+/**
+ * Named fill-in-the-middle formats, selectable with the `fimFormat` autocomplete option. The
+ * stop tokens of the format are used with it.
+ */
+export const FIM_FORMATS: Record<string, AutocompleteTemplate> = {
+  qwen: qwenMultifileFimTemplate,
+  "qwen-single-file": qwenCoderFimTemplate,
+  "stable-code": stableCodeFimTemplate,
+  starcoder: stableCodeFimTemplate,
+  codestral: codestralMultifileFimTemplate,
+  "codestral-single-file": codestralFimTemplate,
+  deepseek: deepseekFimTemplate,
+  codellama: codeLlamaFimTemplate,
+  codegemma: codegemmaFimTemplate,
+  codegeex: codegeexFimTemplate,
+  "seed-coder": seedCoderFimTemplate,
+  granite4: granite4FimTemplate,
+  "hole-filler": holeFillerTemplate,
+};
+
+/**
+ * The template for a model: an explicit `fimFormat` first, otherwise the one guessed from the
+ * model name. Returns the name of the format as well, for diagnostics and cache keys.
+ */
+export function resolveTemplate(
+  model: string,
+  fimFormat?: string,
+): { id: string; template: AutocompleteTemplate; unknownFormat?: string } {
+  if (fimFormat) {
+    const named = FIM_FORMATS[fimFormat.toLowerCase()];
+    if (named) {
+      return { id: fimFormat.toLowerCase(), template: named };
+    }
+  }
+  const guessed = getTemplateForModel(model);
+  const id =
+    Object.entries(FIM_FORMATS).find(([, t]) => t === guessed)?.[0] ??
+    (guessed === mercuryMultifileFimTemplate ? "mercury" : "other");
+  return {
+    id: `auto:${id}`,
+    template: guessed,
+    ...(fimFormat ? { unknownFormat: fimFormat } : {}),
+  };
 }

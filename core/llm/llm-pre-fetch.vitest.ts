@@ -97,7 +97,8 @@ describe("LLM Pre-fetch", () => {
       expect.any(Object),
     );
 
-    // OPENAI DOES NOT NEED TO CLEAR INVALID TOOL CALL ARGS BECAUSE IT STORES THEM IN STRINGS
+    // OpenAI sends arguments as a string, but llama.cpp parses it and answers 500 on a
+    // truncated one, so it is replaced there too
     vi.clearAllMocks();
     const openai = new OpenAI({ model: "gpt-something", apiKey: "invalid" });
     await dudLLMCall(openai, messagesWithInvalidToolCallArgs);
@@ -107,7 +108,7 @@ describe("LLM Pre-fetch", () => {
         method: "POST",
         headers: expect.any(Object),
         signal: expect.any(AbortSignal),
-        body: expect.stringContaining(JSON.stringify(invalidToolCallArg)),
+        body: expect.stringContaining('"name":"say_name","arguments":"{}"'),
       },
       expect.any(Object),
     );

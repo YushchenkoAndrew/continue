@@ -18,13 +18,16 @@ export type DocsCrawlerType = "default" | "cheerio" | "chromium" | "github";
 class DocsCrawler {
   private readonly GITHUB_HOST = "github.com";
   private readonly chromiumInstaller: ChromiumInstaller;
+  /** set when the local crawler read nothing and knows why */
+  failure: string | undefined;
 
   constructor(
     private readonly ide: IDE,
     private readonly config: ContinueConfig,
     private readonly maxDepth: number = 4,
     private readonly maxRequestsPerCrawl: number = 1000,
-    private readonly useLocalCrawling: boolean = false,
+    /** the hosted crawler is used only when this is explicitly `false` */
+    private readonly useLocalCrawling: boolean = true,
     private readonly githubToken: string | undefined = undefined,
   ) {
     this.chromiumInstaller = new ChromiumInstaller(this.ide, this.config);
@@ -48,7 +51,8 @@ class DocsCrawler {
       return "github";
     }
 
-    if (!this.useLocalCrawling) {
+    // `useLocalCrawling: false` on a docs site is the opt-in: only then is its URL sent out
+    if (this.useLocalCrawling === false) {
       try {
         const pageData = await new DefaultCrawler(
           startUrl,
@@ -74,19 +78,22 @@ class DocsCrawler {
     } else {
       let didCrawlSinglePage = false;
 
-      for await (const pageData of new CheerioCrawler(
+      const cheerioCrawler = new CheerioCrawler(
         startUrl,
         this.maxRequestsPerCrawl,
         this.maxDepth,
-      ).crawl()) {
+      );
+      for await (const pageData of cheerioCrawler.crawl()) {
         yield pageData;
         didCrawlSinglePage = true;
       }
+      if (!didCrawlSinglePage) this.failure = cheerioCrawler.failure;
 
       // We assume that if we failed to crawl a single page,
       // it was due to an error that using Chromium can resolve
       const shouldProposeUseChromium =
         !didCrawlSinglePage &&
+        !this.failure?.startsWith("robots.txt") &&
         this.chromiumInstaller.shouldProposeUseChromiumOnCrawlFailure();
 
       if (shouldProposeUseChromium) {

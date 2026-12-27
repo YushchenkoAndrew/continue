@@ -3,6 +3,10 @@ import { URL } from "node:url";
 import * as cheerio from "cheerio";
 
 import { PageData } from "./DocsCrawler";
+import { fetchRobots } from "./robots";
+
+const PARALLEL_REQUESTS = 8;
+const REQUEST_TIMEOUT_MS = 20_000;
 
 export default class CheerioCrawler {
   private readonly IGNORE_PATHS_ENDING_IN = [
@@ -18,6 +22,9 @@ export default class CheerioCrawler {
     "changelog.html",
   ];
 
+  /** why the first unreadable page could not be read, for the message when nothing could */
+  failure: string | undefined;
+
   constructor(
     private readonly startUrl: URL,
     private readonly maxRequestsPerCrawl: number,
@@ -26,6 +33,8 @@ export default class CheerioCrawler {
 
   async *crawl(): AsyncGenerator<PageData> {
     let currentPageCount = 0;
+    let requests = 0;
+    this.failure = undefined;
     console.log(
       `[${
         (this.constructor as any).name
@@ -34,14 +43,26 @@ export default class CheerioCrawler {
 
     const { baseUrl, basePath } = this.splitUrl(this.startUrl);
 
+    const robots = await fetchRobots(baseUrl);
+    if (!robots.isAllowed(basePath)) {
+      this.failure = `robots.txt of ${this.startUrl.host} does not allow crawling ${basePath}`;
+      return;
+    }
+
     let paths: { path: string; depth: number }[] = [
       { path: basePath, depth: 0 },
     ];
 
     let index = 0;
 
-    while (index < paths.length) {
-      const batch = paths.slice(index, index + 50);
+    // the limit counts requests made, not only pages kept, so a site of errors ends too
+    while (index < paths.length && requests < this.maxRequestsPerCrawl) {
+      const batch = paths.slice(
+        index,
+        index +
+          Math.min(PARALLEL_REQUESTS, this.maxRequestsPerCrawl - requests),
+      );
+      requests += batch.length;
 
       try {
         const promises = batch.map(({ path, depth }) =>
@@ -69,7 +90,10 @@ export default class CheerioCrawler {
 
           if (depth < this.maxDepth) {
             for (let link of linksArray) {
-              if (!paths.some((p) => p.path === link)) {
+              if (
+                robots.isAllowed(link) &&
+                !paths.some((p) => p.path === link)
+              ) {
                 paths.push({ path: link, depth: depth + 1 });
               }
             }
@@ -91,8 +115,11 @@ export default class CheerioCrawler {
     let response;
 
     try {
-      response = await fetch(location.toString());
-    } catch (error: unknown) {
+      response = await fetch(location.toString(), {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error: any) {
+      this.failure ??= `${location}: ${error?.cause?.message ?? error?.message ?? error}`;
       if (
         error instanceof Error &&
         error.message.includes("maximum redirect")
@@ -108,6 +135,12 @@ export default class CheerioCrawler {
       return { html: "", links: [] };
     }
     if (!response.ok) {
+      this.failure ??= `${location}: HTTP ${response.status}`;
+      return { html: "", links: [] };
+    }
+    // a redirect may lead anywhere; pages of another site are not taken
+    if (response.url && new URL(response.url).hostname !== baseUrl.hostname) {
+      this.failure ??= `${location} redirects to another site (${new URL(response.url).host})`;
       return { html: "", links: [] };
     }
     const html = await response.text();

@@ -52,9 +52,11 @@ export class GeneratorReuseManager {
     newGenerator: (abortSignal: AbortSignal) => AsyncGenerator<string>,
     multiline: boolean,
     scope = "",
+    /** false: always start a new generation (a forced request asks the model again) */
+    allowReuse = true,
   ): AsyncGenerator<string> {
     // If we can't reuse, then create a new generator
-    if (!this.shouldReuseExistingGenerator(prefix, scope)) {
+    if (!allowReuse || !this.shouldReuseExistingGenerator(prefix, scope)) {
       // Create a wrapper over the current generator to fix the prompt
       const abortController = new AbortController();
       this._createListenableGenerator(

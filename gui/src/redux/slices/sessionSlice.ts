@@ -596,7 +596,9 @@ export const sessionSlice = createSlice({
 
               handleToolCallsInMessage(message, lastItem);
 
-              return;
+              // next chunk of the payload: a `return` here dropped every chunk after this one
+              // when several arrive in one update (batched streaming)
+              continue;
             }
           }
 

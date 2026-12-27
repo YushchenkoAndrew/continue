@@ -4,6 +4,7 @@ import type {
   ToCoreProtocol,
   ToWebviewProtocol,
 } from "core/protocol";
+import { perf, perfNow } from "core/util/perfTrace";
 import { Message } from "core/protocol/messenger";
 import { MessageIde } from "core/protocol/messenger/messageIde";
 import {
@@ -148,11 +149,14 @@ export class IdeMessenger implements IIdeMessenger {
     data: FromWebviewProtocol[T][0],
   ): Promise<WebviewSingleMessage<T>> {
     const messageId = uuidv4();
+    const sentAt = perfNow();
 
     return new Promise((resolve) => {
       const handler = (event: any) => {
         if (event.data.messageId === messageId) {
           window.removeEventListener("message", handler);
+          // counted per message type (names only), never the payload
+          perf.ipcCall(String(messageType), sentAt, perfNow());
           resolve(event.data.data as WebviewSingleMessage<T>);
         }
       };

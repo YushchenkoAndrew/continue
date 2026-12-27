@@ -1,4 +1,5 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
+import { perf } from "core/util/perfTrace";
 import { runtimeStopped } from "../../util/agentRuntime";
 import {
   abortStream,
@@ -13,6 +14,8 @@ export const cancelStream = createAsyncThunk<void, undefined, ThunkApiType>(
     // Agent Runtime State: whatever was running is now interrupted (a stream error has already
     // marked the task failed). Taken before the dangling calls are cleared.
     runtimeStopped(getState().session.id, getState().session.history, false);
+    // counted on the open trace only (a retry's own cancel counts too: it is a cancelled attempt)
+    perf.count(getState().session.id, "cancellations");
 
     dispatch(setInactive());
     dispatch(abortStream());

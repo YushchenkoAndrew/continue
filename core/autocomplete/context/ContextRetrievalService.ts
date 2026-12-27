@@ -140,7 +140,11 @@ export class ContextRetrievalService {
   public async getRootPathSnippets(
     helper: HelperVars,
   ): Promise<AutocompleteCodeSnippet[]> {
-    if (!helper.treePath || helper.strategy?.kind === "import") {
+    if (helper.strategy?.kind === "import") {
+      return [];
+    }
+    await helper.ensureTree();
+    if (!helper.treePath) {
       return [];
     }
 

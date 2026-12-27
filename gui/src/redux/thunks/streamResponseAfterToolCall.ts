@@ -1,6 +1,7 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { ChatMessage } from "core";
 import { renderContextItems } from "core/util/messageContent";
+import { perf } from "core/util/perfTrace";
 import { selectCurrentToolCalls } from "../selectors/selectToolCalls";
 import {
   ChatHistoryItemWithMessageId,
@@ -55,6 +56,7 @@ export const streamResponseAfterToolCall = createAsyncThunk<
         }
 
         const toolOutput = toolCallState.output ?? [];
+        const resultStart = performance.now();
 
         // Remember what the model now knows about the file, for the stale-file guard
         if (toolCallState.status === "done") {
@@ -63,6 +65,7 @@ export const streamResponseAfterToolCall = createAsyncThunk<
             state.session.id,
             toolCallState.toolCall.function.name,
             toolCallState.parsedArgs,
+            toolCallId,
           );
         }
 
@@ -75,6 +78,12 @@ export const streamResponseAfterToolCall = createAsyncThunk<
           toolCallId,
         };
         dispatch(streamUpdate([newMessage]));
+
+        perf.stage(
+          state.session.id,
+          "toolResult",
+          performance.now() - resultStart,
+        );
 
         // Check if we should continue streaming based on tool call completion
         const history = getState().session.history;

@@ -5,6 +5,7 @@ import { InputModifiers } from "core";
 import { v4 as uuidv4 } from "uuid";
 import { resolveEditorContent } from "../../components/mainInput/TipTapEditor/utils/resolveEditorContent";
 import { BuiltInToolNames } from "core/tools/builtIn";
+import { perf } from "core/util/perfTrace";
 import { renderChatMessage } from "core/util/messageContent";
 import {
   prepareTaskContext,
@@ -37,6 +38,10 @@ export const streamResponseThunk = createAsyncThunk<
 >(
   "chat/streamResponse",
   async ({ editorState, modifiers, index }, { dispatch, extra, getState }) => {
+    // one trace per user request, with its own request id (timings and counters only)
+    const traceSession = getState().session.id;
+    perf.begin(traceSession);
+    const preprocessStart = performance.now();
     await dispatch(
       streamThunkWrapper(async () => {
         const state = getState();
@@ -118,6 +123,13 @@ export const streamResponseThunk = createAsyncThunk<
               contextItems: selectedContextItems,
             },
           }),
+        );
+
+        // (the optional council below makes its own model calls and is not preprocessing)
+        perf.stage(
+          traceSession,
+          "preprocess",
+          performance.now() - preprocessStart,
         );
 
         // Opt-in council: analyse the task with several agents first. It only

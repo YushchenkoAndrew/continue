@@ -9,21 +9,25 @@ import { ContextRetrievalService } from "./context/ContextRetrievalService.js";
 import { isSecurityConcern } from "../indexing/ignore.js";
 import { BracketMatchingService } from "./filtering/BracketMatchingService.js";
 import { CompletionStreamer } from "./generation/CompletionStreamer.js";
-import { postprocessCompletion } from "./postprocessing/index.js";
+import { postprocessCompletionDetailed } from "./postprocessing/index.js";
 import { shouldPrefilter } from "./prefiltering/index.js";
 import { getAllSnippetsBudgeted } from "./snippets/index.js";
 import { renderPromptWithTokenLimit } from "./templating/index.js";
 import { GetLspDefinitionsFunction } from "./types.js";
 import { AutocompleteDebouncer } from "./util/AutocompleteDebouncer.js";
+import {
+  AutocompleteInspector,
+  RequestTrace,
+  TriggerReason,
+} from "./util/AutocompleteInspector.js";
 import { AutocompleteLoggingService } from "./util/AutocompleteLoggingService.js";
 import { RequestTimings, recordTimings } from "./util/AutocompleteTimings.js";
 import AutocompleteLruCache from "./util/AutocompleteLruCache.js";
 import { AutocompleteModelLifecycle } from "./util/AutocompleteModelLifecycle.js";
 import { completionScope } from "./util/completionScope.js";
+import { promptSettingsKey } from "./util/promptSettingsKey.js";
 import { HelperVars } from "./util/HelperVars.js";
 import { AutocompleteInput, AutocompleteOutcome } from "./util/types.js";
-
-const autocompleteCachePromise = AutocompleteLruCache.get();
 
 // Errors that can be expected on occasion even during normal functioning should not be shown.
 // Not worth disrupting the user to tell them that a single autocomplete request didn't go through
@@ -74,17 +78,21 @@ export class CompletionProvider {
 
   private async initCache() {
     try {
-      this.autocompleteCache = await autocompleteCachePromise;
+      this.autocompleteCache = await AutocompleteLruCache.get();
     } catch (e) {
       console.error("Failed to initialize autocomplete cache:", e);
     }
   }
 
+  /** The shared cache. Asked for each time: after dispose() the singleton is created anew. */
   private async getCache(): Promise<AutocompleteLruCache> {
-    if (!this.autocompleteCache) {
-      this.autocompleteCache = await autocompleteCachePromise;
-    }
+    this.autocompleteCache = await AutocompleteLruCache.get();
     return this.autocompleteCache;
+  }
+
+  /** Hit rate, size and memory of the completion cache (for the inspector). */
+  public async cacheStats() {
+    return (await this.getCache()).stats();
   }
 
   private async _prepareLlm(): Promise<ILLM | undefined> {
@@ -172,6 +180,25 @@ export class CompletionProvider {
     this.loggingService.cancel();
   }
 
+  /** Increases with every request; a request is "the newest" while it equals this. */
+  private generation = 0;
+
+  /**
+   * The editor cancelled request `generation` (the user typed on, moved away, or pressed Escape).
+   * A request that follows will reuse the running generation if it can, so it is not stopped at
+   * once; but if no newer request has started after `graceMs`, nobody wants its answer any more
+   * and the model request is aborted, so a single-slot server is free for the next thing. Before
+   * this, an abandoned generation ran to its end (or until the next completion request).
+   */
+  private cancelIfAbandoned(generation: number, graceMs: number) {
+    const timer = setTimeout(() => {
+      if (this.generation === generation && !this.lifecycle.isShutdown) {
+        this.completionStreamer.cancel();
+      }
+    }, graceMs);
+    timer.unref?.();
+  }
+
   /**
    * The extension is shutting down: stop serving requests, abort the running ones and unload the
    * autocomplete model if no other window uses it. Safe to call more than once; bounded in time.
@@ -182,6 +209,7 @@ export class CompletionProvider {
 
   public accept(completionId: string) {
     const outcome = this.loggingService.accept(completionId);
+    AutocompleteInspector.get().markAccepted(completionId);
     if (!outcome) {
       return;
     }
@@ -217,8 +245,24 @@ export class CompletionProvider {
     force?: boolean,
   ): Promise<AutocompleteOutcome | undefined> {
     let helper: HelperVars | undefined;
+    if (force) {
+      input = { ...input, forced: true };
+    }
+    const generation = ++this.generation;
+    const trigger: TriggerReason = input.rewrite
+      ? "rewrite"
+      : force
+        ? "manual"
+        : input.selectedCompletionInfo
+          ? "suggest-widget"
+          : "typing";
+    const trace = AutocompleteInspector.get().begin(
+      input.completionId,
+      trigger,
+    );
     try {
       if (this.lifecycle.isShutdown) {
+        trace.finish("cancelled", "the extension is shutting down");
         return undefined;
       }
       // Create abort signal if not given
@@ -239,96 +283,152 @@ export class CompletionProvider {
 
       const llm = await this._prepareLlm();
       if (!llm) {
+        trace.finish("no-model");
         return undefined;
       }
 
       if (isSecurityConcern(input.filepath)) {
+        trace.finish("prefiltered", "file looks like it holds secrets");
         return undefined;
       }
 
       const options = await this._getAutocompleteOptions(llm);
       timings.stages.setupMs = timings.lap();
 
-      // Debounce
-      if (!force) {
-        if (
-          await this.debouncer.delayAndShouldDebounce(options.debounceDelay)
-        ) {
-          return undefined;
-        }
-      }
-      timings.stages.debounceMs = timings.lap();
+      // When the editor cancels this request and no newer one follows, stop the model request.
+      const abandonAfterMs = Math.max(400, options.debounceDelay + 400);
+      signal.addEventListener(
+        "abort",
+        () => this.cancelIfAbandoned(generation, abandonAfterMs),
+        { once: true },
+      );
 
       if (llm.promptTemplates?.autocomplete) {
         options.template = llm.promptTemplates.autocomplete as string;
       }
 
-      helper = await HelperVars.create(input, options, llm.model, this.ide);
-
+      // Read the file and cut the window around the cursor. The syntax tree is not parsed here:
+      // a completion answered from the cache never needs it.
+      helper = await HelperVars.create(input, options, llm.model, this.ide, {
+        deferTree: true,
+      });
       helper.timings = timings;
+      helper.trace = trace;
 
       if (aborted()) {
+        trace.finish("cancelled", "the editor cancelled the request");
         return undefined;
       }
 
       if (await shouldPrefilter(helper, this.ide)) {
+        trace.finish("prefiltered", "disabled for this file or no content yet");
         return undefined;
       }
       timings.stages.parseMs = timings.lap();
 
-      const contextStart = Date.now();
-
-      const [snippetPayload, workspaceDirs] = await Promise.all([
-        getAllSnippetsBudgeted({
-          helper,
-          ide: this.ide,
-          getDefinitionsFromLsp: this.getDefinitionsFromLsp,
-          contextRetrievalService: this.contextRetrievalService,
-        }),
-        this.ide.getWorkspaceDirs(),
-      ]);
-
-      timings.stages.contextMs = timings.lap();
-
-      // The user kept typing while context was being gathered: don't start inference.
-      if (aborted()) {
-        return undefined;
-      }
-
-      const { prompt, prefix, suffix, completionOptions } =
-        renderPromptWithTokenLimit({
-          snippetPayload,
-          workspaceDirs,
-          helper,
-          llm,
-        });
-      const contextTime = Date.now() - contextStart;
-      timings.stages.promptMs = timings.lap();
-
-      // Completion
-      let completion: string | undefined = "";
+      // Does the cache already know the answer? Then neither the debounce nor any context
+      // gathering is needed. A forced request ("trigger autocomplete now") always asks the model.
       const cache = await this.getCache();
+      cache.configure?.({
+        persist: helper.options.cachePersist,
+        retentionMinutes: helper.options.cacheRetentionMinutes,
+      });
       const multiline =
         !helper.options.transform || shouldCompleteMultiline(helper);
-      const useCache = helper.options.useCache && !input.rewrite;
+      const useCache = helper.options.useCache && !input.rewrite && !force;
+      const settingsKey = promptSettingsKey(
+        helper.options,
+        llm.model,
+        llm.completionOptions,
+      );
       const cacheScope = completionScope(
         llm.model,
         helper.lang.name,
         multiline,
         helper.prunedSuffix,
+        settingsKey,
       );
       const cachedCompletion = useCache
         ? await cache.get(helper.prunedPrefix, cacheScope)
         : undefined;
-      let cacheHit = false;
       timings.stages.cacheMs = timings.lap();
+      trace.set({
+        profile: helper.options.contextProfile ?? "rich",
+        promptFormat: settingsKey.split("/")[0],
+      });
+
+      let completion: string | undefined = "";
+      let cacheHit = false;
+      let prompt = "";
+      let prefix = helper.prunedPrefix;
+      let suffix = helper.prunedSuffix;
+      let completionOptions: any;
+      let contextTime = 0;
+      let snippetPayload:
+        Awaited<ReturnType<typeof getAllSnippetsBudgeted>> | undefined;
       let modelEndedAt: number | undefined;
       let postStart = 0;
+      let cleanedUp: string[] = [];
+      let contextFiles: string[] = [];
+
       if (cachedCompletion) {
         cacheHit = true;
         completion = cachedCompletion;
+        // an older request still waiting to start must not start now
+        this.debouncer.cancelPending();
       } else {
+        // Debounce
+        if (!force) {
+          if (
+            await this.debouncer.delayAndShouldDebounce(options.debounceDelay)
+          ) {
+            trace.finish("debounced");
+            return undefined;
+          }
+        }
+        timings.stages.debounceMs = timings.lap();
+        if (aborted()) {
+          trace.finish("cancelled", "the editor cancelled the request");
+          return undefined;
+        }
+
+        const contextStart = Date.now();
+        const [payload, workspaceDirs] = await Promise.all([
+          getAllSnippetsBudgeted({
+            helper,
+            ide: this.ide,
+            getDefinitionsFromLsp: this.getDefinitionsFromLsp,
+            contextRetrievalService: this.contextRetrievalService,
+          }),
+          this.ide.getWorkspaceDirs(),
+        ]);
+        snippetPayload = payload;
+        contextTime = Date.now() - contextStart;
+        timings.stages.contextMs = timings.lap();
+
+        // The user kept typing while context was being gathered: don't start inference.
+        if (aborted()) {
+          trace.finish("cancelled", "the editor cancelled the request");
+          return undefined;
+        }
+
+        const rendered = renderPromptWithTokenLimit({
+          snippetPayload: payload,
+          workspaceDirs,
+          helper,
+          llm,
+        });
+        prompt = rendered.prompt;
+        prefix = rendered.prefix;
+        suffix = rendered.suffix;
+        completionOptions = rendered.completionOptions;
+        const infill = rendered.infill;
+        contextFiles = rendered.contextFiles;
+        timings.stages.promptMs = timings.lap();
+        trace.set({ promptTokensEstimate: Math.round(prompt.length / 3.5) });
+
         if (this.lifecycle.isShutdown) {
+          trace.finish("cancelled", "the extension is shutting down");
           return undefined; // no new inference once shutdown has begun
         }
         this.lifecycle.use(llm);
@@ -343,6 +443,7 @@ export class CompletionProvider {
             multiline,
             completionOptions,
             helper,
+            infill,
           );
 
         for await (const update of completionStream) {
@@ -353,34 +454,45 @@ export class CompletionProvider {
 
         // Don't postprocess if aborted
         if (aborted()) {
+          trace.finish("cancelled", "the editor cancelled the request");
           return undefined;
         }
         postStart = timings.now();
 
-        const processedCompletion = helper.options.transform
-          ? postprocessCompletion({
-              completion,
-              prefix: helper.prunedPrefix,
-              suffix: helper.prunedSuffix,
-              llm,
-            })
-          : completion;
-
-        completion = processedCompletion;
+        if (helper.options.transform) {
+          const processed = postprocessCompletionDetailed({
+            completion,
+            prefix: helper.prunedPrefix,
+            suffix: helper.prunedSuffix,
+            filepath: helper.filepath,
+            llm,
+          });
+          completion = processed.completion;
+          cleanedUp = processed.changes;
+          if (!completion) {
+            trace.finish(
+              processed.discarded ? "discarded" : "no-completion",
+              processed.discarded,
+            );
+            return undefined;
+          }
+        }
       }
 
       if (!completion) {
+        trace.finish("no-completion", "the model returned an empty answer");
         return undefined;
       }
 
       const timingSummary = timings.finish({
         cacheHit,
-        snippetCount: snippetCountOf(snippetPayload),
+        snippetCount: snippetPayload ? snippetCountOf(snippetPayload) : 0,
         strategy: helper.strategy?.kind ?? "generic",
         modelEndedAt,
         postMs: postStart ? timings.now() - postStart : undefined,
       });
       recordTimings(timingSummary);
+      AutocompleteInspector.get().recordLatency(timingSummary.totalMs);
 
       const outcome: AutocompleteOutcome = {
         timings: timingSummary,
@@ -408,12 +520,18 @@ export class CompletionProvider {
       }
 
       if (aborted()) {
+        trace.finish("cancelled", "the editor cancelled the request");
         return undefined; // shutting down: nothing may reach the editor
       }
 
-      if (!outcome.cacheHit && useCache) {
+      if (!outcome.cacheHit && options.useCache && !input.rewrite) {
         void cache
-          .put(helper.prunedPrefix, outcome.completion, cacheScope)
+          .put(
+            helper.prunedPrefix,
+            outcome.completion,
+            cacheScope,
+            contextFiles,
+          )
           .catch((e) => console.warn(`Failed to save to cache: ${e.message}`));
       }
 
@@ -422,10 +540,23 @@ export class CompletionProvider {
         this.markDisplayed(input.completionId, outcome);
       }
 
+      trace.set({
+        strategy: helper.strategy?.kind ?? "generic",
+        stages: timingSummary,
+        completionChars: completion.length,
+        completionLines: outcome.numLines,
+        cleanedUp,
+        cacheHit,
+      });
+      trace.finish(cacheHit ? "cache-hit" : "returned");
       return outcome;
     } catch (e: any) {
+      trace.finish("error", String(e?.name ?? "Error"));
       this.onError(e);
     } finally {
+      // A request that ended in any other way than the paths above (an early return that did not
+      // name a reason) is recorded as cancelled; finish() ignores a second call.
+      trace.finish("cancelled");
       helper?.dispose();
       this.loggingService.deleteAbortController(input.completionId);
     }

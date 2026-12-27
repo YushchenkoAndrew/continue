@@ -43,6 +43,14 @@ export enum BuiltInToolNames {
   GetTaskState = "get_task_state",
   UpdatePlan = "update_plan",
   AskUser = "ask_user",
+  GitStatus = "git_status",
+  GitLog = "git_log",
+  GitShow = "git_show",
+  GitDiff = "git_diff",
+  GitFileHistory = "git_file_history",
+  GitBlame = "git_blame",
+  GitChangedFiles = "git_changed_files",
+  GitSearchCommits = "git_search_commits",
 
   // excluded from allTools for now
   ViewRepoMap = "view_repo_map",

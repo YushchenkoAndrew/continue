@@ -24,6 +24,7 @@ import ContinueInputBox from "../../components/mainInput/ContinueInputBox";
 import { PlanRoadmap } from "../../components/PlanRoadmap";
 import { ChatHeader } from "../../components/ChatHeader";
 import { LiveActivity } from "../../components/LiveActivity";
+import { PerfBreakdown } from "../../components/PerfBreakdown";
 import { CouncilPanel } from "../../components/council/CouncilPanel";
 import type { CouncilRunState } from "../../redux/slices/councilSlice";
 import { ToolConfigNotice } from "../../components/ToolConfigNotice";
@@ -438,6 +439,7 @@ export function Chat() {
             </div>
           ))}
         <LiveActivity />
+        <PerfBreakdown />
       </StepsDiv>
       <div className={"relative mx-auto w-full max-w-3xl shrink-0"}>
         <ToolConfigNotice />

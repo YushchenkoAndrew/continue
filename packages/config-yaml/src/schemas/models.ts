@@ -161,6 +161,11 @@ export const autocompleteOptionsSchema = z.object({
   useImports: z.boolean().optional(),
   useRecentlyEdited: z.boolean().optional(),
   useRecentlyOpened: z.boolean().optional(),
+  contextProfile: z.enum(["fast", "rich"]).optional(),
+  fimFormat: z.string().optional(),
+  useNativeInfill: z.boolean().optional(),
+  cachePersist: z.boolean().optional(),
+  cacheRetentionMinutes: z.number().positive().optional(),
   // Experimental options: true = enabled, false = disabled, number = enabled w priority
   experimental_includeClipboard: z.boolean().optional(),
   experimental_includeRecentlyVisitedRanges: z.boolean().optional(),

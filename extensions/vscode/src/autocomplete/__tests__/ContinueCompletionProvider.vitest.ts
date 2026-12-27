@@ -186,6 +186,21 @@ function createDocument(
   return {
     uri: vscode.Uri.parse("file:///test"),
     isUntitled: false,
+    version: 1,
+    offsetAt: (position: any) => {
+      let offset = 0;
+      for (let i = 0; i < position.line && i < lines.length; i++) {
+        offset += lines[i].length + 1;
+      }
+      return Math.min(offset + position.character, text.length);
+    },
+    positionAt: (offset: number) => {
+      const before = text.slice(0, Math.max(0, offset)).split("\n");
+      return new (vscode.Position as any)(
+        before.length - 1,
+        before[before.length - 1].length,
+      );
+    },
     getText: (range?: any) => {
       if (!range) {
         return text;

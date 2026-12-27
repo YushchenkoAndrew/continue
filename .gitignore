@@ -179,3 +179,7 @@ keys
 .copy-status
 .copy-log
 
+
+# leftovers of patch and merge tools
+*.orig
+*.rej

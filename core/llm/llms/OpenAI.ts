@@ -18,6 +18,7 @@ import {
 } from "../../index.js";
 import { renderChatMessage } from "../../util/messageContent.js";
 import { BaseLLM } from "../index.js";
+import { reportServerTimings } from "../serverTimings.js";
 import {
   fromChatCompletionChunk,
   fromResponsesChunk,
@@ -506,6 +507,7 @@ class OpenAI extends BaseLLM {
     });
 
     for await (const value of streamSse(response)) {
+      reportServerTimings(options.model, "completion", value, signal);
       if (value.choices?.[0]?.text && value.finish_reason !== "eos") {
         yield value.choices[0].text;
       }
@@ -560,6 +562,7 @@ class OpenAI extends BaseLLM {
     }
 
     for await (const value of streamSse(response)) {
+      reportServerTimings(body.model, "chat", value, signal);
       const chunk = fromChatCompletionChunk(value);
       if (chunk) {
         yield chunk;

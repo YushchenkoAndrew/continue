@@ -8,17 +8,19 @@ import { ILLM } from "../../index.js";
 import { DEFAULT_MAX_TOKENS } from "../../llm/constants.js";
 import { getTokenCountingBufferSafety } from "../../llm/countTokens";
 import { countTokensTimed as countTokens } from "../util/AutocompleteTimings";
+import { fingerprint } from "../util/completionScope";
 import {
   pruneLinesFromBottomFast as pruneLinesFromBottom,
   pruneLinesFromTopFast as pruneLinesFromTop,
 } from "../util/prune";
-import { getUriPathBasename } from "../../util/uri";
-import { SnippetPayload } from "../snippets";
-import { AutocompleteSnippet } from "../snippets/types";
 import {
-  AutocompleteTemplate,
-  getTemplateForModel,
-} from "./AutocompleteTemplate";
+  getShortestUniqueRelativeUriPaths,
+  getUriPathBasename,
+} from "../../util/uri";
+import { SnippetPayload } from "../snippets";
+import { InfillInput } from "../generation/nativeInfill.js";
+import { AutocompleteSnippet } from "../snippets/types";
+import { AutocompleteTemplate, resolveTemplate } from "./AutocompleteTemplate";
 import { getSnippets } from "./filtering";
 import { formatSnippets } from "./formatting";
 import { getStopTokens } from "./getStopTokens";
@@ -31,7 +33,21 @@ function getTemplate(helper: HelperVars): AutocompleteTemplate {
       compilePrefixSuffix: undefined,
     };
   }
-  return getTemplateForModel(helper.modelName);
+  return resolveTemplate(helper.modelName, helper.options.fimFormat).template;
+}
+
+/**
+ * Identifies the prompt format in use: part of the completion cache scope (a cached completion
+ * made with another format must not be reused) and shown by the autocomplete inspector.
+ */
+export function promptFormatId(
+  options: { template?: string; fimFormat?: string },
+  model: string,
+): string {
+  if (options.template) {
+    return `custom:${fingerprint(options.template)}`;
+  }
+  return resolveTemplate(model, options.fimFormat).id;
 }
 
 function renderStringTemplate(
@@ -224,6 +240,10 @@ export function renderPromptWithTokenLimit({
   prefix: string;
   suffix: string;
   completionOptions: Partial<CompletionOptions> | undefined;
+  /** the same request as separate parts, for a server that lays out the prompt itself */
+  infill: InfillInput;
+  /** files whose content is in the prompt besides the current one */
+  contextFiles: string[];
 } {
   const {
     prefix: initialPrefix,
@@ -311,5 +331,37 @@ export function renderPromptWithTokenLimit({
       ...completionOptions,
       stop: stopTokens,
     },
+    infill: {
+      prefix,
+      suffix,
+      extra: infillExtra(snippets, helper),
+    },
+    contextFiles: [
+      ...new Set(
+        snippets.flatMap((s) =>
+          "filepath" in s && s.filepath !== helper.filepath ? [s.filepath] : [],
+        ),
+      ),
+    ],
   };
+}
+
+/** Context snippets as the `input_extra` files of llama.cpp's `/infill`. */
+function infillExtra(
+  snippets: AutocompleteSnippet[],
+  helper: HelperVars,
+): InfillInput["extra"] {
+  const paths = getShortestUniqueRelativeUriPaths(
+    snippets.map((s) => ("filepath" in s ? s.filepath : "file:///clipboard")),
+    helper.workspaceUris,
+  );
+  return snippets.map((snippet, i) => ({
+    filename:
+      "filepath" in snippet
+        ? paths[i].uri.startsWith("file://")
+          ? paths[i].uniquePath
+          : paths[i].uri
+        : "clipboard",
+    text: snippet.content,
+  }));
 }

@@ -2,6 +2,7 @@ import * as cheerio from "cheerio";
 import { Readability } from "@mozilla/readability";
 import { JSDOM } from "jsdom";
 import { NodeHtmlMarkdown } from "node-html-markdown";
+import type { FetchFunction } from "../..";
 import { ToolImpl } from ".";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { getProjectIndex } from "../projectIndex/projectIndex";
@@ -47,6 +48,61 @@ function unwrapDdgUrl(href: string): string {
   } catch {
     return href;
   }
+}
+
+export interface SearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+/**
+ * The only web search in the extension: one request from this machine to DuckDuckGo's HTML
+ * page, carrying the query and nothing else. No proxy and no account.
+ */
+export async function searchDuckDuckGo(
+  query: string,
+  limit: number,
+  fetchFn: FetchFunction,
+): Promise<SearchResult[]> {
+  const html = await withTimeout(SEARCH_TIMEOUT_MS, async (signal) => {
+    const resp = await fetchFn("https://html.duckduckgo.com/html/", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": "Mozilla/5.0 (compatible; ContinueAgent/1.0)",
+      },
+      body: new URLSearchParams({ q: query }).toString(),
+      signal,
+    } as any);
+    if (!resp.ok)
+      throw new Error(
+        `Search failed: HTTP ${resp.status}. Do not retry immediately.`,
+      );
+    const text = await resp.text();
+    return text.slice(0, MAX_BYTES);
+  });
+
+  const $ = cheerio.load(html);
+  const results: SearchResult[] = [];
+  $(".result").each((_, el) => {
+    if (results.length >= limit) return;
+    const a = $(el).find("a.result__a").first();
+    const title = a.text().trim();
+    const href = a.attr("href");
+    if (!title || !href) return;
+    const url = unwrapDdgUrl(href);
+    if (!/^https?:/.test(url) || url.includes("duckduckgo.com/y.js")) return; // skip ads
+    const snippet = $(el)
+      .find(".result__snippet")
+      .first()
+      .text()
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+    results.push({ title, url, snippet });
+  });
+  return results;
 }
 
 export const webSearchImpl: ToolImpl = async (args, extras) => {
@@ -99,43 +155,10 @@ export const webSearchImpl: ToolImpl = async (args, extras) => {
     : query;
   const limit = Math.min(8, Math.max(1, Math.trunc(Number(args?.limit)) || 5));
 
-  const html = await withTimeout(SEARCH_TIMEOUT_MS, async (signal) => {
-    const resp = await extras.fetch("https://html.duckduckgo.com/html/", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "Mozilla/5.0 (compatible; ContinueAgent/1.0)",
-      },
-      body: new URLSearchParams({ q }).toString(),
-      signal,
-    } as any);
-    if (!resp.ok)
-      throw new Error(
-        `Search failed: HTTP ${resp.status}. Do not retry immediately.`,
-      );
-    const text = await resp.text();
-    return text.slice(0, MAX_BYTES);
-  });
-
-  const $ = cheerio.load(html);
-  const rows: string[] = [];
-  $(".result").each((_, el) => {
-    if (rows.length >= limit) return;
-    const a = $(el).find("a.result__a").first();
-    const title = a.text().trim();
-    const href = a.attr("href");
-    if (!title || !href) return;
-    const url = unwrapDdgUrl(href);
-    if (!/^https?:/.test(url) || url.includes("duckduckgo.com/y.js")) return; // skip ads
-    const snippet = $(el)
-      .find(".result__snippet")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 240);
-    rows.push(`${rows.length + 1}. ${title}\n   ${url}\n   ${snippet}`);
-  });
+  const results = await searchDuckDuckGo(q, limit, extras.fetch);
+  const rows = results.map(
+    (r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.snippet}`,
+  );
 
   const body = rows.length
     ? rows.join("\n")

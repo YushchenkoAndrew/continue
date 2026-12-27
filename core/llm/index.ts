@@ -39,6 +39,8 @@ import { renderChatMessage } from "../util/messageContent.js";
 import { isOllamaInstalled } from "../util/ollamaHelper.js";
 import { withExponentialBackoff } from "../util/withExponentialBackoff.js";
 import { describeTimeLimitError } from "./utils/timeLimit.js";
+import { trackModelActivity } from "./modelActivity.js";
+import { reportServerTimings } from "./serverTimings.js";
 
 import {
   autodetectPromptTemplates,
@@ -762,6 +764,12 @@ export abstract class BaseLLM implements ILLM {
             if (!this.lastRequestId && typeof (chunk as any).id === "string") {
               this.lastRequestId = (chunk as any).id;
             }
+            reportServerTimings(
+              completionOptions.model,
+              "completion",
+              chunk,
+              signal,
+            );
             const content = chunk.choices[0]?.text ?? "";
             completion += content;
             interaction?.logItem({
@@ -1046,6 +1054,7 @@ export abstract class BaseLLM implements ILLM {
       if (!this.lastRequestId && typeof (chunk as any).id === "string") {
         this.lastRequestId = (chunk as any).id;
       }
+      reportServerTimings(body.model, "chat", chunk, signal);
       const chatChunk = fromChatCompletionChunk(chunk as any);
       if (chatChunk) {
         yield chatChunk;
@@ -1097,6 +1106,19 @@ export abstract class BaseLLM implements ILLM {
 
   // Update the streamChat method:
   async *streamChat(
+    _messages: ChatMessage[],
+    signal: AbortSignal,
+    options: LLMFullCompletionOptions = {},
+    messageOptions?: MessageOption,
+  ): AsyncGenerator<ChatMessage, PromptLog> {
+    return yield* trackModelActivity(
+      { model: this.model, apiBase: this.apiBase },
+      signal,
+      this.streamChatRequest(_messages, signal, options, messageOptions),
+    );
+  }
+
+  private async *streamChatRequest(
     _messages: ChatMessage[],
     signal: AbortSignal,
     options: LLMFullCompletionOptions = {},

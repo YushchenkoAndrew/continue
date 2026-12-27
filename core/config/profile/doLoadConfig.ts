@@ -20,6 +20,7 @@ import { stringifyMcpPrompt } from "../../commands/slash/mcpSlashCommand";
 import { convertRuleBlockToSlashCommand } from "../../commands/slash/ruleBlockSlashCommand";
 import { MCPManagerSingleton } from "../../context/mcp/MCPManagerSingleton";
 import MCPContextProvider from "../../context/providers/MCPContextProvider";
+import { reportSlashCommand } from "../../commands/slash/reportSlashCommand";
 import { initSlashCommand } from "../../promptFiles/initPrompt";
 import { BuiltInToolNames } from "../../tools/builtIn";
 import { getConfigDependentToolDefinitions } from "../../tools";
@@ -171,6 +172,7 @@ export default async function doLoadConfig(options: {
   }
 
   newConfig.slashCommands.push(initSlashCommand);
+  newConfig.slashCommands.push(reportSlashCommand);
 
   // Show deprecation warnings for providers
   const globalContext = new GlobalContext();

@@ -48,34 +48,41 @@ describe("AutocompleteLruCache", () => {
   // ═══════════════════════════════════════════════════════════════
   // BASIC CACHE OPERATIONS
   // ═══════════════════════════════════════════════════════════════
+  /** The internal key of the entry stored for `prefix` (a hash, not the source text). */
+  const keyOf = async (prefix: string, completion: string) => {
+    await cache.put(prefix, completion);
+    return [...(cache as any).cache.keys()].at(-1) as string;
+  };
+
   describe("Basic Cache Operations", () => {
     describe("put() method", () => {
       it("should store a new entry in the cache", async () => {
-        await cache.put("hello", "world");
+        const key = await keyOf("hello", "world");
 
-        const internalCache = (cache as any).cache;
-        expect(internalCache.has("hello")).toBe(true);
-        expect(internalCache.get("hello")).toEqual({
+        expect(key).not.toContain("hello");
+        expect((cache as any).cache.get(key)).toMatchObject({
           value: "world",
           timestamp: currentTime,
+          length: 5,
         });
       });
 
       it("should mark entry as dirty after put", async () => {
-        await cache.put("key", "value");
+        const key = await keyOf("key", "value");
 
-        const dirtySet = (cache as any).dirty;
-        expect(dirtySet.has("key")).toBe(true);
+        expect((cache as any).dirty.has(key)).toBe(true);
       });
 
       it("should update existing entry with new value and timestamp", async () => {
-        await cache.put("key", "old");
+        await keyOf("key", "old");
         currentTime += 5000;
-        await cache.put("key", "new");
+        const key = await keyOf("key", "new");
 
-        const entry = (cache as any).cache.get("key");
-        expect(entry.value).toBe("new");
-        expect(entry.timestamp).toBe(currentTime);
+        expect((cache as any).cache.size).toBe(1);
+        expect((cache as any).cache.get(key)).toMatchObject({
+          value: "new",
+          timestamp: currentTime,
+        });
       });
 
       it("should handle prefix storage correctly", async () => {
@@ -112,24 +119,24 @@ describe("AutocompleteLruCache", () => {
       });
 
       it("should update timestamp when entry is accessed", async () => {
-        await cache.put("key", "value");
-        const originalTimestamp = (cache as any).cache.get("key").timestamp;
+        const key = await keyOf("key", "value");
+        const originalTimestamp = (cache as any).cache.get(key).timestamp;
 
         currentTime += 10000;
         await cache.get("key");
 
-        const updatedTimestamp = (cache as any).cache.get("key").timestamp;
+        const updatedTimestamp = (cache as any).cache.get(key).timestamp;
         expect(updatedTimestamp).toBe(currentTime);
         expect(updatedTimestamp).toBeGreaterThan(originalTimestamp);
       });
 
       it("should mark entry as dirty after updating timestamp", async () => {
-        await cache.put("key", "value");
+        const key = await keyOf("key", "value");
         (cache as any).dirty.clear();
 
         await cache.get("key");
 
-        expect((cache as any).dirty.has("key")).toBe(true);
+        expect((cache as any).dirty.has(key)).toBe(true);
       });
 
       it("should find longest matching prefix", async () => {
@@ -289,29 +296,30 @@ describe("AutocompleteLruCache", () => {
       });
 
       it("should perform upsert for existing cache entries", async () => {
-        await cache.put("foo", "bar");
+        const key = await keyOf("foo", "bar");
         await cache.flush();
 
         expect(mockDb.run).toHaveBeenCalledWith(
           expect.stringContaining("INSERT INTO cache"),
-          "foo",
+          key,
           "bar",
           currentTime,
+          "",
           "bar",
           currentTime,
+          "",
         );
       });
 
       it("should delete entries removed from cache", async () => {
-        await cache.put("temp", "value");
-        (cache as any).cache.delete("temp");
-        (cache as any).dirty.add("temp");
+        const key = await keyOf("temp", "value");
+        (cache as any).cache.delete(key);
 
         await cache.flush();
 
         expect(mockDb.run).toHaveBeenCalledWith(
           "DELETE FROM cache WHERE key = ?",
-          "temp",
+          key,
         );
       });
 
@@ -413,23 +421,22 @@ describe("AutocompleteLruCache", () => {
 
     describe("loadFromDb() method", () => {
       it("should load all entries from database", async () => {
+        const rowKey = (hash: string) => ["v2", "", 1, hash].join("\u0000");
         mockDb.all.mockResolvedValue([
-          { key: "a", value: "alpha", timestamp: 1000 },
-          { key: "b", value: "beta", timestamp: 2000 },
+          { key: rowKey("h1"), value: "alpha", timestamp: currentTime },
+          { key: rowKey("h2"), value: "beta", timestamp: currentTime },
+          // written by an earlier version, with the source text in the key
+          { key: "const a = ", value: "1", timestamp: currentTime },
         ]);
 
         await (cache as any).loadFromDb();
 
         const internalCache = (cache as any).cache;
-        expect(internalCache.size).toBe(2);
-        expect(internalCache.get("a")).toEqual({
-          value: "alpha",
-          timestamp: 1000,
-        });
-        expect(internalCache.get("b")).toEqual({
-          value: "beta",
-          timestamp: 2000,
-        });
+        expect([...internalCache.values()].map((e: any) => e.value)).toEqual([
+          "alpha",
+          "beta",
+        ]);
+        expect((cache as any).dirty.has("const a = ")).toBe(true);
       });
 
       it("should handle empty database", async () => {
@@ -443,9 +450,7 @@ describe("AutocompleteLruCache", () => {
       it("should query with correct SQL", async () => {
         await (cache as any).loadFromDb();
 
-        expect(mockDb.all).toHaveBeenCalledWith(
-          "SELECT key, value, timestamp FROM cache",
-        );
+        expect(mockDb.all).toHaveBeenCalledWith("SELECT * FROM cache");
       });
     });
   });
@@ -513,17 +518,19 @@ describe("AutocompleteLruCache", () => {
     });
 
     it("should flush pending changes on close()", async () => {
-      await cache.put("key", "value");
+      const key = await keyOf("key", "value");
 
       await cache.close();
 
       expect(mockDb.run).toHaveBeenCalledWith(
         expect.stringContaining("INSERT INTO cache"),
-        "key",
+        key,
         "value",
         currentTime,
+        "",
         "value",
         currentTime,
+        "",
       );
     });
 

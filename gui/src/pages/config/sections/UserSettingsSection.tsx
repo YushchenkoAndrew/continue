@@ -63,7 +63,6 @@ export function UserSettingsSection() {
     config.experimental?.onlyUseSystemMessageTools ?? false;
   const codebaseToolCallingOnly =
     config.experimental?.codebaseToolCallingOnly ?? false;
-  const allowAnonymousTelemetry = config.allowAnonymousTelemetry ?? true;
 
   const useAutocompleteMultilineCompletions =
     config.tabAutocompleteOptions?.multilineCompletions ?? "auto";
@@ -82,8 +81,6 @@ export function UserSettingsSection() {
         .filter((val) => !!val),
     });
   };
-
-  const disableTelemetryToggle = false;
 
   return (
     <div>
@@ -181,9 +178,7 @@ export function UserSettingsSection() {
                   onChange={(value) =>
                     handleUpdate({
                       useAutocompleteMultilineCompletions: value as
-                        | "auto"
-                        | "always"
-                        | "never",
+                        "auto" | "always" | "never",
                     })
                   }
                   options={[

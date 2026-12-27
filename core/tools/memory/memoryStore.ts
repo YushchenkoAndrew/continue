@@ -12,6 +12,10 @@ export const PROJECT_SECTIONS = [
 ] as const;
 export const TASK_SECTIONS = [
   "objective",
+  "approach",
+  "plan",
+  "criteria",
+  "risks",
   "done",
   "findings",
   "files",

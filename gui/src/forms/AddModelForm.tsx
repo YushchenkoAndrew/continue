@@ -46,9 +46,13 @@ export function AddModelForm({ onDone }: AddModelFormProps) {
   );
   const [isFetchingModels, setIsFetchingModels] = useState(false);
 
+  // the list is filled in place, so a finished fetch has to redraw the form
+  const [, setCatalogueLoads] = useState(0);
   useEffect(() => {
-    void initializeDynamicModels(ideMessenger);
-  }, []);
+    void initializeDynamicModels(ideMessenger, selectedProvider.provider).then(
+      () => setCatalogueLoads((n) => n + 1),
+    );
+  }, [selectedProvider.provider]);
 
   useEffect(() => {
     setFetchedModelsList([]);

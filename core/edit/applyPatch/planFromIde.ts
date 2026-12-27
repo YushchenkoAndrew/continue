@@ -13,6 +13,8 @@ export interface PlannedFile {
   uri: string;
   path: string; // as written in the patch
   isNew: boolean;
+  /** the text the new content was computed from (updates only) */
+  base?: string;
   content: string;
   label: string; // e.g. "src/a.ts (lines 10-14, 40)"
 }
@@ -68,6 +70,7 @@ export async function planPatchFromIde(
           uri,
           path: fp.path,
           isNew: false,
+          base: current,
           content: plan.content,
           label: `${fp.path} (lines ${rangesLabel(plan.ranges)})`,
         });

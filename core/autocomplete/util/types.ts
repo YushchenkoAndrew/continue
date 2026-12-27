@@ -29,6 +29,8 @@ export interface AutocompleteInput {
    * autocomplete"). Always multiline and never cut short by the speed timeout.
    */
   rewrite?: boolean;
+  /** The user asked for a completion explicitly: no cache and no reuse of an earlier generation. */
+  forced?: boolean;
   /** Date.now() when the editor asked for a completion (extension side), for the timings. */
   receivedAt?: number;
 }

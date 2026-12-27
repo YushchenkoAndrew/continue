@@ -1,6 +1,8 @@
 import type { IDE } from "core";
-import { validateSearchAndReplaceFilepath } from "core/edit/searchAndReplace/validateArgs";
+import { resolveRelativePathInDir } from "core/util/ideUtils";
+import { joinPathsToUri } from "core/util/uri";
 import { BuiltInToolNames } from "core/tools/builtIn";
+import { perf } from "core/util/perfTrace";
 import { formatNumberedLines } from "core/tools/implementations/readBudget";
 import { runtimeFileChangedOutside, runtimeFileSeen } from "./agentRuntime";
 
@@ -53,15 +55,51 @@ function remember(key: string, fp: string) {
   }
 }
 
+/**
+ * Workspace folders, asked once for all callers that ask at the same time (the tools of one step
+ * are checked in parallel). Nothing is kept after the answer arrived, so it can never be stale.
+ */
+const dirsInFlight = new WeakMap<IDE, Promise<string[]>>();
+function workspaceDirs(ide: IDE): Promise<string[]> {
+  let p = dirsInFlight.get(ide);
+  if (!p) {
+    p = Promise.resolve()
+      .then(() => ide.getWorkspaceDirs())
+      .finally(() => dirsInFlight.delete(ide));
+    dirsInFlight.set(ide, p);
+  }
+  return p;
+}
+
 async function resolve(
   ide: IDE,
   filepath: unknown,
 ): Promise<string | undefined> {
   if (typeof filepath !== "string" || !filepath.trim()) return undefined;
   try {
-    return await validateSearchAndReplaceFilepath(filepath, ide);
+    return await resolveRelativePathInDir(
+      filepath,
+      ide,
+      await workspaceDirs(ide),
+    );
   } catch {
     return undefined; // missing file etc.: nothing to guard
+  }
+}
+
+/**
+ * The file a guarded edit was checked against, kept until the same tool call is recorded after it
+ * ran, so the path is not resolved twice (two IPC calls). Per tool call, dropped when used.
+ */
+const resolvedForCall = new Map<string, string>();
+const MAX_RESOLVED = 50;
+function rememberResolved(toolCallId: string | undefined, uri: string) {
+  if (!toolCallId) return;
+  resolvedForCall.set(toolCallId, uri);
+  while (resolvedForCall.size > MAX_RESOLVED) {
+    const oldest = resolvedForCall.keys().next().value;
+    if (oldest === undefined) break;
+    resolvedForCall.delete(oldest);
   }
 }
 
@@ -96,24 +134,51 @@ export async function recordFileKnowledge(
   sessionId: string,
   toolName: string,
   args: Record<string, unknown> | undefined,
+  toolCallId?: string,
 ): Promise<void> {
   try {
     const isCreate = toolName === BuiltInToolNames.CreateNewFile;
+    const known = toolCallId ? resolvedForCall.get(toolCallId) : undefined;
+    if (toolCallId) resolvedForCall.delete(toolCallId);
     if (!isCreate && !GUARDED.has(toolName) && !READS.has(toolName)) return;
-    const uri = await resolve(ide, args?.filepath);
+    const needsRead = !(isCreate && typeof args?.contents === "string");
+    // The content and the modification time are independent of each other and of the check that
+    // the file exists: with one workspace folder they are asked together with it (the file was
+    // just read or written, so it almost always exists), instead of one round trip after the other.
+    const readAndStat = (u: string) =>
+      Promise.all([
+        needsRead ? ide.readFile(u) : Promise.resolve(args?.contents as string),
+        Promise.resolve()
+          .then(() => ide.getFileStats([u]))
+          .then((stats) => stats[u]?.lastModified)
+          // the outside-change check just has nothing to compare
+          .catch(() => undefined as number | undefined),
+      ]);
+    let uri = known;
+    let pair: Awaited<ReturnType<typeof readAndStat>> | undefined;
+    if (!uri) {
+      const filepath = args?.filepath;
+      if (typeof filepath !== "string" || !filepath.trim()) return;
+      const dirs = await workspaceDirs(ide);
+      if (dirs.length === 1) {
+        const candidate = joinPathsToUri(dirs[0], filepath);
+        const [exists, got] = await Promise.all([
+          ide.fileExists(candidate),
+          // a read that fails (the file is gone) is the same as "does not exist" here
+          readAndStat(candidate).catch(() => undefined),
+        ]);
+        if (!exists || !got) return;
+        uri = candidate;
+        pair = got;
+      } else {
+        uri = await resolveRelativePathInDir(filepath, ide, dirs);
+      }
+    }
     if (!uri) return;
-    const text =
-      isCreate && typeof args?.contents === "string"
-        ? args.contents
-        : await ide.readFile(uri);
+    if (needsRead) perf.fileRead(sessionId, uri);
+    const [text, mtime] = pair ?? (await readAndStat(uri));
     const fp = fingerprint(text);
     remember(`${sessionId}|${uri}`, fp);
-    let mtime: number | undefined;
-    try {
-      mtime = (await ide.getFileStats([uri]))[uri]?.lastModified;
-    } catch {
-      /* the outside-change check just has nothing to compare */
-    }
     runtimeFileSeen(sessionId, String(args?.filepath), fp, {
       read: READS.has(toolName),
       modified: isCreate || GUARDED.has(toolName),
@@ -136,6 +201,7 @@ export async function adoptCurrentFile(
   try {
     const uri = await resolve(ide, args?.filepath);
     if (!uri) return;
+    perf.fileRead(sessionId, uri);
     remember(`${sessionId}|${uri}`, fingerprint(await ide.readFile(uri)));
   } catch {
     /* the guard simply stays as it was */
@@ -152,15 +218,18 @@ export async function staleFileRefusal(
   sessionId: string,
   toolName: string,
   args: Record<string, unknown> | undefined,
+  toolCallId?: string,
 ): Promise<string | undefined> {
   if (!GUARDED.has(toolName)) return undefined;
   try {
     const uri = await resolve(ide, args?.filepath);
     if (!uri) return undefined;
+    rememberResolved(toolCallId, uri);
     const key = `${sessionId}|${uri}`;
     const known = seen.get(key);
     if (known === undefined) return undefined; // never saw it here: nothing to compare
 
+    perf.fileRead(sessionId, uri);
     const current = await ide.readFile(uri);
     const currentFp = fingerprint(current);
     if (currentFp === known) return undefined;
@@ -194,4 +263,5 @@ export async function staleFileRefusal(
 /** For tests and new sessions. */
 export function resetFileKnowledge() {
   seen.clear();
+  resolvedForCall.clear();
 }

@@ -202,9 +202,9 @@ describe("runTerminalCommandImpl", () => {
 
     const result = await runTerminalCommandImpl(args, extras);
 
-    // Result should indicate background running in either content or status
-    expect(result[0].content || result[0].status).toContain(
-      "running in the background",
+    // the model is told the output is partial, so it does not conclude anything from it
+    expect(result[0].content).toContain(
+      "Started in the background and NOT finished",
     );
     // Verify status field indicates background running
     expect(result[0].status).toBe("Command is running in the background...");
@@ -352,7 +352,9 @@ describe("runTerminalCommandImpl", () => {
     expect(result).toHaveLength(1);
     expect(result[0].name).toBe("Terminal");
     // Verify both content and status fields for background commands
-    expect(result[0].content).toBe("Command is running in the background...");
+    expect(result[0].content).toContain(
+      "Command is running in the background...\n[Started in the background and NOT finished",
+    );
     expect(result[0].status).toBe("Command is running in the background...");
   });
 

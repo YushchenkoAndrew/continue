@@ -331,10 +331,59 @@ function isLightCompletion(helper: HelperVars): boolean {
 }
 
 /**
+ * Run one context source within its time budget and say what became of it. A source that is too
+ * slow keeps running in the background (its result warms caches for the next request) but this
+ * request goes on without it.
+ */
+async function budgeted<T>(
+  helper: HelperVars,
+  name: string,
+  work: Promise<T[]>,
+  ms: number,
+): Promise<T[]> {
+  helper.trackPending(work);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    work.then(
+      (items) => ({ items }),
+      () => ({ failed: true as const }),
+    ),
+    new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+
+  if ("items" in outcome) {
+    helper.trace?.source({
+      name,
+      status: outcome.items.length ? "included" : "empty",
+      count: outcome.items.length,
+    });
+    return outcome.items;
+  }
+  helper.trace?.source({
+    name,
+    status: "timedOut" in outcome ? "timeout" : "error",
+  });
+  return [];
+}
+
+function skipped(helper: HelperVars, name: string, reason: string): never[] {
+  helper.trace?.source({ name, status: "skipped", reason });
+  return [];
+}
+
+/**
  * Live completion path. Every source gets a time budget: a slow LSP lookup or file read no
  * longer holds the suggestion back, it just misses this request (and warms up for the next).
- * Cheap string-based context is always included; the expensive sources are skipped for
- * mid-line completions.
+ *
+ * `contextProfile` chooses how much is gathered:
+ *   fast  the text around the cursor, the outline of the current file and recent edits (all
+ *         string work), plus imported definitions from the symbol cache within a short budget.
+ *         No syntax-tree parse, no other file is read.
+ *   rich  (default) additionally the enclosing scope's types, recently opened files and, when
+ *         enabled, static contextualization, each within its budget.
+ * Mid-line completions skip the expensive sources in both profiles.
  */
 export const getAllSnippetsBudgeted = async ({
   helper,
@@ -347,20 +396,24 @@ export const getAllSnippetsBudgeted = async ({
   getDefinitionsFromLsp: GetLspDefinitionsFunction;
   contextRetrievalService: ContextRetrievalService;
 }): Promise<SnippetPayload> => {
+  const fast = helper.options.contextProfile === "fast";
   const light = isLightCompletion(helper);
   const recentlyEditedRangeSnippets =
     getSnippetsFromRecentlyEditedRanges(helper);
+  helper.trace?.source({
+    name: "recentlyEdited",
+    status: recentlyEditedRangeSnippets.length ? "included" : "empty",
+    count: recentlyEditedRangeSnippets.length,
+  });
   const skeletonSnippets = getFileSkeletonSnippets(helper);
+  helper.trace?.source({
+    name: "fileOutline",
+    status: skeletonSnippets.length ? "included" : "empty",
+    count: skeletonSnippets.length,
+  });
 
-  // Raced sources keep running after their budget expires; keep the parse tree alive for them.
-  const trackBudget = <T>(p: Promise<T[]>, ms: number): Promise<T[]> => {
-    helper.trackPending(p);
-    // A failing source must not fail the whole completion.
-    return racePromise(
-      p.catch(() => [] as T[]),
-      ms,
-    );
-  };
+  const profileSkip = "context profile fast";
+  const midLine = "completion inside a line";
 
   const [
     rootPathSnippets,
@@ -370,22 +423,50 @@ export const getAllSnippetsBudgeted = async ({
     recentlyOpenedFileSnippets,
     staticSnippet,
   ] = await Promise.all([
-    trackBudget(contextRetrievalService.getRootPathSnippets(helper), 120),
-    trackBudget(
-      contextRetrievalService.getSnippetsFromImportDefinitions(helper),
-      120,
-    ),
+    fast
+      ? skipped(helper, "enclosingScopeTypes", profileSkip)
+      : budgeted(
+          helper,
+          "enclosingScopeTypes",
+          contextRetrievalService.getRootPathSnippets(helper),
+          120,
+        ),
+    helper.options.useImports === false
+      ? skipped(helper, "importedDefinitions", "useImports is off")
+      : budgeted(
+          helper,
+          "importedDefinitions",
+          contextRetrievalService.getSnippetsFromImportDefinitions(helper),
+          fast ? 40 : 120,
+        ),
     IDE_SNIPPETS_ENABLED
       ? racePromise(getIdeSnippets(helper, ide, getDefinitionsFromLsp))
       : [],
-    light || !helper.options.experimental_includeClipboard
-      ? []
-      : racePromise(getClipboardSnippets(ide), 60),
-    light
-      ? []
-      : racePromise(getSnippetsFromRecentlyOpenedFiles(helper, ide), 120),
-    helper.options.experimental_enableStaticContextualization
-      ? trackBudget(
+    fast
+      ? skipped(helper, "clipboard", profileSkip)
+      : light || !helper.options.experimental_includeClipboard
+        ? skipped(
+            helper,
+            "clipboard",
+            light ? midLine : "experimental_includeClipboard is off",
+          )
+        : budgeted(helper, "clipboard", getClipboardSnippets(ide), 60),
+    fast
+      ? skipped(helper, "recentlyOpenedFiles", profileSkip)
+      : light
+        ? skipped(helper, "recentlyOpenedFiles", midLine)
+        : helper.options.useRecentlyOpened === false
+          ? skipped(helper, "recentlyOpenedFiles", "useRecentlyOpened is off")
+          : budgeted(
+              helper,
+              "recentlyOpenedFiles",
+              getSnippetsFromRecentlyOpenedFiles(helper, ide),
+              120,
+            ),
+    !fast && helper.options.experimental_enableStaticContextualization
+      ? budgeted(
+          helper,
+          "staticContext",
           contextRetrievalService.getStaticContextSnippets(helper),
           120,
         )

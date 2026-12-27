@@ -63,6 +63,25 @@ async function listModels(
 }
 
 /**
+ * What a local llama.cpp router says about this model ("loaded", "loading", "unloaded",
+ * "sleeping", ...). One GET that does not load anything. Undefined for other servers and hosts.
+ */
+export async function routerModelStatus(
+  llm: Pick<ILLM, "apiBase" | "model">,
+): Promise<string | undefined> {
+  if (!llm.apiBase || !llm.model) return undefined;
+  let origin: URL;
+  try {
+    origin = new URL(llm.apiBase);
+  } catch {
+    return undefined;
+  }
+  if (!LOCAL_HOST.test(origin.hostname)) return undefined;
+  const models = await listModels(origin.origin);
+  return models ? statusOf(findRouterModel(models, llm.model)) : undefined;
+}
+
+/**
  * Best effort: when moving from one model to another on a local llama.cpp router,
  * unload the previous one first so the next model can use the freed VRAM instead of
  * the leftovers. Does nothing for other servers, other hosts, or the same model.

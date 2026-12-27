@@ -11,6 +11,7 @@ import {
   assertSafeRev,
   clampInt,
   clean,
+  redactKeyLines,
   isNoisyPath,
   isSecretPath,
   mergeChanges,
@@ -432,7 +433,9 @@ async function renderPatches(
     // drop the header lines up to the first hunk; the file list already says what changed
     const lines = text.split("\n");
     const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
-    const body = firstHunk >= 0 ? lines.slice(firstHunk) : lines;
+    const body = redactKeyLines(
+      firstHunk >= 0 ? lines.slice(firstHunk) : lines,
+    );
     let kept = body.slice(0, LIMITS.patchLinesPerFile);
     const lineCut = body.length > kept.length || cut;
     let chunk = `--- ${clean(c.path, 200)}\n${kept.map((l) => clean(l, 300)).join("\n")}`;
@@ -635,9 +638,10 @@ export async function gitBlame(ide: WorkspaceIde, args: Args): Promise<string> {
     header(repo),
     `blame ${rel} lines ${start}-${lines[lines.length - 1].line}${args.rev ? ` at ${String(args.rev)}` : ""}`,
   ];
-  for (const l of lines) {
+  const texts = redactKeyLines(lines.map((l) => l.text));
+  for (const [i, l] of lines.entries()) {
     out.push(
-      `${String(l.line).padStart(5)} ${l.uncommitted ? "uncommitted" : short(l.hash).slice(0, 8)} ${l.date || "          "} ${clean(l.author, 24).padEnd(12)} | ${clean(l.text, 160)}`,
+      `${String(l.line).padStart(5)} ${l.uncommitted ? "uncommitted" : short(l.hash).slice(0, 8)} ${l.date || "          "} ${clean(l.author, 24).padEnd(12)} | ${clean(texts[i], 160)}`,
     );
   }
   if (truncated) out.push("(blame output cut)");

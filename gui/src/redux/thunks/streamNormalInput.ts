@@ -4,7 +4,14 @@ import { memoryPaths } from "core/tools/memory/memoryStore";
 import { getRuleId } from "core/llm/rules/getSystemMessageWithRules";
 import { ToCoreProtocol } from "core/protocol";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "core/tools/builtIn";
+import { ChunkBatcher } from "core/util/chunkBatcher";
+import { perf } from "core/util/perfTrace";
 import { LoopGuard } from "core/util/repetitionDetector";
+import {
+  filterToolsByRelevance,
+  gitToolsWanted,
+} from "core/util/toolRelevance";
+import { renderChatMessage } from "core/util/messageContent";
 import {
   consumeRecoveryNote,
   peekRecoveryNote,
@@ -143,9 +150,34 @@ async function getTurnMemoryHint(
     names.has(BuiltInToolNames.GetTaskState),
   ].join("|");
   if (turnHint?.key !== key) {
+    perf.count(sessionId, "cacheMisses");
     turnHint = { key, hint: await getMemoryHint(ide, activeTools) };
+  } else {
+    perf.count(sessionId, "cacheHits");
   }
   return turnHint.hint;
+}
+
+/** Rough size of a request in characters, for the performance counters (no copying, no logging). */
+function approxChars(messages: { content?: unknown }[]): number {
+  let n = 0;
+  for (const m of messages) {
+    const c = m.content;
+    if (typeof c === "string") n += c.length;
+    else if (Array.isArray(c)) {
+      for (const part of c) {
+        if (
+          part &&
+          typeof part === "object" &&
+          "text" in part &&
+          typeof part.text === "string"
+        ) {
+          n += part.text.length;
+        }
+      }
+    }
+  }
+  return n;
 }
 
 const LOOP_RETRY_NOTE =
@@ -185,6 +217,11 @@ export const streamNormalInput = createAsyncThunk<
     }
     const state = getState();
     const selectedChatModel = selectSelectedChatModel(state);
+    const traceSession = state.session.id;
+    const prepStart = performance.now();
+    perf.ensure(traceSession);
+    perf.count(traceSession, "llmRequests");
+    if (loopRetry > 0 || executionNote) perf.count(traceSession, "retries");
 
     if (!selectedChatModel) {
       throw new Error("No chat model selected");
@@ -212,6 +249,27 @@ export const streamNormalInput = createAsyncThunk<
           console.warn(`Tool override warning: ${error.message}`);
         }
       }
+    }
+
+    // Git tools are only sent once the conversation is about Git (saves their prompt tokens)
+    if (state.session.mode !== "chat" && activeTools.length > 0) {
+      const lastUser = state.session.history.findLast(
+        (h) => h.message.role === "user",
+      );
+      const used: string[] = [];
+      for (const h of state.session.history) {
+        for (const tc of h.toolCallStates ?? [])
+          used.push(tc.toolCall.function.name);
+      }
+      activeTools = filterToolsByRelevance(
+        activeTools,
+        gitToolsWanted(
+          state.session.id,
+          lastUser ? renderChatMessage(lastUser.message) : "",
+          used,
+          (lastUser?.contextItems ?? []).map((c) => c.id?.providerTitle ?? ""),
+        ),
+      );
     }
 
     // Use the centralized selector to determine if system message tools should be used
@@ -315,10 +373,14 @@ export const streamNormalInput = createAsyncThunk<
     dispatch(setActive());
     dispatch(setInlineErrorMessage(undefined));
 
+    perf.stage(traceSession, "prep", performance.now() - prepStart);
+    const compileStart = performance.now();
     const precompiledRes = await extra.ideMessenger.request("llm/compileChat", {
       messages,
       options: completionOptions,
     });
+    perf.stage(traceSession, "compile", performance.now() - compileStart);
+    const waitStart = performance.now();
 
     if (precompiledRes.status === "error") {
       if (precompiledRes.error.includes("Not enough context")) {
@@ -332,6 +394,7 @@ export const streamNormalInput = createAsyncThunk<
 
     const { compiledChatMessages, didPrune, contextPercentage } =
       precompiledRes.content;
+    perf.count(traceSession, "promptChars", approxChars(compiledChatMessages));
 
     dispatch(setIsPruned(didPrune));
     dispatch(setContextPercentage(contextPercentage));
@@ -351,6 +414,8 @@ export const streamNormalInput = createAsyncThunk<
     // the recovery note is part of the request that is about to be sent
     consumeRecoveryNote(state.session.id);
 
+    perf.stage(traceSession, "wait", performance.now() - waitStart);
+    perf.stepStart(traceSession); // the gap since the previous model step ended, if there was one
     const start = Date.now();
     const streamAborter = state.session.streamAborter;
     const startHistoryLength = state.session.history.length;
@@ -365,6 +430,19 @@ export const streamNormalInput = createAsyncThunk<
     const guardAborter = new AbortController();
     const forwardAbort = () => guardAborter.abort();
     streamAborter.signal.addEventListener("abort", forwardAbort);
+    // state updates at most every 50 ms instead of once per token (see ChunkBatcher)
+    const batcher = new ChunkBatcher((batch) => {
+      // The flush timer can fire after the user pressed stop (cancelStream has already cleared
+      // dangling messages by then). Text and tool-call fragments that were still waiting never
+      // reached the screen; delivering them now would append to a conversation that was just
+      // cleaned up.
+      if (!getState().session.isStreaming) return;
+      const t = performance.now();
+      dispatch(streamUpdate(batch));
+      perf.stage(traceSession, "reduce", performance.now() - t);
+    });
+    const requestSentAt = performance.now();
+    let firstChunkAt: number | undefined;
     try {
       let gen = extra.ideMessenger.llmStreamChat(
         {
@@ -387,11 +465,16 @@ export const streamNormalInput = createAsyncThunk<
       let next = await gen.next();
       while (!next.done) {
         if (!getState().session.isStreaming) {
+          batcher.cancel();
           dispatch(abortStream());
           break;
         }
 
-        dispatch(streamUpdate(next.value));
+        if (firstChunkAt === undefined) {
+          firstChunkAt = performance.now();
+          perf.stage(traceSession, "ttft", firstChunkAt - requestSentAt);
+        }
+        batcher.push(next.value);
         for (const m of next.value) {
           const text = typeof m.content === "string" ? m.content : "";
           if (m.role === "thinking" || m.role === "assistant") {
@@ -407,6 +490,16 @@ export const streamNormalInput = createAsyncThunk<
         }
         next = await gen.next();
       }
+      batcher.flush();
+      perf.stepEnd(traceSession);
+      if (firstChunkAt !== undefined) {
+        perf.stage(traceSession, "generate", performance.now() - firstChunkAt);
+      } else {
+        // no chunk at all: the whole wait counts as waiting for the model
+        perf.stage(traceSession, "ttft", performance.now() - requestSentAt);
+      }
+      perf.count(traceSession, "streamChunks", batcher.chunks);
+      perf.count(traceSession, "streamFlushes", batcher.flushes);
 
       // Attach prompt log and end thinking for reasoning models
       if (next.done && next.value) {
@@ -438,6 +531,9 @@ export const streamNormalInput = createAsyncThunk<
         }
       }
     } catch (e) {
+      // what arrived before an error is shown, as before; after a stop it is dropped
+      if (getState().session.isStreaming) batcher.flush();
+      else batcher.cancel();
       const toolCallsToCancel = selectCurrentToolCalls(getState());
       if (
         toolCallsToCancel.length > 0 &&

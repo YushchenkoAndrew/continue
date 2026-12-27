@@ -647,7 +647,10 @@ export default class DocsService {
         }
         this.handleStatusUpdate({
           ...fixedStatus,
-          description: `No embeddings were created for site: ${startUrl}`,
+          description:
+            pages.length === 0 && docsCrawler.failure
+              ? `Nothing could be read from ${startUrl}. ${docsCrawler.failure}`
+              : `No embeddings were created for site: ${startUrl}`,
           status: "failed",
           progress: 1,
         });

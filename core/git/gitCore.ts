@@ -988,6 +988,39 @@ export function redactSecrets(text: string): string {
     );
 }
 
+/**
+ * For text that is shown line by line (patches, blame), where a private key block spans lines and
+ * no single line matches. Keeps the number of lines and the diff marker of each. An excerpt that
+ * starts inside a key is masked from its beginning (or its hunk header) down to the END line.
+ */
+export function redactKeyLines(lines: string[]): string[] {
+  const BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+  const END = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+  const out = [...lines];
+  const mask = (i: number) => {
+    // five dashes open the key's own BEGIN/END line; a removed one has six
+    const marker = /^(?!-----(?!-))[+\- ]/.exec(out[i])?.[0] ?? "";
+    out[i] = `${marker}[REDACTED PRIVATE KEY]`;
+  };
+  let inside = false;
+  let hunk = 0; // first line of the current hunk
+  lines.forEach((line, i) => {
+    if (line.startsWith("@@")) {
+      inside = false;
+      hunk = i + 1;
+      return;
+    }
+    const begins = BEGIN.test(line);
+    const ends = END.test(line);
+    if (ends && !inside && !begins) {
+      for (let j = hunk; j < i; j++) mask(j);
+    }
+    if (inside || begins || ends) mask(i);
+    inside = (inside || begins) && !ends;
+  });
+  return out;
+}
+
 export function clean(text: string, max: number): string {
   const s = redactSecrets(
     text

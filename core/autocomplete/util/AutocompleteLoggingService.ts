@@ -3,6 +3,7 @@ import { COUNT_COMPLETION_REJECTED_AFTER } from "../../util/parameters";
 
 import { getUriFileExtension } from "../../util/uri";
 
+import { AutocompleteInspector } from "./AutocompleteInspector";
 import { AutocompleteOutcome } from "./types";
 
 export class AutocompleteLoggingService {
@@ -60,6 +61,7 @@ export class AutocompleteLoggingService {
     const logRejectionTimeout = setTimeout(() => {
       // Wait 10 seconds, then assume it wasn't accepted
       outcome.accepted = false;
+      AutocompleteInspector.get().markNoAcceptObserved(completionId);
       this.logAutocompleteOutcome(outcome);
       this._logRejectionTimeouts.delete(completionId);
     }, COUNT_COMPLETION_REJECTED_AFTER);

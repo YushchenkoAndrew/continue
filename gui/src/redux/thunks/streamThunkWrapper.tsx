@@ -1,5 +1,6 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
 
+import { perf, summarizeTrace } from "core/util/perfTrace";
 import StreamErrorDialog from "../../pages/gui/StreamError";
 import { runtimeStopped } from "../../util/agentRuntime";
 import { analyzeError } from "../../util/errorAnalysis";
@@ -14,26 +15,58 @@ function isOverloadedErrorMessage(message?: string): boolean {
 }
 import { selectSelectedChatModel } from "../slices/configSlice";
 import { setDialogMessage, setShowDialog } from "../slices/uiSlice";
-import { ThunkApiType } from "../store";
+import { RootState, ThunkApiType } from "../store";
 import { cancelStream } from "./cancelStream";
 import { saveCurrentSession } from "./session";
+
+/**
+ * Wrappers nest: every model step that follows a tool call runs inside its own wrapper, so a
+ * turn with N steps used to unwind through N wrappers and save the whole conversation N times
+ * in a row, once the work was already done. Only the wrapper that finishes last saves.
+ */
+let activeWrappers = 0;
+
+/** True while a model step (or the work around one) is running. */
+export function isStreamWrapperActive(): boolean {
+  return activeWrappers > 0;
+}
 
 export const streamThunkWrapper = createAsyncThunk<
   void,
   () => Promise<void>,
   ThunkApiType
 >("chat/streamWrapper", async (runStream, { dispatch, getState }) => {
+  const sessionId = getState().session.id;
+  perf.ensure(sessionId);
+  activeWrappers++;
+  try {
+    await runWithRetries(runStream, dispatch, getState);
+  } finally {
+    activeWrappers--;
+  }
+});
+
+async function runWithRetries(
+  runStream: () => Promise<void>,
+  dispatch: (a: any) => any,
+  getState: () => RootState,
+): Promise<void> {
   for (let attempt = 0; attempt <= OVERLOADED_RETRIES; attempt++) {
     try {
       await runStream();
       const state = getState();
-      if (!state.session.isInEdit) {
-        await dispatch(
-          saveCurrentSession({
-            openNewSession: false,
-            generateTitle: true,
-          }),
+      if (!state.session.isInEdit && activeWrappers <= 1) {
+        const sessionId = state.session.id;
+        await perf.time(sessionId, "persist", () =>
+          dispatch(
+            saveCurrentSession({
+              openNewSession: false,
+              generateTitle: true,
+            }),
+          ),
         );
+        const trace = perf.end(sessionId);
+        if (trace) console.info("[perf]", summarizeTrace(trace).headline);
       }
       return;
     } catch (e) {
@@ -57,9 +90,14 @@ export const streamThunkWrapper = createAsyncThunk<
         await dispatch(cancelStream());
         dispatch(setDialogMessage(<StreamErrorDialog error={e} />));
         dispatch(setShowDialog(true));
+        // the request ended with an error: close its trace so the next request starts clean
+        if (activeWrappers <= 1) {
+          const failed = perf.end(getState().session.id);
+          if (failed) console.info("[perf]", summarizeTrace(failed).headline);
+        }
 
         return;
       }
     }
   }
-});
+}

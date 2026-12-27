@@ -89,6 +89,9 @@ export class BracketMatchingService {
 
     let all = "";
     let seenNonWhitespaceOrClosingBracket = false;
+    // brackets inside a "..." string are text, not structure
+    let inString = false;
+    let escaped = false;
     for await (let chunk of stream) {
       // Allow closing brackets before any non-whitespace characters
       if (!seenNonWhitespaceOrClosingBracket) {
@@ -108,7 +111,15 @@ export class BracketMatchingService {
       const allLines = all.split("\n");
       for (let i = 0; i < chunk.length; i++) {
         const char = chunk[i];
-        if (Object.values(BRACKETS).includes(char)) {
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (char === "\\") escaped = true;
+          else if (char === '"' || char === "\n") inString = false;
+          continue;
+        }
+        if (char === '"') {
+          inString = true;
+        } else if (Object.values(BRACKETS).includes(char)) {
           // It's a closing bracket
           if (stack.length === 0 || BRACKETS[stack.pop()!] !== char) {
             // If the stack is empty or the top of the stack doesn't match the current closing bracket

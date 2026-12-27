@@ -13,6 +13,7 @@ import {
   clearRepoCache,
   filterOverridesFrom,
   gitEnv,
+  redactKeyLines,
   redactSecrets,
   trustedLfsExecutable,
 } from "./gitCore";
@@ -833,5 +834,35 @@ describe("redactSecrets", () => {
       "+export const a = 1;",
     ].join("\n");
     expect(redactSecrets(code)).toBe(code);
+  });
+});
+
+describe("redactKeyLines", () => {
+  const begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+  const end = "-----END OPENSSH PRIVATE KEY-----";
+
+  it("masks every line of a key and keeps diff markers and line count", () => {
+    const out = redactKeyLines([
+      "@@ -1 +1,4 @@",
+      `+${begin}`,
+      "+b3BlbnNzaC1rZXktdjEAAAA",
+      `+${end}`,
+      "+after",
+    ]);
+    expect(out).toEqual([
+      "@@ -1 +1,4 @@",
+      "+[REDACTED PRIVATE KEY]",
+      "+[REDACTED PRIVATE KEY]",
+      "+[REDACTED PRIVATE KEY]",
+      "+after",
+    ]);
+  });
+
+  it("masks an excerpt that starts inside a key", () => {
+    expect(redactKeyLines(["b3BlbnNzaC1rZXk", end, "after"])).toEqual([
+      "[REDACTED PRIVATE KEY]",
+      "[REDACTED PRIVATE KEY]",
+      "after",
+    ]);
   });
 });

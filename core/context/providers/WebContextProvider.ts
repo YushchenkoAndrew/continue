@@ -5,41 +5,36 @@ import {
   ContextProviderExtras,
   FetchFunction,
 } from "../..";
-import { getHeaders } from "../../continueServer/stubs/headers";
-const TRIAL_PROXY_URL = "https://proxy-server-blue-l6vsfbzhba-uw.a.run.app";
+import { searchDuckDuckGo } from "../../tools/implementations/webResearch";
+import { assertSafeSearchQuery } from "../../tools/web/webSafety";
 
+/**
+ * Search results for `query`, fetched by this machine from DuckDuckGo. The query is checked
+ * first: a long text, source code or anything that looks like a credential is not sent.
+ */
 export const fetchSearchResults = async (
   query: string,
   n: number,
   fetchFn: FetchFunction,
 ): Promise<ContextItem[]> => {
-  const resp = await fetchFn(WebContextProvider.ENDPOINT, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(await getHeaders()),
-    },
-    body: JSON.stringify({
-      query,
-      n,
-    }),
-  });
-
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`Failed to fetch web context: ${text}`);
-  }
-  return await resp.json();
+  const q = query.trim();
+  assertSafeSearchQuery(q);
+  const results = await searchDuckDuckGo(q, n, fetchFn);
+  return results.map((r) => ({
+    name: r.title,
+    description: r.url,
+    content: `${r.title}\n${r.url}\n${r.snippet}`,
+    uri: { type: "url" as const, value: r.url },
+  }));
 };
 
 export default class WebContextProvider extends BaseContextProvider {
-  public static ENDPOINT = new URL("web", TRIAL_PROXY_URL);
   private static DEFAULT_N = 6;
 
   static description: ContextProviderDescription = {
     title: "web",
     displayTitle: "Web",
-    description: "Search the web",
+    description: "Search DuckDuckGo (sends your message as the query)",
     type: "normal",
     renderInlineAs: "",
   };
@@ -49,7 +44,7 @@ export default class WebContextProvider extends BaseContextProvider {
     extras: ContextProviderExtras,
   ): Promise<ContextItem[]> {
     return await fetchSearchResults(
-      extras.fullInput,
+      query.trim() || extras.fullInput,
       this.options.n ?? WebContextProvider.DEFAULT_N,
       extras.fetch,
     );

@@ -14,7 +14,6 @@ export { readFileRangeTool } from "./readFileRange";
 export { readSkillTool } from "./readSkill";
 export { requestRuleTool } from "./requestRule";
 export { runTerminalCommandTool } from "./runTerminalCommand";
-export { searchWebTool } from "./searchWeb";
 export { singleFindAndReplaceTool } from "./singleFindAndReplace";
 export { viewDiffTool } from "./viewDiff";
 export { viewRepoMapTool } from "./viewRepoMap";
@@ -45,3 +44,13 @@ export {
 } from "./projectContext";
 export { fetchUrlTool, webSearchTool } from "./webResearch";
 export { findTestsTool, runChecksTool, runTestsTool } from "./verification";
+export {
+  gitBlameTool,
+  gitChangedFilesTool,
+  gitDiffTool,
+  gitFileHistoryTool,
+  gitLogTool,
+  gitSearchCommitsTool,
+  gitShowTool,
+  gitStatusTool,
+} from "./git";
