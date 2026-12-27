@@ -1,5 +1,6 @@
 import { createRuleMarkdown } from "@continuedev/config-yaml";
 import { ToolImpl } from ".";
+import { writeAsAi } from "./aiWrite";
 import { RuleWithSource } from "../..";
 import { createRuleFilePath } from "../../config/markdown/utils";
 import {
@@ -33,7 +34,13 @@ export const createRuleBlockImpl: ToolImpl = async (args, extras) => {
   const [localContinueDir] = await extras.ide.getWorkspaceDirs();
   const ruleFilePath = createRuleFilePath(localContinueDir, name);
 
-  await extras.ide.writeFile(ruleFilePath, fileContent);
+  const existing = (await extras.ide.fileExists(ruleFilePath))
+    ? await extras.ide.readFile(ruleFilePath)
+    : undefined;
+  await writeAsAi(extras, ruleFilePath, fileContent, {
+    description: `Create rule "${name}"`,
+    base: existing,
+  });
   await extras.ide.openFile(ruleFilePath);
 
   return [

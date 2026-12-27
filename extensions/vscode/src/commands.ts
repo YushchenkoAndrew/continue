@@ -3,6 +3,13 @@ import * as fs from "node:fs";
 
 import { ContextMenuConfig, ILLM, ModelInstaller } from "core";
 import { CompletionProvider } from "core/autocomplete/CompletionProvider";
+import {
+  AutocompleteInspector,
+  renderInspectorReport,
+  renderStats,
+} from "core/autocomplete/util/AutocompleteInspector";
+import { getEditEngine } from "./editEngine/EditEngineService";
+import { AutocompleteLruCache } from "core/autocomplete/util/AutocompleteLruCache";
 import { ConfigHandler } from "core/config/ConfigHandler";
 import { EXTENSION_NAME } from "core/util/constants";
 import { Core } from "core/core";
@@ -21,6 +28,7 @@ import * as YAML from "yaml";
 
 import { convertJsonToYamlConfig } from "../../../packages/config-yaml/dist";
 
+import { generateCommitMessage } from "./commitMessage";
 import {
   getAutocompleteStatusBarDescription,
   getAutocompleteStatusBarTitle,
@@ -142,7 +150,7 @@ const getCommandsMap: (
    * @returns
    */
   async function streamInlineEdit(
-    promptName: keyof ContextMenuConfig,
+    promptName: keyof ContextMenuConfig | undefined,
     fallbackPrompt: string,
     range?: vscode.Range,
   ) {
@@ -162,7 +170,9 @@ const getCommandsMap: (
 
     await verticalDiffManager.streamEdit({
       input:
-        config.experimental?.contextMenuPrompts?.[promptName] ?? fallbackPrompt,
+        (promptName
+          ? config.experimental?.contextMenuPrompts?.[promptName]
+          : undefined) ?? fallbackPrompt,
       llm,
       range,
       rulesToInclude: config.rules,
@@ -479,6 +489,184 @@ const getCommandsMap: (
       completionProvider.accept(completionId);
       // a "rewrite" suggestion also removes the draft it replaces
       void DraftRewrite.onAccept(completionId);
+    },
+    // ---- edit engine commands (clipboard / editor driven; chat blocks use the same engine) ----
+    "continue.insertClipboardAtCursor": async () => {
+      await getEditEngine(ide, extensionContext).insertAtCursor(
+        await vscode.env.clipboard.readText(),
+      );
+    },
+    "continue.replaceSelectionWithClipboard": async () => {
+      await getEditEngine(ide, extensionContext).replaceSelection(
+        await vscode.env.clipboard.readText(),
+      );
+    },
+    "continue.smartInsertClipboard": async () => {
+      await getEditEngine(ide, extensionContext).smartInsert(
+        await vscode.env.clipboard.readText(),
+      );
+    },
+    "continue.replaceSymbolWithClipboard": async () => {
+      await getEditEngine(ide, extensionContext).replaceSymbolAtCursor(
+        await vscode.env.clipboard.readText(),
+      );
+    },
+    "continue.applyClipboardDiff": async () => {
+      await getEditEngine(ide, extensionContext).applyDiff(
+        await vscode.env.clipboard.readText(),
+      );
+    },
+    "continue.showTaskHistory": async () => {
+      await vscode.commands.executeCommand("continue.continueGUIView.focus");
+      await vscode.commands.executeCommand(
+        "continue.navigateTo",
+        "/tasks",
+        false,
+      );
+    },
+    "continue.showEditHistory": () =>
+      getEditEngine(ide, extensionContext).showHistory(),
+    "continue.repeatLastEdit": () =>
+      getEditEngine(ide, extensionContext).repeatLastEdit(),
+    "continue.fixMissingImports": () =>
+      getEditEngine(ide, extensionContext).fixMissingImports(),
+    "continue.organizeImports": () =>
+      getEditEngine(ide, extensionContext).organizeImports(false),
+    "continue.removeUnusedImports": () =>
+      getEditEngine(ide, extensionContext).organizeImports(true),
+    "continue.selectionActions": async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.selection.isEmpty) {
+        void vscode.window.showInformationMessage(
+          "Select some code first, then run this command.",
+        );
+        return;
+      }
+      type Action = vscode.QuickPickItem & {
+        prompt?: string;
+        /** the user's own wording for this action in config (contextMenuPrompts) wins */
+        configKey?: keyof ContextMenuConfig;
+        chat?: string;
+        custom?: boolean;
+      };
+      const actions: Action[] = [
+        {
+          label: "$(comment-discussion) Explain",
+          chat: "Explain this code. Be concrete about what it does and why.",
+        },
+        {
+          label: "$(wrench) Fix",
+          configKey: "fix",
+          prompt:
+            "Fix this code. If it is already correct, rewrite it unchanged.",
+        },
+        {
+          label: "$(edit) Refactor",
+          prompt:
+            "Refactor this code for readability without changing its behavior. Keep the public interface.",
+        },
+        {
+          label: "$(rocket) Optimize",
+          configKey: "optimize",
+          prompt:
+            "Optimize this code for performance without changing its behavior.",
+        },
+        {
+          label: "$(beaker) Add tests",
+          chat: "Write unit tests for this code using the testing framework already used in this project. Cover edge cases.",
+        },
+        {
+          label: "$(book) Add docs",
+          configKey: "docstring",
+          prompt:
+            "Write documentation comments for this code. Do not change the code itself.",
+        },
+        {
+          label: "$(shield) Wrap in error handling",
+          prompt:
+            "Wrap this code in appropriate error handling for this language and codebase. Do not change what it does when nothing fails.",
+        },
+        {
+          label: "$(sparkle) Generate implementation",
+          prompt:
+            "Implement the body of this code from its signature, name and comments. Keep the signature.",
+        },
+        { label: "$(pencil) Custom instruction…", custom: true },
+      ];
+      const pick = await vscode.window.showQuickPick(actions, {
+        placeHolder: "What should Continue do with the selection?",
+      });
+      if (!pick) return;
+      let prompt = pick.prompt;
+      let chat = pick.chat;
+      if (pick.custom) {
+        const text = await vscode.window.showInputBox({
+          prompt: "Instruction for the selected code",
+        });
+        if (!text) return;
+        prompt = text;
+      }
+      if (chat) {
+        await addHighlightedCodeToContext(sidebar.webviewProtocol);
+        void sidebar.webviewProtocol.request("newSessionWithPrompt", {
+          prompt: chat,
+        });
+        focusGUI();
+        return;
+      }
+      if (prompt) {
+        await streamInlineEdit(pick.configKey, prompt);
+      }
+    },
+    "continue.showAutocompleteInspector": async () => {
+      // Opt-in: nothing per request is kept until this is switched on (the counters always run).
+      const inspector = AutocompleteInspector.get();
+      if (!inspector.enabled) {
+        const choice = await vscode.window.showInformationMessage(
+          "The autocomplete inspector is off. It records, per request, which context sources were used and why a suggestion was or was not handed to VS Code. It never records code, prompts, completions or file paths.",
+          "Turn on",
+        );
+        if (choice === "Turn on") {
+          inspector.enabled = true;
+          vscode.window.showInformationMessage(
+            "Autocomplete inspector is on. Type for a while, then run this command again to see the report.",
+          );
+        }
+        return;
+      }
+      const cacheStats = await AutocompleteLruCache.get()
+        .then((cache) => cache.stats())
+        .catch(() => undefined);
+      const report = renderInspectorReport(inspector.snapshot(), cacheStats);
+      const doc = await vscode.workspace.openTextDocument({
+        language: "markdown",
+        content: report,
+      });
+      await vscode.window.showTextDocument(doc, { preview: true });
+    },
+    "continue.generateCommitMessage": (sourceControl?: vscode.SourceControl) =>
+      generateCommitMessage(ide, configHandler, sourceControl),
+    "continue.clearAutocompleteCache": async () => {
+      const cache = await AutocompleteLruCache.get();
+      const { entries } = cache.stats();
+      await cache.clear();
+      await cache.flush();
+      vscode.window.showInformationMessage(
+        `Autocomplete cache cleared (${entries} ${entries === 1 ? "entry" : "entries"}).`,
+      );
+    },
+    "continue.showAutocompleteStats": async () => {
+      const doc = await vscode.workspace.openTextDocument({
+        language: "markdown",
+        content: renderStats(AutocompleteInspector.get().summary()),
+      });
+      await vscode.window.showTextDocument(doc, { preview: true });
+    },
+    "continue.stopAutocompleteInspector": () => {
+      const inspector = AutocompleteInspector.get();
+      inspector.enabled = false;
+      inspector.reset();
+      vscode.window.showInformationMessage("Autocomplete inspector is off.");
     },
     "continue.rewriteWithAutocomplete": () => DraftRewrite.start(),
     "continue.dismissDraftRewrite": () => DraftRewrite.dismiss(),

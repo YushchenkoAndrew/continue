@@ -20,16 +20,10 @@ import {
   renderChecklist,
   stepToLine,
 } from "../memory/plan";
+import { writeAsAi } from "./aiWrite";
+import { existingText } from "./projectMemory";
 
 const MARKER = "AI-TASK [INCOMPLETE]";
-
-async function readIfExists(ide: IDE, uri: string): Promise<string> {
-  try {
-    return (await ide.fileExists(uri)) ? await ide.readFile(uri) : "";
-  } catch {
-    return "";
-  }
-}
 
 /**
  * Plan fields describe the work; they are not the place to reject a model over formatting.
@@ -126,10 +120,8 @@ export const updatePlanImpl: ToolImpl = async (args, extras) => {
   const dir = (await extras.ide.getWorkspaceDirs())[0];
   if (!dir) throw new Error("No workspace folder is open.");
   const { task } = memoryPaths(dir);
-  const doc: Doc = parseDoc(
-    await readIfExists(extras.ide, task),
-    TASK_SECTIONS,
-  );
+  const base = await existingText(extras.ide, task);
+  const doc: Doc = parseDoc(base ?? "", TASK_SECTIONS);
 
   let steps: PlanStep[] = (doc.plan ?? [])
     .map((e) => lineToStep(e.text))
@@ -198,7 +190,11 @@ export const updatePlanImpl: ToolImpl = async (args, extras) => {
       `Task state would exceed ${MAX_FILE_CHARS} characters; shorten the plan or its notes.`,
     );
   }
-  await extras.ide.writeFile(task, rendered);
+  await writeAsAi(extras, task, rendered, {
+    description: "Update plan",
+    base,
+    internal: true,
+  });
 
   let content = renderChecklist(steps);
   if (resentSamePlan)

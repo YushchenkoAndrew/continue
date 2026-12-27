@@ -5,6 +5,7 @@ import * as URI from "uri-js";
 import { v4 as uuidv4 } from "uuid";
 
 import { CompletionProvider } from "./autocomplete/CompletionProvider";
+import { AutocompleteLruCache } from "./autocomplete/util/AutocompleteLruCache";
 import {
   openedFilesLruCache,
   prevFilepaths,
@@ -21,6 +22,9 @@ import { fetchModels } from "./llm/fetchModels";
 import Ollama from "./llm/llms/Ollama";
 import { EditAggregator } from "./nextEdit/context/aggregateEdits";
 import { createNewPromptFileV2 } from "./promptFiles/createNewPromptFile";
+import { getTaskJournal } from "./edit/journal";
+import type { TaskRef } from "./edit/journal/types";
+import { BuiltInToolNames } from "./tools/builtIn";
 import { callTool } from "./tools/callTool";
 import { ChatDescriber } from "./util/chatDescriber";
 import { compactConversation } from "./util/conversationCompaction";
@@ -44,6 +48,7 @@ import {
   ModelDescription,
   Position,
   RangeInFile,
+  Tool,
   ToolCall,
   type ContextItem,
   type IDE,
@@ -1077,8 +1082,8 @@ export class Core {
       return { url: "" };
     });
 
-    on("tools/call", async ({ data: { toolCall } }) =>
-      this.handleToolCall(toolCall),
+    on("tools/call", async ({ data: { toolCall, task } }) =>
+      this.handleToolCall(toolCall, task),
     );
 
     on(
@@ -1180,7 +1185,25 @@ export class Core {
     });
   }
 
-  private async handleToolCall(toolCall: ToolCall) {
+  /** Terminal commands and MCP tools change files outside the editor: say so in the history. */
+  private async noteUntrackedTool(tool: Tool, task: TaskRef | undefined) {
+    const name = tool.function.name;
+    const terminal = name === BuiltInToolNames.RunTerminalCommand;
+    if (!task || !(terminal || tool.uri?.startsWith("mcp:"))) return;
+    try {
+      getTaskJournal().note(
+        task,
+        await this.ide.getWorkspaceDirs(),
+        terminal
+          ? "A terminal command ran during this task; files it changed are not tracked and cannot be reverted here."
+          : `The MCP tool "${name}" ran during this task; files it changed are not tracked and cannot be reverted here.`,
+      );
+    } catch {
+      // the history must never stop a tool from running
+    }
+  }
+
+  private async handleToolCall(toolCall: ToolCall, task?: TaskRef) {
     const { config } = await this.configHandler.loadConfig();
     if (!config) {
       throw new Error("Config not loaded");
@@ -1206,7 +1229,11 @@ export class Core {
       this.messenger.send("toolCallPartialOutput", params);
     };
 
+    await this.noteUntrackedTool(tool, task);
+
+    const startedAt = Date.now();
     const result = await callTool(tool, toolCall, {
+      task,
       config,
       ide: this.ide,
       llm: config.selectedModelByRole.chat,
@@ -1218,7 +1245,8 @@ export class Core {
       codeBaseIndexer: this.codeBaseIndexer,
     });
 
-    return result;
+    // time spent in core, so the GUI can tell tool work from messaging overhead
+    return { ...result, durationMs: Date.now() - startedAt };
   }
 
   private async isItemTooBig(item: ContextItemWithId) {
@@ -1281,6 +1309,12 @@ export class Core {
       const diffCache = GitDiffCache.getInstance(getDiffFn(this.ide));
       diffCache.invalidate();
       walkDirCache.invalidate(); // safe approach for now - TODO - only invalidate on relevant changes
+      // cached completions that were generated with a saved file as context are out of date
+      void AutocompleteLruCache.get()
+        .then((cache) =>
+          Promise.all(data.uris!.map((uri) => cache.invalidateForFile(uri))),
+        )
+        .catch((e) => console.warn(`Cache invalidation failed: ${e.message}`));
       const currentProfileUri =
         this.configHandler.currentProfile?.profileDescription.uri ?? "";
       for (const uri of data.uris) {

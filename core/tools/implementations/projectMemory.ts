@@ -12,6 +12,7 @@ import {
   TASK_SECTIONS,
   validateEntryText,
 } from "../memory/memoryStore";
+import { writeAsAi } from "./aiWrite";
 
 async function root(ide: IDE): Promise<string> {
   const dir = (await ide.getWorkspaceDirs())[0];
@@ -25,6 +26,11 @@ async function readIfExists(ide: IDE, uri: string): Promise<string> {
   } catch {
     return "";
   }
+}
+
+/** The file as `writeAsAi` wants it: its text, or undefined when there is none yet. */
+export async function existingText(ide: IDE, uri: string) {
+  return (await ide.fileExists(uri)) ? await ide.readFile(uri) : undefined;
 }
 
 function result(name: string, content: string) {
@@ -70,10 +76,8 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
       : args?.status === "assumed"
         ? "assumed"
         : "";
-  const doc: Doc = parseDoc(
-    await readIfExists(extras.ide, project),
-    PROJECT_SECTIONS,
-  );
+  const base = await existingText(extras.ide, project);
+  const doc: Doc = parseDoc(base ?? "", PROJECT_SECTIONS);
   const message = applyMemoryOp(
     doc,
     section,
@@ -93,7 +97,11 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
       `Project memory would exceed ${MAX_FILE_CHARS} characters. Remove outdated entries first.`,
     );
   }
-  await extras.ide.writeFile(project, rendered);
+  await writeAsAi(extras, project, rendered, {
+    description: "Update project memory",
+    base,
+    internal: true,
+  });
   return result(
     "Project memory",
     `${message} (file: .continue/memory/project.md)`,
@@ -110,10 +118,8 @@ const TASK_ARRAY_FIELDS = [
 
 export const saveTaskStateImpl: ToolImpl = async (args, extras) => {
   const { task } = memoryPaths(await root(extras.ide));
-  const doc: Doc = parseDoc(
-    await readIfExists(extras.ide, task),
-    TASK_SECTIONS,
-  );
+  const base = await existingText(extras.ide, task);
+  const doc: Doc = parseDoc(base ?? "", TASK_SECTIONS);
 
   // Provided sections replace the old ones, so the state never accumulates stale entries.
   const set = (section: string, items: unknown) => {
@@ -143,7 +149,11 @@ export const saveTaskStateImpl: ToolImpl = async (args, extras) => {
     throw new Error(
       `Task state would exceed ${MAX_FILE_CHARS} characters; condense it.`,
     );
-  await extras.ide.writeFile(task, rendered);
+  await writeAsAi(extras, task, rendered, {
+    description: "Save task state",
+    base,
+    internal: true,
+  });
   return result("Task state", "Task state saved (.continue/memory/task.md).");
 };
 

@@ -134,6 +134,8 @@ test(
         filepath: EDIT_FILE_URI,
         text: EDIT_CHANGES,
         toolCallId: EDIT_TOOL_CALL_ID,
+        task: expect.objectContaining({ source: "agent" }),
+        tool: expect.any(String),
       });
     });
 

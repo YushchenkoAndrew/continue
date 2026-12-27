@@ -34,6 +34,17 @@ import { MockIdeMessenger } from "../../context/MockIdeMessenger";
 import { RootState } from "../store";
 import { getRootStateWithClaude } from "./streamResponse.test";
 
+/**
+ * The symbol update started for the context items is not awaited, so where its "fulfilled" action
+ * lands among the others depends on timing. It is checked for, but not for its position.
+ */
+const SYMBOLS_DONE = "symbols/updateFromContextItems/fulfilled";
+function inOrder(actions: any[]): any[] {
+  const type = (a: any) => (typeof a === "string" ? a : a.type);
+  expect(actions.map(type)).toContain(SYMBOLS_DONE);
+  return actions.filter((a) => type(a) !== SYMBOLS_DONE);
+}
+
 const grepTool = serializeTool(grepSearchTool);
 const grepName = grepTool.function.name;
 const editTool = serializeTool(editFileTool);
@@ -250,7 +261,7 @@ describe("streamResponseThunk - tool calls", () => {
 
     // Verify exact action sequence
     const actionTypes = dispatchedActions.map((action: any) => action.type);
-    expect(actionTypes).toEqual([
+    expect(inOrder(actionTypes)).toEqual([
       "chat/streamResponse/pending",
       "chat/streamWrapper/pending",
       "session/submitEditorAndInitAtIndex",
@@ -263,7 +274,8 @@ describe("streamResponseThunk - tool calls", () => {
       "session/setInlineErrorMessage",
       "session/setIsPruned",
       "session/setContextPercentage",
-      "symbols/updateFromContextItems/fulfilled",
+      "chat/autoCompact/pending",
+      "chat/autoCompact/fulfilled",
       "session/streamUpdate",
       "session/streamUpdate",
       "session/addPromptCompletionPair",
@@ -282,19 +294,12 @@ describe("streamResponseThunk - tool calls", () => {
       "session/setInlineErrorMessage",
       "session/setIsPruned",
       "session/setContextPercentage",
+      "chat/autoCompact/pending",
+      "chat/autoCompact/fulfilled",
       "session/streamUpdate",
       "session/addPromptCompletionPair",
       "session/setInactive",
       "chat/streamNormalInput/fulfilled",
-      "session/saveCurrent/pending",
-      "session/update/pending",
-      "session/updateSessionMetadata",
-      "session/refreshMetadata/pending",
-      "session/setIsSessionMetadataLoading",
-      "session/setAllSessionMetadata",
-      "session/refreshMetadata/fulfilled",
-      "session/update/fulfilled",
-      "session/saveCurrent/fulfilled",
       "chat/streamWrapper/fulfilled",
       "chat/streamAfterToolCall/fulfilled",
       "chat/callTool/fulfilled",
@@ -414,6 +419,7 @@ describe("streamResponseThunk - tool calls", () => {
           arguments: JSON.stringify({ query: "test function" }),
         },
       },
+      task: expect.objectContaining({ source: "agent" }),
     });
 
     // Verify that multiple compilation calls were made (due to tool call continuation)
@@ -647,7 +653,7 @@ describe("streamResponseThunk - tool calls", () => {
 
     // Verify exact action sequence includes tool generation but NO execution
     const dispatchedActions = mockStoreWithManualApproval.getActions();
-    expect(dispatchedActions).toEqual([
+    expect(inOrder(dispatchedActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: {
@@ -738,13 +744,18 @@ describe("streamResponseThunk - tool calls", () => {
         payload: 0.9,
       },
       {
-        type: "symbols/updateFromContextItems/fulfilled",
-        meta: {
-          arg: [],
-          requestId: expect.any(String),
-          requestStatus: "fulfilled",
-        },
+        type: "chat/autoCompact/pending",
+        meta: expect.objectContaining({
+          requestStatus: "pending",
+        }),
         payload: undefined,
+      },
+      {
+        type: "chat/autoCompact/fulfilled",
+        meta: expect.objectContaining({
+          requestStatus: "fulfilled",
+        }),
+        payload: false,
       },
       {
         type: "session/streamUpdate",
@@ -1201,7 +1212,7 @@ describe("streamResponseThunk - tool calls", () => {
     // Verify exact initial action sequence by comparing action types
     const initialActions = mockStoreWithApproval.getActions();
 
-    expect(initialActions).toEqual([
+    expect(inOrder(initialActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: {
@@ -1292,13 +1303,18 @@ describe("streamResponseThunk - tool calls", () => {
         payload: 0.85,
       },
       {
-        type: "symbols/updateFromContextItems/fulfilled",
-        meta: {
-          arg: [],
-          requestId: expect.any(String),
-          requestStatus: "fulfilled",
-        },
+        type: "chat/autoCompact/pending",
+        meta: expect.objectContaining({
+          requestStatus: "pending",
+        }),
         payload: undefined,
+      },
+      {
+        type: "chat/autoCompact/fulfilled",
+        meta: expect.objectContaining({
+          requestStatus: "fulfilled",
+        }),
+        payload: false,
       },
       {
         type: "session/streamUpdate",
@@ -1588,6 +1604,20 @@ describe("streamResponseThunk - tool calls", () => {
         payload: 0.85,
       },
       {
+        type: "chat/autoCompact/pending",
+        meta: expect.objectContaining({
+          requestStatus: "pending",
+        }),
+        payload: undefined,
+      },
+      {
+        type: "chat/autoCompact/fulfilled",
+        meta: expect.objectContaining({
+          requestStatus: "fulfilled",
+        }),
+        payload: false,
+      },
+      {
         type: "session/streamUpdate",
         payload: [
           {
@@ -1749,6 +1779,7 @@ describe("streamResponseThunk - tool calls", () => {
           arguments: JSON.stringify({ query: "test function" }),
         },
       },
+      task: expect.objectContaining({ source: "agent" }),
     });
 
     // Verify second streaming call was made for continuation
@@ -1948,7 +1979,7 @@ describe("streamResponseThunk - tool calls", () => {
       const requestSpy = vi.spyOn(mockIdeMessenger, "request");
 
       // Execute thunk
-      await mockStore.dispatch(
+      (await mockStore.dispatch(
         streamResponseThunk({
           editorState: mockEditorState,
           modifiers: mockModifiers,
@@ -1962,7 +1993,7 @@ describe("streamResponseThunk - tool calls", () => {
             basePolicy: "allowedWithoutPermission",
             parsedArgs: { command: "echo hello" },
           }),
-        );
+        ));
 
       // Verify tool wasn't auto-executed (policy changed to require permission)
       expect(requestSpy).not.toHaveBeenCalledWith(
@@ -2047,7 +2078,7 @@ describe("streamResponseThunk - tool calls", () => {
       mockIdeMessenger.llmStreamChat = mockChat;
 
       // Execute thunk
-      await mockStore.dispatch(
+      (await mockStore.dispatch(
         streamResponseThunk({
           editorState: mockEditorState,
           modifiers: mockModifiers,
@@ -2061,7 +2092,7 @@ describe("streamResponseThunk - tool calls", () => {
             basePolicy: "allowedWithPermission",
             parsedArgs: { command: "ls" },
           }),
-        );
+        ));
 
       // Tool should NOT be executed since it's disabled by policy
       expect(requestSpy).not.toHaveBeenCalledWith(

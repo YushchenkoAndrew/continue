@@ -1,6 +1,7 @@
 import { inferResolvedUriFromRelativePath } from "../../util/ideUtils";
 
 import { ToolImpl } from ".";
+import { writeAsAi } from "./aiWrite";
 import { throwIfFileIsSecurityConcern } from "../../indexing/ignore";
 import { getCleanUriPath, getUriPathBasename } from "../../util/uri";
 import { getStringArg } from "../parseArgs";
@@ -23,9 +24,10 @@ export const createNewFileImpl: ToolImpl = async (args, extras) => {
         `File ${filepath} already exists. Use the edit tool to edit this file`,
       );
     }
-    await extras.ide.writeFile(resolvedFileUri, contents);
+    await writeAsAi(extras, resolvedFileUri, contents, {
+      description: `Create ${getUriPathBasename(resolvedFileUri)}`,
+    });
     await extras.ide.openFile(resolvedFileUri);
-    await extras.ide.saveFile(resolvedFileUri);
     if (extras.codeBaseIndexer) {
       void extras.codeBaseIndexer?.refreshCodebaseIndexFiles([resolvedFileUri]);
     }

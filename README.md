@@ -173,6 +173,64 @@ The prompt format (FIM) and the number of tokens are unchanged; what changed is 
 - **Cancellation.** A request aborted while context was being gathered never starts inference. The parse tree is freed after each request.
 - **Measuring.** Each outcome carries `contextTime` (ms before inference starts) next to `time`.
 
+### Autocomplete, Phase 4
+
+- **Cache first.** A request whose answer is already cached is answered immediately: no debounce, no context gathering, no prompt rendering. The cache is keyed by model, language, whether multiline is allowed, the code after the cursor, the prompt format and the generation settings, and it is reused when you backspace or move back to a spot you already visited. Entries expire after 30 minutes; the cache holds at most 1000 entries. Because the lookup happens before context is gathered, a hit does not depend on which snippets would have been used today.
+- **Manual trigger** (`Continue: Force Autocomplete`) skips the debounce and the cache, so it always asks the model again, and it does not reuse a running generation.
+- **Abandoned requests are cancelled.** If the editor cancels a request and no newer request starts within `debounceDelay + 400 ms`, the model request is aborted. Before, an abandoned generation kept a single-slot llama.cpp server busy until the next completion request. A request that continues what was typed still reuses the running generation.
+- **Stale answers.** The extension remembers the document version, cursor and the text around it when a request starts. A suggestion that arrives after the document or cursor changed in a way that no longer fits (and was not cancelled by VS Code) is dropped; if you typed the first characters of the suggestion, the rest is shown; an edit far away from the cursor does not discard it.
+- **Context profiles.** `tabAutocompleteOptions.contextProfile`: `rich` (default, previous behaviour) or `fast`, which does not parse the file, skips enclosing-scope, clipboard, opened-file and static context and gives imports a 40 ms budget. Use `fast` on huge files or slow machines.
+- **Prompt format.** `tabAutocompleteOptions.fimFormat` selects a built-in format by id (`qwen`, `qwen-single-file`, `stable-code`, `starcoder`, `codestral`, `deepseek`, `codellama`, `codegemma`, `codegeex`, `seed-coder`, `granite4`, `hole-filler`); `template` still overrides everything. Qwen models whose name has no `coder` (qwen3, qwen3.5) used the StableCode tokens before; they now use Qwen's `<|fim_prefix|>` tokens. This could not be checked against your model here: if your model answers badly, set `fimFormat` or `template` explicitly.
+- **Post-processing** drops special tokens the model leaked (`<|endoftext|>`, `<|fim_*|>`, `<|im_end|>`, ...) and a first line that repeats the line above; it never removes brackets, semicolons or whitespace because they look redundant.
+- **Recently edited code** (the last three places you edited, from the in-memory document, never from disk) is used as context again; the upstream tracker had been disabled.
+- **Autocomplete Inspector** (`Continue: Autocomplete Inspector`, off until you switch it on): counters (requests, cache hits, superseded, cancelled, stale, no completion, discarded, errors, handed to VS Code, accepted) and the last 200 requests with the reason each ended and which context sources were used or skipped. It never contains code, prompts, completions or file paths. "Handed to VS Code" is all the extension can know: whether VS Code drew the suggestion cannot be observed, and the report says so. `Continue: Turn Off Autocomplete Inspector` clears it.
+
+### Autocomplete, Phase 5
+
+- **llama.cpp `/infill`** (`tabAutocompleteOptions.useNativeInfill: true`, off by default). Sends prefix and suffix to the server's own FIM endpoint and falls back to the normal request when the server has no `/infill` or the model has no FIM tokens. For Qwen2.5-Coder the server builds almost the same prompt as Continue, so expect the same answers and speed.
+- **Prompt order.** Context that changes between keystrokes (recently edited code) now comes last, so llama.cpp can keep more of the prompt cached.
+- **Server setting worth trying.** `cache-reuse = 64` in the llama.cpp preset for the autocomplete model lets the server reuse the cache after the prompt window moves.
+- **Cache.** `cachePersist: false` keeps completions in memory only; `cacheRetentionMinutes` sets how long they live. `Continue: Clear Autocomplete Cache` empties it. Saving a file drops the entries whose context came from it. See [NETWORK.md](NETWORK.md).
+- **Numbers.** `Continue: Autocomplete Statistics` reports requests, acceptance, latency, cache hits and generation speed, without any code.
+- **Benchmark your server:** `node scripts/llm-bench.mjs --file <a source file>` (options are listed at the top of the script).
+
+## Commit messages and model status
+
+- **`Continue: Generate Commit Message from Staged Changes`** (also the sparkle button in the Source Control title bar). The selected chat model sees the staged diff only, with credentials masked and secret or generated files withheld. The message goes into the commit box for you to edit; nothing is ever committed.
+- **Model status bar item.** Shows the chat model, whether it is waiting, generating or failed, and tok/s when llama.cpp reports it. Click it for details. It sends no inference requests; it asks a local router for the model's state when you select a model and when you click.
+
+## Editing engine
+
+Insert, replace and apply-diff actions from the chat and the command palette share one engine (`core/edit/proposal`, `extensions/vscode/src/editEngine`):
+
+- A **proposal** is a list of text changes against the document as it was proposed, each with its original text and a little surrounding text. Before anything is applied the engine checks it against the document as it is _now_: unchanged place, or the original text found again exactly once, otherwise a conflict (not applied, nothing guessed). Changes that would do nothing, that are already present, or that overlap are reported, not applied.
+- **Preview.** By default a diff opens and asks Apply/Cancel; the file is not touched until you apply (`continue.editEngine.preview`). If the file changed while the preview was open, the proposal is checked again and a conflict is reported rather than applied.
+- **Apply.** One `WorkspaceEdit` with only the changed ranges: one undo step, line endings and indentation of the file respected (a block pasted from chat is re-indented to the target line and converted between tabs and spaces when its own indentation is consistent).
+- **Chat code-block actions:** Insert at cursor (never deletes: a selection is left alone), Replace selection, Replace function or class at cursor, Insert at… (before/after the enclosing function, end of the enclosing class, with the imports, end of file), and for `diff` blocks Apply patch (hunks found by content, line numbers only break ties; pick hunks; several files get one combined preview; new and deleted files are handled).
+- **Symbols** come from the shared symbol index (language server and/or syntax tree), not regular expressions.
+- **Edit history** (`Continue: Edit History`): what the engine changed in this window, with revert. Revert only touches the text the edit wrote; if you changed that text since, it is a conflict. It lives in memory only and is not a replacement for Git or undo.
+- **After an edit:** it warns if the edit added errors and offers to revert it (`continue.editEngine.checkDiagnostics`); optionally formats only the written lines (`formatAfterApply`) or organizes imports (`organizeImportsAfterApply`). `Continue: Add Missing Imports` applies the language service's own import fix only when it offers exactly one import for an error; `Organize Imports` and `Remove Unused Imports` call the language service. None of these asks a model.
+- **Selection Actions** (`Continue: Selection Actions…`): Explain, Fix, Refactor, Optimize, Add tests, Add docs, Wrap in error handling, Generate implementation, custom instruction. Edits stream through the existing edit mode; Explain and Add tests go to the chat.
+- **Apply Last Edit Elsewhere** (`Continue: Apply Last Edit Elsewhere`): a model-free "next edit": finds other places in the file where the text the last edit replaced occurs and offers the same replacement there.
+
+Not changed: the streaming vertical diff of the Edit mode still writes into the open document while it streams and reverts on reject (see Limitations).
+
+## Task history and revert
+
+Every change the AI makes to a file is recorded under the request that asked for it, stays after a restart, and can be taken back. Open it with `Continue: Task History`, or from the button on the chat history page.
+
+**What is recorded.** Agent edit tools (`edit_existing_file`, `single_find_and_replace`, `multi_edit`, `replace_lines`, `insert_lines`, `apply_patch`, `rename_symbol`, `create_new_file`, `create_rule_block`), the chat code-block actions (Apply, Insert at cursor, Replace selection, Replace function or class, Insert at, Apply patch), Edit mode, and the plan and project memory files (marked as agent notes). Proposals you rejected, edits that failed and conflicts are recorded too, and a task with any of those is not shown as completed.
+
+**What is not recorded.** Files changed by `run_terminal_command` or by MCP tools (the task carries a note saying so), autocomplete and next-edit suggestions you accept, and the language service's `Organize Imports` / `Add Missing Imports`.
+
+**Safety.** An edit is checked against the file as it is when it is applied. If you typed elsewhere in the file in the meantime, your typing is kept; if you typed where the edit goes, nothing is written and the agent is told why. While a file has an inline diff waiting, nothing else edits it.
+
+**Revert** works per operation or per task, shows the result first and asks. It removes only the lines the operation wrote: later edits of yours stay. Where those lines were changed since, that operation is left alone and listed; the others are still reverted, and the task shows as partly reverted. A file created by the AI is only deleted if its content is still what the AI wrote; a deleted file is only restored if nothing is there now. A revert is itself recorded. Renames made in the editor are followed; renames made outside VS Code are not.
+
+**Storage.** `~/.continue/task-history`, on this machine only: changed lines with a little context, not copies of your files (a file the AI created or deleted is all changed lines, so its content is kept in order to check or restore it). Files that look like secrets (`.env`, keys) are listed without their content and cannot be reverted. Changes over about 400,000 characters are listed without content. `continue.taskHistory.maxTasks` (200) and `continue.taskHistory.maxDays` (30) bound it, as does a 50 MB cap. `Continue: Clear Task History` removes this workspace's tasks.
+
+**Limits.** A change to several files is one `WorkspaceEdit`, but VS Code does not guarantee that file creations and deletions roll back together with it: if something fails part way, what was written is put back, and any file that could not be is named. If you use Ctrl+Z on an AI change, reverting it later reports a conflict instead of doing anything. This is not a replacement for Git.
+
 ## Edit performance
 
 - The line diff trims the unchanged start and end of the file first and diffs only the changed region.
@@ -238,7 +296,8 @@ What changed because of what was found (see also the notes in the code):
 - **The Continue Console** (bottom panel) keeps prompts and completions in memory only, for the last 50 interactions, and only when `continue.enableConsole` is on (default off).
 - **Saved sessions** (`~/.continue/sessions`) contain the conversation, as before. That is the chat history feature, not a log.
 - The performance trace above is memory-only and never contains content.
-- This fork contains no code that sends telemetry anywhere (the `allowAnonymousTelemetry` flag from upstream's config is only a setting here).
+- This fork contains no code that sends telemetry anywhere (the `allowAnonymousTelemetry` flag from upstream's config is accepted and ignored).
+- Every request that can leave the machine, what triggers it and what it carries: [NETWORK.md](NETWORK.md).
 
 ## Slow-loading local models
 

@@ -1,6 +1,10 @@
 import { createAsyncThunk } from "@reduxjs/toolkit";
 import { ApplyState, ApplyToFilePayload } from "core";
-import { EDIT_MODE_STREAM_ID } from "core/edit/constants";
+import {
+  APPLY_CONFLICT,
+  APPLY_DECLINED,
+  EDIT_MODE_STREAM_ID,
+} from "core/edit/constants";
 import { foldRuntime } from "../../util/agentRuntime";
 import {
   captureBaseline,
@@ -15,6 +19,7 @@ import {
 import { updateEditStateApplyState } from "../slices/editState";
 import {
   acceptToolCall,
+  cancelToolCall,
   errorToolCall,
   updateApplyState,
   updateToolCallOutput,
@@ -26,7 +31,9 @@ import {
 } from "../../util/clientTools/multiFileApply";
 import { ThunkApiType } from "../store";
 import { findToolCallById, logToolUsage } from "../util";
+import { taskRefOfToolCall } from "../../util/taskRef";
 import { exitEdit } from "./edit";
+import { perf } from "core/util/perfTrace";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
 
 export const handleApplyStateUpdate = createAsyncThunk<
@@ -55,6 +62,17 @@ export const handleApplyStateUpdate = createAsyncThunk<
 
       // Handle apply status updates - use toolCallId from event payload
       if (applyState.toolCallId) {
+        if (applyState.status === "done") {
+          perf.editReady(getState().session.id, applyState.toolCallId);
+        }
+        // every block of the diff was rejected in the editor: the same as rejecting it here
+        if (
+          applyState.status === "closed" &&
+          applyState.outcome === "rejected"
+        ) {
+          dispatch(cancelToolCall({ toolCallId: applyState.toolCallId }));
+        }
+
         const toolCallState = findToolCallById(
           getState().session.history,
           applyState.toolCallId,
@@ -131,6 +149,17 @@ export const handleApplyStateUpdate = createAsyncThunk<
             if (accepted) {
               if (toolCallState.status !== "errored") {
                 // Context refresh: what this edit changed and what may now be outdated
+                const partialNote =
+                  applyState.outcome === "partial"
+                    ? [
+                        {
+                          name: "Partly Applied",
+                          content: `The user accepted only some of the proposed changes to ${applyState.filepath}; the others were rejected. Read the file again before editing it, and do not reapply the rejected changes unless asked.`,
+                          description: "Some changes were rejected",
+                          hidden: false,
+                        },
+                      ]
+                    : [];
                 const refreshNote = await refreshAfterAccept({
                   ide: extra.ideMessenger.ide,
                   ideMessenger: extra.ideMessenger,
@@ -165,6 +194,7 @@ export const handleApplyStateUpdate = createAsyncThunk<
                           content: `Along with your edits, the editor applied the following auto-formatting:\n\n${applyState.autoFormattingDiff}\n\n(Note: Pay close attention to changes such as single quotes being converted to double quotes, semicolons being removed or added, long lines being broken into multiple lines, adjusting indentation style, adding/removing trailing commas, etc. This will help you ensure future SEARCH/REPLACE operations to this file are accurate.)`,
                           hidden: false,
                         },
+                        ...partialNote,
                         ...(refreshNote ? [refreshNote] : []),
                       ],
                     }),
@@ -183,6 +213,7 @@ export const handleApplyStateUpdate = createAsyncThunk<
                           description: "",
                           hidden: true,
                         },
+                        ...partialNote,
                         ...(refreshNote ? [refreshNote] : []),
                       ],
                     }),
@@ -190,19 +221,24 @@ export const handleApplyStateUpdate = createAsyncThunk<
                 }
               } else {
                 discardRefresh(applyState.toolCallId, applyState.streamId);
-                dispatch(
-                  updateToolCallOutput({
-                    toolCallId: applyState.toolCallId,
-                    contextItems: [
-                      {
-                        name: "Edit Failed",
-                        content: `Failed to edit ${applyState.filepath}. To continue working with the file, read it again to see the most up-to-date contents`,
-                        description: "",
-                        hidden: true,
-                      },
-                    ],
-                  }),
-                );
+                // keep the more precise reason recorded when the apply was refused
+                if (
+                  !toolCallState.output?.some((o) => o.name === "Apply Error")
+                ) {
+                  dispatch(
+                    updateToolCallOutput({
+                      toolCallId: applyState.toolCallId,
+                      contextItems: [
+                        {
+                          name: "Edit Failed",
+                          content: `Failed to edit ${applyState.filepath}. To continue working with the file, read it again to see the most up-to-date contents`,
+                          description: "",
+                          hidden: true,
+                        },
+                      ],
+                    }),
+                  );
+                }
               }
 
               void dispatch(
@@ -236,10 +272,26 @@ export const applyForEditTool = createAsyncThunk<
   await captureBaseline(extra.ideMessenger.ide, streamId, payload.filepath);
 
   let didError = false;
+  let declined = false;
+  let conflict: string | undefined;
+  const session = getState()?.session;
   try {
-    const response = await extra.ideMessenger.request("applyToFile", payload);
+    const response = await extra.ideMessenger.request("applyToFile", {
+      ...payload,
+      task: session
+        ? taskRefOfToolCall(session.id, session.history, toolCallId)
+        : undefined,
+      tool: session
+        ? selectToolCallById(getState(), toolCallId)?.toolCall.function.name
+        : undefined,
+    });
     if (response.status === "error") {
       didError = true;
+      declined = !!response.error?.includes(APPLY_DECLINED);
+      const at = response.error?.indexOf(APPLY_CONFLICT) ?? -1;
+      if (at >= 0) {
+        conflict = response.error!.slice(at + APPLY_CONFLICT.length).trim();
+      }
     }
   } catch (e) {
     didError = true;
@@ -255,6 +307,18 @@ export const applyForEditTool = createAsyncThunk<
       applyState.status !== "closed" &&
       toolCallState.status === "calling"
     ) {
+      if (declined) {
+        // the user said no: the same as rejecting a diff
+        dispatch(cancelToolCall({ toolCallId }));
+        void dispatch(
+          handleApplyStateUpdate({
+            status: "closed",
+            streamId: applyState.streamId,
+            toolCallId,
+          }),
+        );
+        return;
+      }
       dispatch(
         errorToolCall({
           toolCallId,
@@ -268,7 +332,9 @@ export const applyForEditTool = createAsyncThunk<
               icon: "problems",
               name: "Apply Error",
               description: "Failed to apply changes",
-              content: `Error editing file: failed to apply changes to file.\n\nPlease try again with correct args or notify the user and request further instructions.`,
+              content: conflict
+                ? `The edit was not applied: ${conflict}\n\nNothing was changed. Read the current file and propose the edit again if it is still needed.`
+                : `Error editing file: failed to apply changes to file.\n\nPlease try again with correct args or notify the user and request further instructions.`,
               hidden: false,
             },
           ],

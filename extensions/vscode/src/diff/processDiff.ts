@@ -6,7 +6,7 @@ import { ContinueGUIWebviewViewProvider } from "../ContinueGUIWebviewViewProvide
 import { editOutcomeTracker } from "../extension/EditOutcomeTracker";
 import { VsCodeIde } from "../VsCodeIde";
 
-import { VerticalDiffManager } from "./vertical/manager";
+import { recordReview, VerticalDiffManager } from "./vertical/manager";
 
 export async function processDiff(
   action: "accept" | "reject",
@@ -37,12 +37,19 @@ export async function processDiff(
     streamId = verticalDiffManager.getStreamIdForFile(newOrCurrentUri);
   }
 
-  // Clear vertical diffs depending on action
-  verticalDiffManager.clearForfileUri(newOrCurrentUri, action === "accept");
   if (action === "reject") {
     // this is so that IDE reject diff command can also cancel apply
     core.invoke("cancelApply", undefined);
   }
+  const handler = verticalDiffManager.getHandlerForFile(newOrCurrentUri);
+  // Clear vertical diffs depending on action; the history entry is written after saving
+  const review = await verticalDiffManager.clearForfileUri(
+    newOrCurrentUri,
+    action === "accept",
+    { record: false },
+  );
+  // "partial" when some blocks were decided the other way before
+  const handlerOutcome = handler?.outcome;
 
   if (streamId) {
     // Capture file content before save to detect autoformatting
@@ -60,6 +67,7 @@ export async function processDiff(
 
     // Capture file content after save to detect autoformatting
     const postSaveContent = await ide.readFile(newOrCurrentUri);
+    if (review) recordReview(review, postSaveContent);
 
     // Detect autoformatting by comparing normalized content
     let autoFormattingDiff: string | undefined;
@@ -90,10 +98,12 @@ export async function processDiff(
       status: "closed",
       numDiffs: 0,
       toolCallId,
+      outcome: handlerOutcome,
       autoFormattingDiff, // Include autoformatting diff
     });
   } else {
     // Save the file even if no streamId
     await ide.saveFile(newOrCurrentUri);
+    if (review) recordReview(review);
   }
 }

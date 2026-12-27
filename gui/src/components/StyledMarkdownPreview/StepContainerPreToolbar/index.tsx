@@ -1,3 +1,4 @@
+import { shallowEqual } from "react-redux";
 import { ChevronDownIcon } from "@heroicons/react/24/outline";
 import { inferResolvedUriFromRelativePath } from "core/util/ideUtils";
 import { renderContextItems } from "core/util/messageContent";
@@ -7,6 +8,7 @@ import { useIdeMessengerRequest } from "../../../hooks/useIdeMessengerRequest";
 import { useWebviewListener } from "../../../hooks/useWebviewListener";
 import { getStatusIcon } from "../../../pages/gui/ToolCallDiv/utils";
 import { useAppSelector } from "../../../redux/hooks";
+import { taskRefAt } from "../../../util/taskRef";
 import { selectToolCallById } from "../../../redux/selectors/selectToolCalls";
 import {
   selectApplyStateByStreamId,
@@ -20,6 +22,7 @@ import { ApplyActions } from "./ApplyActions";
 import { CollapsibleContainer } from "./CollapsibleContainer";
 import { CopyButton } from "./CopyButton";
 import { CreateFileButton } from "./CreateFileButton";
+import { ApplyDiffButton, EditActionButtons } from "./EditActionButtons";
 import { FileInfo } from "./FileInfo";
 import { InsertButton } from "./InsertButton";
 import { RunInTerminalButton } from "./RunInTerminalButton";
@@ -62,6 +65,12 @@ export function StepContainerPreToolbar({
   // Only the length is needed (isLastItem). Selecting the whole array re-rendered every code-block
   // toolbar on every streamed update.
   const historyLength = useAppSelector((state) => state.session.history.length);
+  // the request this code answers, so that applying it is recorded under that task
+  const task = useAppSelector(
+    (state) =>
+      taskRefAt(state.session.id, state.session.history, "chat", itemIndex),
+    shallowEqual,
+  );
   const [isExpanded, setIsExpanded] = useState(expanded ?? true);
 
   const [relativeFilepathUri, setRelativeFilepathUri] = useState<string | null>(
@@ -193,6 +202,7 @@ export function StepContainerPreToolbar({
 
     // applyToFile will create the file if it doesn't exist
     ideMessenger.post("applyToFile", {
+      task,
       streamId: codeBlockStreamId,
       filepath: fileUri,
       text: codeBlockContent,
@@ -203,7 +213,23 @@ export function StepContainerPreToolbar({
   }
 
   function onClickInsertAtCursor() {
-    ideMessenger.post("insertAtCursor", { text: codeBlockContent });
+    ideMessenger.post("insertAtCursor", { text: codeBlockContent, task });
+  }
+
+  const isDiffBlock = language === "diff" || language === "patch";
+
+  async function onClickApplyDiff() {
+    const filepath = relativeFilepath
+      ? await inferResolvedUriFromRelativePath(
+          relativeFilepath,
+          ideMessenger.ide,
+        )
+      : undefined;
+    ideMessenger.post("applyDiffBlock", {
+      text: codeBlockContent,
+      filepath,
+      task,
+    });
   }
 
   async function handleDiffAction(action: "accept" | "reject") {
@@ -274,6 +300,10 @@ export function StepContainerPreToolbar({
       return null;
     }
 
+    if (isDiffBlock) {
+      return <ApplyDiffButton onClick={onClickApplyDiff} />;
+    }
+
     if (fileExists || !relativeFilepath) {
       return (
         <ApplyActions
@@ -327,6 +357,28 @@ export function StepContainerPreToolbar({
           {!isGeneratingCodeBlock && (
             <div className="xs:flex hidden items-center gap-2.5">
               <InsertButton onInsert={onClickInsertAtCursor} />
+              {!isDiffBlock && (
+                <EditActionButtons
+                  onReplaceSelection={() =>
+                    ideMessenger.post("replaceSelection", {
+                      text: codeBlockContent,
+                      task,
+                    })
+                  }
+                  onSmartInsert={() =>
+                    ideMessenger.post("smartInsert", {
+                      text: codeBlockContent,
+                      task,
+                    })
+                  }
+                  onReplaceSymbol={() =>
+                    ideMessenger.post("replaceSymbolAtCursor", {
+                      text: codeBlockContent,
+                      task,
+                    })
+                  }
+                />
+              )}
               <CopyButton text={codeBlockContent} />
             </div>
           )}

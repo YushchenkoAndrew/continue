@@ -24,9 +24,11 @@ import {
   StatusBarStatus,
 } from "../autocomplete/statusBar";
 import { registerAllCommands } from "../commands";
+import { registerModelStatus } from "../modelStatus";
 import { ContinueConsoleWebviewViewProvider } from "../ContinueConsoleWebviewViewProvider";
 import { ContinueGUIWebviewViewProvider } from "../ContinueGUIWebviewViewProvider";
 import { VerticalDiffManager } from "../diff/vertical/manager";
+import { registerTaskHistory } from "../taskHistory/activate";
 import { registerAllCodeLensProviders } from "../lang-server/codeLens";
 import { registerAllPromptFilesCompletionProviders } from "../lang-server/promptFileCompletions";
 import EditDecorationManager from "../quickEdit/EditDecorationManager";
@@ -291,6 +293,7 @@ export class VsCodeExtension {
       this.ide,
     );
     resolveVerticalDiffManager?.(this.verticalDiffManager);
+    registerTaskHistory(context, this.verticalDiffManager);
 
     void this.configHandler.loadConfig().then(async ({ config }) => {
       const shouldUseFullFileDiff = await getUsingFullFileDiff();
@@ -306,6 +309,8 @@ export class VsCodeExtension {
       this.verticalDiffManager.refreshCodeLens =
         verticalDiffCodeLens.refresh.bind(verticalDiffCodeLens);
     });
+
+    context.subscriptions.push(registerModelStatus(this.configHandler));
 
     this.configHandler.onConfigUpdate(
       async ({ config: newConfig, configLoadInterrupted }) => {

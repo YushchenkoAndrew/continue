@@ -106,6 +106,7 @@ describe("multiEditImpl GUI specific", () => {
         streamId: "test-uuid",
         toolCallId: "id",
         text: "Hi world",
+        base: expect.any(String),
         filepath: "file:///dir/test/file.txt",
         isSearchAndReplace: true,
       });

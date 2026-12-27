@@ -112,7 +112,7 @@ export function forgetRuntime(sessionId: string) {
   stores.delete(sessionId);
 }
 
-function userTaskId(item: ChatHistoryItem, index: number): string {
+export function userTaskId(item: ChatHistoryItem, index: number): string {
   return (item.message as { id?: string }).id ?? String(index);
 }
 

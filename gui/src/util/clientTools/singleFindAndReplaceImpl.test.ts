@@ -202,6 +202,7 @@ describe("singleFindAndReplaceImpl", () => {
         streamId: "test-uuid",
         toolCallId: "tool-call-id",
         text: "Hi there\nThis is a test file\nGoodbye world",
+        base: expect.any(String),
         filepath: "/test/file.txt",
         isSearchAndReplace: true,
       });
@@ -246,6 +247,7 @@ describe("singleFindAndReplaceImpl", () => {
         streamId: "test-uuid",
         toolCallId: "tool-call-id",
         text: "Hello universe\nThis is a test file\nGoodbye universe",
+        base: expect.any(String),
         filepath: "/test/file.txt",
         isSearchAndReplace: true,
       });
@@ -268,6 +270,7 @@ describe("singleFindAndReplaceImpl", () => {
         streamId: "test-uuid",
         toolCallId: "tool-call-id",
         text: "world\nThis is a test file",
+        base: expect.any(String),
         filepath: "/test/file.txt",
         isSearchAndReplace: true,
       });
@@ -292,6 +295,7 @@ describe("singleFindAndReplaceImpl", () => {
         streamId: "test-uuid",
         toolCallId: "tool-call-id",
         text: 'const regex = /[a-z]+/g;\nconst text = "Hi $universe"',
+        base: expect.any(String),
         filepath: "/test/file.txt",
         isSearchAndReplace: true,
       });
@@ -316,6 +320,7 @@ describe("singleFindAndReplaceImpl", () => {
         streamId: "test-uuid",
         toolCallId: "tool-call-id",
         text: "function test() {\n    const value = 'new';\n    return value;\n}",
+        base: expect.any(String),
         filepath: "/test/file.txt",
         isSearchAndReplace: true,
       });

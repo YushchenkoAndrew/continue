@@ -939,6 +939,9 @@ export interface IDE {
 
   removeFile(path: string): Promise<void>;
 
+  /** Buffer-aware, atomic edits, where the editor has them (see edit/journal/idePort). */
+  getWorkspacePort?(): import("./edit/proposal/transaction").WorkspacePort;
+
   showVirtualFile(title: string, contents: string): Promise<void>;
 
   openFile(path: string): Promise<void>;
@@ -1113,6 +1116,8 @@ export type ContextProviderName =
   | "repo-map"
   | "url"
   | "commit"
+  | "git"
+  | "commits"
   | "web"
   | "discord"
   | "clipboard"
@@ -1202,6 +1207,8 @@ export interface ToolExtras {
   }) => void;
   config: ContinueConfig;
   codeBaseIndexer?: CodebaseIndexer;
+  /** who the changes made by this call belong to in the task history */
+  task?: import("./edit/journal/types").TaskRef;
 }
 
 export interface McpToolMeta {
@@ -1389,6 +1396,30 @@ export interface TabAutocompleteOptions {
   disableInFiles?: string[];
   useImports?: boolean;
   showWhateverWeHaveAtXMs?: number;
+  /**
+   * How much context a completion gathers besides the text around the cursor.
+   * "fast": only that text, the outline of the current file and recent edits; no other file is
+   *   read and no symbol lookup is started. "rich" (default, the previous behaviour): also
+   *   imported definitions, the enclosing scope's types and recently opened files, each within a
+   *   time budget.
+   */
+  contextProfile?: "fast" | "rich";
+  /**
+   * Which fill-in-the-middle format to use instead of the one guessed from the model name
+   * (see FIM_FORMATS in core/autocomplete/templating/AutocompleteTemplate.ts). `template`
+   * (a custom Handlebars template) takes precedence over this.
+   */
+  fimFormat?: string;
+  /**
+   * Send completions to llama.cpp's `/infill` endpoint (code before and after the cursor plus
+   * context files, laid out by the server with the model's FIM tokens) instead of building the
+   * prompt here. Off by default; falls back to the ordinary request if the server refuses.
+   */
+  useNativeInfill?: boolean;
+  /** Keep cached completions across restarts (default true). */
+  cachePersist?: boolean;
+  /** Minutes a cached completion may be used (default 30). */
+  cacheRetentionMinutes?: number;
   // true = enabled, false = disabled, number = enabled with priority
   experimental_includeClipboard: boolean | number;
   experimental_includeRecentlyVisitedRanges: boolean | number;
@@ -1560,6 +1591,28 @@ export type ApplyStateStatus =
   | "done" // All changes have been applied, awaiting user to accept/reject
   | "closed"; // All changes have been applied. Note that for new files, we immediately set the status to "closed"
 
+export interface ApplyTransactionPayload {
+  title: string;
+  files: {
+    filepath: string;
+    /** the text the new content was computed from; absent for a file to be created */
+    base?: string;
+    content: string;
+  }[];
+  /** the user's tool policy accepts edits without asking */
+  autoAccept?: boolean;
+  /** who the changes belong to in the task history */
+  task?: import("./edit/journal/types").TaskRef;
+  toolCallId?: string;
+  tool?: string;
+}
+
+export interface ApplyTransactionResponse {
+  status: "applied" | "declined" | "noop" | "failed";
+  /** why nothing (or not everything) was applied */
+  message?: string;
+}
+
 export interface ApplyState {
   streamId: string;
   status?: ApplyStateStatus;
@@ -1569,6 +1622,8 @@ export interface ApplyState {
   originalFileContent?: string;
   toolCallId?: string;
   autoFormattingDiff?: string;
+  /** how an inline diff was decided, once it is closed */
+  outcome?: "applied" | "rejected" | "partial";
 }
 
 export type StreamDiffLinesType = "edit" | "apply";
@@ -1617,6 +1672,10 @@ export interface ApplyToFilePayload {
   text: string;
   toolCallId?: string;
   isSearchAndReplace?: boolean;
+  /** the text `text` was computed from, so that later typing is not overwritten */
+  base?: string;
+  task?: import("./edit/journal/types").TaskRef;
+  tool?: string;
 }
 
 export interface RangeInFileWithContents {

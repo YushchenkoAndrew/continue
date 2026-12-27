@@ -40,6 +40,17 @@ import { grepSearchTool } from "core/tools/definitions";
 import { resolveEditorContent } from "../../components/mainInput/TipTapEditor/utils/resolveEditorContent";
 import { RootState } from "../store";
 
+/**
+ * The symbol update started for the context items is not awaited, so where its "fulfilled" action
+ * lands among the others depends on timing. It is checked for, but not for its position.
+ */
+const SYMBOLS_DONE = "symbols/updateFromContextItems/fulfilled";
+function inOrder(actions: any[]): any[] {
+  const type = (a: any) => (typeof a === "string" ? a : a.type);
+  expect(actions.map(type)).toContain(SYMBOLS_DONE);
+  return actions.filter((a) => type(a) !== SYMBOLS_DONE);
+}
+
 const mockGetBaseSystemMessage = vi.mocked(getBaseSystemMessage);
 
 const mockResolveEditorContent = vi.mocked(resolveEditorContent);
@@ -151,7 +162,7 @@ describe("streamResponseThunk", () => {
     // Verify exact sequence of dispatched actions with payloads
     const dispatchedActions = mockStore.getActions();
 
-    expect(dispatchedActions).toEqual([
+    expect(inOrder(dispatchedActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: expect.objectContaining({
@@ -232,12 +243,18 @@ describe("streamResponseThunk", () => {
         payload: 0.8,
       },
       {
-        type: "symbols/updateFromContextItems/fulfilled",
+        type: "chat/autoCompact/pending",
         meta: expect.objectContaining({
-          arg: [],
-          requestStatus: "fulfilled",
+          requestStatus: "pending",
         }),
         payload: undefined,
+      },
+      {
+        type: "chat/autoCompact/fulfilled",
+        meta: expect.objectContaining({
+          requestStatus: "fulfilled",
+        }),
+        payload: false,
       },
       {
         type: "session/streamUpdate",
@@ -588,7 +605,7 @@ describe("streamResponseThunk", () => {
 
     // Verify exact action sequence
     const actionTypes = dispatchedActions.map((action: any) => action.type);
-    expect(actionTypes).toEqual([
+    expect(inOrder(actionTypes)).toEqual([
       "chat/streamResponse/pending",
       "chat/streamWrapper/pending",
       "session/submitEditorAndInitAtIndex",
@@ -601,7 +618,8 @@ describe("streamResponseThunk", () => {
       "session/setInlineErrorMessage",
       "session/setIsPruned",
       "session/setContextPercentage",
-      "symbols/updateFromContextItems/fulfilled",
+      "chat/autoCompact/pending",
+      "chat/autoCompact/fulfilled",
       "session/streamUpdate",
       "session/streamUpdate",
       "session/addPromptCompletionPair",
@@ -620,19 +638,12 @@ describe("streamResponseThunk", () => {
       "session/setInlineErrorMessage",
       "session/setIsPruned",
       "session/setContextPercentage",
+      "chat/autoCompact/pending",
+      "chat/autoCompact/fulfilled",
       "session/streamUpdate",
       "session/addPromptCompletionPair",
       "session/setInactive",
       "chat/streamNormalInput/fulfilled",
-      "session/saveCurrent/pending",
-      "session/update/pending",
-      "session/updateSessionMetadata",
-      "session/refreshMetadata/pending",
-      "session/setIsSessionMetadataLoading",
-      "session/setAllSessionMetadata",
-      "session/refreshMetadata/fulfilled",
-      "session/update/fulfilled",
-      "session/saveCurrent/fulfilled",
       "chat/streamWrapper/fulfilled",
       "chat/streamAfterToolCall/fulfilled",
       "chat/callTool/fulfilled",
@@ -750,6 +761,7 @@ describe("streamResponseThunk", () => {
           arguments: JSON.stringify({ query: "test function" }),
         },
       },
+      task: expect.objectContaining({ source: "agent" }),
     });
 
     // Verify that multiple compilation calls were made (due to tool call continuation)
@@ -942,7 +954,7 @@ describe("streamResponseThunk", () => {
 
     // Verify exact action sequence - should start but then be aborted
     const dispatchedActions = mockStoreWithAbort.getActions();
-    expect(dispatchedActions).toEqual([
+    expect(inOrder(dispatchedActions)).toEqual([
       {
         type: "chat/streamResponse/pending",
         meta: {
@@ -1033,13 +1045,18 @@ describe("streamResponseThunk", () => {
         payload: 0.8,
       },
       {
-        type: "symbols/updateFromContextItems/fulfilled",
-        meta: {
-          arg: [],
-          requestId: expect.any(String),
-          requestStatus: "fulfilled",
-        },
+        type: "chat/autoCompact/pending",
+        meta: expect.objectContaining({
+          requestStatus: "pending",
+        }),
         payload: undefined,
+      },
+      {
+        type: "chat/autoCompact/fulfilled",
+        meta: expect.objectContaining({
+          requestStatus: "fulfilled",
+        }),
+        payload: false,
       },
       {
         type: "session/streamUpdate",

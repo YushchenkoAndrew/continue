@@ -2,11 +2,20 @@ import { parseMarkdownRule } from "@continuedev/config-yaml";
 import { jest } from "@jest/globals";
 import { createRuleBlockImpl } from "./createRuleBlock";
 
+// an in-memory disk: the write is checked by reading the file back
+const files = new Map<string, string>();
+
 const mockIde = {
   getWorkspaceDirs: jest.fn<() => Promise<string[]>>().mockResolvedValue(["/"]),
   writeFile: jest
     .fn<(path: string, content: string) => Promise<void>>()
-    .mockResolvedValue(undefined),
+    .mockImplementation(async (path, content) => void files.set(path, content)),
+  fileExists: jest
+    .fn<(path: string) => Promise<boolean>>()
+    .mockImplementation(async (path) => files.has(path)),
+  readFile: jest
+    .fn<(path: string) => Promise<string>>()
+    .mockImplementation(async (path) => files.get(path) ?? ""),
   openFile: jest
     .fn<(path: string) => Promise<void>>()
     .mockResolvedValue(undefined),
@@ -18,6 +27,7 @@ const mockExtras = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  files.clear();
 });
 
 test("createRuleBlockImpl should create a rule with glob pattern", async () => {

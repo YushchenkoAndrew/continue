@@ -25,6 +25,7 @@ async function applyLineEdit(
       streamId: uuid(),
       toolCallId,
       text,
+      base: current,
       filepath: fileUri,
       isSearchAndReplace: true,
     }),

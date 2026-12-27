@@ -1,6 +1,9 @@
 import { ConfigHandler } from "core/config/ConfigHandler";
+import { APPLY_CONFLICT, APPLY_DECLINED } from "core/edit/constants";
+import { rebaseEdit } from "core/edit/journal/rebase";
 import { applyCodeBlock } from "core/edit/lazy/applyCodeBlock";
 import { getUriPathBasename } from "core/util/uri";
+import * as URI from "uri-js";
 import * as vscode from "vscode";
 
 import { ApplyToFilePayload } from "core";
@@ -12,6 +15,8 @@ import { pruneLinesFromBottom, pruneLinesFromTop } from "core/llm/countTokens";
 import { StageTimer } from "core/util/stageTimer";
 import { getMarkdownLanguageTagForFile } from "core/util";
 import { VerticalDiffManager } from "../diff/vertical/manager";
+import { getEditEngine } from "../editEngine/EditEngineService";
+import { recordChange, currentChange, withTask } from "../taskHistory/context";
 import { VsCodeIde } from "../VsCodeIde";
 import { VsCodeWebviewProtocol } from "../webviewProtocol";
 
@@ -26,14 +31,27 @@ export class ApplyManager {
     private readonly configHandler: ConfigHandler,
   ) {}
 
-  async applyToFile({
+  async applyToFile(payload: ApplyToFilePayload) {
+    return withTask(
+      payload.task,
+      { toolCallId: payload.toolCallId, tool: payload.tool },
+      () => this.apply(payload),
+    );
+  }
+
+  private async apply({
     streamId,
     filepath,
     text,
     toolCallId,
     isSearchAndReplace,
+    base,
   }: ApplyToFilePayload) {
     const timer = new StageTimer("applyToFile");
+    if (filepath && !(await this.ide.fileExists(filepath))) {
+      await this.createAfterReview(streamId, filepath, text, toolCallId);
+      return;
+    }
     if (filepath) {
       await this.ensureFileOpen(filepath);
     }
@@ -45,8 +63,54 @@ export class ApplyManager {
       return;
     }
 
+    const fileUri = activeTextEditor.document.uri.toString();
+    // the diff is drawn in the active editor: make sure that is the file we were asked for
+    if (filepath && !URI.equal(fileUri, filepath)) {
+      throw new Error(
+        `${APPLY_CONFLICT} another file became active while this one was being opened. Nothing was changed; send the edit again.`,
+      );
+    }
+
+    // A diff still open in this file is replaced only by a newer request for the same change.
+    const pending = this.verticalDiffManager.pendingReview(fileUri);
+    if (pending) {
+      if (
+        pending.streaming ||
+        (pending.toolCallId && pending.toolCallId !== toolCallId)
+      ) {
+        throw new Error(
+          `${APPLY_CONFLICT} this file has a change that is still being written or waits to be accepted or rejected. Nothing was changed.`,
+        );
+      }
+      await this.verticalDiffManager.clearForfileUri(fileUri, false);
+    }
+
     // Capture the original file content before applying changes
     const originalFileContent = activeTextEditor.document.getText();
+
+    // A tool computed `text` from `base`. Typing since then must survive.
+    let content = text;
+    if (isSearchAndReplace && base !== undefined) {
+      const rebased = rebaseEdit(base, text, originalFileContent);
+      if (!rebased.ok) {
+        recordChange(currentChange("Edit file"), {
+          type: "modify",
+          uri: fileUri,
+          status: "conflicted",
+          before: base,
+          after: text,
+          note: rebased.reason,
+        });
+        throw new Error(
+          `${APPLY_CONFLICT} ${
+            rebased.reason === "read-truncated"
+              ? "the file is too large to have been read whole, and the edit reaches the part that was cut off."
+              : `the file was changed after it was read, where this edit goes (${rebased.reason}).`
+          } Nothing was changed. Read the file again and send the edit again if it is still needed.`,
+        );
+      }
+      content = rebased.content;
+    }
 
     // `fileContent` is not sent here: the final document text arrives with the "done" update, and
     // re-sending the whole new file for large files costs a full serialization each way.
@@ -66,7 +130,7 @@ export class ApplyManager {
       if (isSearchAndReplace) {
         await this.verticalDiffManager.instantApplyDiff(
           originalFileContent,
-          text,
+          content,
           streamId,
           toolCallId,
         );
@@ -90,12 +154,37 @@ export class ApplyManager {
     timer.end(`${originalFileContent.length} chars`);
   }
 
-  private async ensureFileOpen(filepath: string): Promise<void> {
-    const fileExists = await this.ide.fileExists(filepath);
-    if (!fileExists) {
-      await this.ide.writeFile(filepath, "");
+  /** A file that does not exist yet is shown in full and written only after "Apply". */
+  private async createAfterReview(
+    streamId: string,
+    filepath: string,
+    text: string,
+    toolCallId?: string,
+  ) {
+    const result = await getEditEngine(this.ide).applyOperations(
+      [{ type: "create", uri: filepath, content: text }],
+      "Create file",
+    );
+    if (result.status === "applied") {
       await this.ide.openFile(filepath);
+    } else if (result.status !== "cancelled") {
+      throw new Error(`The file was not created (${result.status}).`);
+    } else if (toolCallId) {
+      // the webview treats this as a rejected edit, not as a failed one
+      throw new Error(APPLY_DECLINED);
     }
+    await this.webviewProtocol.request("updateApplyState", {
+      streamId,
+      status: "closed",
+      numDiffs: 0,
+      filepath,
+      originalFileContent: "",
+      fileContent: result.status === "applied" ? text : "",
+      toolCallId,
+    });
+  }
+
+  private async ensureFileOpen(filepath: string): Promise<void> {
     await this.ide.openFile(filepath);
   }
 
@@ -109,9 +198,24 @@ export class ApplyManager {
     streamId: string,
     toolCallId?: string,
   ) {
-    await editor.edit((builder) =>
-      builder.insert(new vscode.Position(0, 0), text),
+    // an empty file has nothing to review, but the change is still checked and recorded
+    const result = await getEditEngine(this.ide).applyOperations(
+      [
+        {
+          type: "modify",
+          uri: editor.document.uri.toString(),
+          base: editor.document.getText(),
+          changes: [{ start: 0, end: 0, replacement: text }],
+        },
+      ],
+      "Write empty file",
+      { confirm: false },
     );
+    if (result.status !== "applied") {
+      throw new Error(
+        `${APPLY_CONFLICT} the empty file could not be written (${result.status}).`,
+      );
+    }
 
     await this.webviewProtocol.request("updateApplyState", {
       streamId,

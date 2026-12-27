@@ -6,6 +6,7 @@ import { EXTENSION_NAME } from "core/util/constants";
 import { DEFAULT_IGNORES, defaultIgnoresGlob } from "core/indexing/ignore";
 import * as URI from "uri-js";
 import * as vscode from "vscode";
+import { VsCodeWorkspacePort } from "./editEngine/vscodePort";
 
 import {
   executeGotoProvider,
@@ -248,13 +249,9 @@ class VsCodeIde implements IDE {
     return this.ideUtils.getRepo(vscode.Uri.parse(dir));
   }
 
+  /** This build has no telemetry; the method remains because the IDE protocol has it. */
   async isTelemetryEnabled(): Promise<boolean> {
-    const globalEnabled = vscode.env.isTelemetryEnabled;
-    const continueEnabled: boolean =
-      (await vscode.workspace
-        .getConfiguration(EXTENSION_NAME)
-        .get("telemetryEnabled")) ?? true;
-    return globalEnabled && continueEnabled;
+    return false;
   }
 
   isWorkspaceRemote(): Promise<boolean> {
@@ -360,6 +357,10 @@ class VsCodeIde implements IDE {
     }
     terminal.show();
     terminal.sendText(command, false);
+  }
+
+  getWorkspacePort() {
+    return new VsCodeWorkspacePort();
   }
 
   async saveFile(fileUri: string): Promise<void> {

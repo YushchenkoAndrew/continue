@@ -1,3 +1,7 @@
+import { describeTransaction } from "../editEngine/describe";
+import { getEditEngine } from "../editEngine/EditEngineService";
+import { withTask } from "../taskHistory/context";
+import { TaskHistoryHandlers } from "../taskHistory/handlers";
 import { ConfigHandler } from "core/config/ConfigHandler";
 import { DataLogger } from "core/data/log";
 import { EDIT_MODE_STREAM_ID } from "core/edit/constants";
@@ -15,6 +19,8 @@ import {
   WEBVIEW_TO_CORE_PASS_THROUGH,
 } from "core/protocol/passThrough";
 import { stripImages } from "core/util/messageContent";
+import { lineChanges } from "core/edit/journal/hunks";
+import { rebaseEdit } from "core/edit/journal/rebase";
 import * as vscode from "vscode";
 
 import { ApplyManager } from "../apply";
@@ -144,52 +150,82 @@ export class VsCodeMessenger {
       await applyManager.applyToFile(data);
     });
 
+    this.onWebview("applyTransaction", async ({ data }) => {
+      for (const f of data.files) {
+        if (f.base === undefined) continue;
+        const document = await vscode.workspace.openTextDocument(
+          vscode.Uri.parse(f.filepath),
+        );
+        const check = rebaseEdit(f.base, f.content, document.getText());
+        if (!check.ok && check.reason === "read-truncated") {
+          return {
+            status: "failed" as const,
+            message: `Nothing was changed: ${f.filepath} is too large to have been read whole, and the edit reaches the part that was cut off.`,
+          };
+        }
+      }
+      const result = await withTask(
+        data.task,
+        { toolCallId: data.toolCallId, tool: data.tool },
+        () =>
+          getEditEngine(this.ide).applyOperations(
+            data.files.map((f) =>
+              f.base === undefined
+                ? { type: "create", uri: f.filepath, content: f.content }
+                : {
+                    type: "modify",
+                    uri: f.filepath,
+                    base: f.base,
+                    changes: lineChanges(f.base, f.content),
+                  },
+            ),
+            data.title,
+            { confirm: data.autoAccept ? false : undefined },
+          ),
+      );
+      return describeTransaction(result);
+    });
+
+    const tasks = new TaskHistoryHandlers(this.ide, context);
+    this.onWebview("taskHistory/list", (msg) => tasks.list(msg.data));
+    this.onWebview("taskHistory/get", (msg) => tasks.get(msg.data));
+    this.onWebview("taskHistory/openDiff", (msg) => tasks.openDiff(msg.data));
+    this.onWebview("taskHistory/openFile", (msg) => tasks.openFile(msg.data));
+    this.onWebview("taskHistory/revert", (msg) => tasks.revert(msg.data));
+    this.onWebview("taskHistory/clear", (msg) => tasks.clear(msg.data));
+    this.onWebview("taskHistory/finish", (msg) => tasks.finish(msg.data));
+
     this.onWebview("showTutorial", async (msg) => {
       await showTutorial(this.ide);
     });
 
-    this.onWebview(
-      "overwriteFile",
-      async ({ data: { prevFileContent, filepath } }) => {
-        if (prevFileContent === null) {
-          // TODO: Delete the file
-          return;
-        }
-
-        await this.ide.openFile(filepath);
-
-        // Get active text editor
-        const editor = vscode.window.activeTextEditor;
-
-        if (!editor) {
-          vscode.window.showErrorMessage("No active editor to apply edits to");
-          return;
-        }
-
-        editor.edit((builder) =>
-          builder.replace(
-            new vscode.Range(
-              editor.document.positionAt(0),
-              editor.document.positionAt(editor.document.getText().length),
-            ),
-            prevFileContent,
-          ),
-        );
-      },
-    );
-
+    // Chat code-block actions. All of them go through the edit engine: indentation and line
+    // endings are matched to the file, the result is previewed, and a change to the target
+    // while the preview is open is detected instead of overwritten.
     this.onWebview("insertAtCursor", async (msg) => {
-      const editor = vscode.window.activeTextEditor;
-      if (editor === undefined || !editor.selection) {
-        return;
-      }
-
-      editor.edit((editBuilder) => {
-        editBuilder.replace(
-          new vscode.Range(editor.selection.start, editor.selection.end),
-          msg.data.text,
-        );
-      });
+      await withTask(msg.data.task, { tool: "insertAtCursor" }, () =>
+        getEditEngine(this.ide).insertAtCursor(msg.data.text),
+      );
+    });
+    this.onWebview("replaceSelection", async (msg) => {
+      await withTask(msg.data.task, { tool: "replaceSelection" }, () =>
+        getEditEngine(this.ide).replaceSelection(msg.data.text),
+      );
+    });
+    this.onWebview("smartInsert", async (msg) => {
+      await withTask(msg.data.task, { tool: "smartInsert" }, () =>
+        getEditEngine(this.ide).smartInsert(msg.data.text),
+      );
+    });
+    this.onWebview("replaceSymbolAtCursor", async (msg) => {
+      await withTask(msg.data.task, { tool: "replaceSymbolAtCursor" }, () =>
+        getEditEngine(this.ide).replaceSymbolAtCursor(msg.data.text),
+      );
+    });
+    this.onWebview("applyDiffBlock", async (msg) => {
+      await withTask(msg.data.task, { tool: "applyDiffBlock" }, () =>
+        getEditEngine(this.ide).applyDiff(msg.data.text, msg.data.filepath),
+      );
     });
     this.onWebview("edit/addCurrentSelection", async (msg) => {
       const verticalDiffManager = await this.verticalDiffManagerPromise;
@@ -219,17 +255,26 @@ export class VsCodeMessenger {
         throw new Error("No Edit or Chat model selected");
       }
 
-      const fileAfterEdit = await verticalDiffManager.streamEdit({
-        input: stripImages(prompt),
-        llm: model,
-        streamId: EDIT_MODE_STREAM_ID,
-        range: new vscode.Range(
-          new vscode.Position(start.line, start.character),
-          new vscode.Position(end.line, end.character),
-        ),
-        rulesToInclude: config.rules,
-        isApply: false,
-      });
+      const fileAfterEdit = await withTask(
+        {
+          id: `edit-mode:${Date.now().toString(36)}`,
+          description: `Edit: ${stripImages(prompt)}`,
+          source: "edit-mode",
+        },
+        {},
+        () =>
+          verticalDiffManager.streamEdit({
+            input: stripImages(prompt),
+            llm: model,
+            streamId: EDIT_MODE_STREAM_ID,
+            range: new vscode.Range(
+              new vscode.Position(start.line, start.character),
+              new vscode.Position(end.line, end.character),
+            ),
+            rulesToInclude: config.rules,
+            isApply: false,
+          }),
+      );
 
       // Log dev data
       await DataLogger.getInstance().logDevData({

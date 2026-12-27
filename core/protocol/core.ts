@@ -50,6 +50,7 @@ import { ConfigHandler } from "../config/ConfigHandler";
 import { ProcessedItem } from "../nextEdit/NextEditPrefetchQueue";
 import { NextEditOutcome } from "../nextEdit/types";
 import { ContinueErrorReason } from "../util/errors";
+import type { TaskRef } from "../edit/journal/types";
 
 export enum OnboardingModes {
   API_KEY = "API Key",
@@ -319,12 +320,14 @@ export type ToCoreFromIdeOrWebviewProtocol = {
 
   "auth/getAuthUrl": [{ useOnboarding: boolean }, { url: string }];
   "tools/call": [
-    { toolCall: ToolCall },
+    { toolCall: ToolCall; task?: TaskRef },
     {
       contextItems: ContextItem[];
       errorMessage?: string;
       errorReason?: ContinueErrorReason;
       mcpUiState?: McpUiState;
+      /** Time the tool took in core (diagnostics only) */
+      durationMs?: number;
     },
   ];
   "tools/evaluatePolicy": [

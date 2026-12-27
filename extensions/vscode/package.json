@@ -86,27 +86,47 @@
     "configuration": {
       "title": "Continue",
       "properties": {
-        "continue.telemetryEnabled": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Continue collects anonymous usage data, cleaned of PII, to help us improve the product for our users. Read more  at [continue.dev › Telemetry](https://docs.continue.dev/telemetry).",
-          "markdownDeprecationMessage": "This setting is deprecated and will be removed in a later version. Please use the _Telemetry > Allow Anonymous Telemetry_ setting in the extension's User Settings page.",
-          "deprecationMessage": "Please use the _Telemetry > Allow Anonymous Telemetry_ setting in the extension's User Settings page."
-        },
         "continue.showInlineTip": {
           "type": "boolean",
           "default": true,
           "description": "Show inline suggestion to use the Continue keyboard shortcuts (e.g. \"Cmd/Ctrl L to select code, Cmd/Ctrl I to edit\")."
         },
-        "continue.disableQuickFix": {
-          "type": "boolean",
-          "default": false,
-          "description": "Disable the quick fix feature."
-        },
         "continue.enableQuickActions": {
           "type": "boolean",
           "default": false,
           "markdownDescription": "Enable the experimental Quick Actions feature. Read our walkthrough to learn about configuration and how to share feedback: [continue.dev › Walkthrough: Quick Actions (experimental)](https://docs.continue.dev/customize/deep-dives/vscode-actions#quick-actions)"
+        },
+        "continue.editEngine.preview": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a diff and ask before Insert, Replace and Apply Diff from the chat or the command palette change a file. The file is not touched until you confirm."
+        },
+        "continue.taskHistory.maxTasks": {
+          "type": "integer",
+          "default": 200,
+          "minimum": 1,
+          "markdownDescription": "How many AI tasks the task history keeps. The oldest are removed first."
+        },
+        "continue.taskHistory.maxDays": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 1,
+          "markdownDescription": "Tasks older than this many days are removed from the task history."
+        },
+        "continue.editEngine.checkDiagnostics": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After an edit made by Continue, warn when it introduced new errors, and offer to revert it."
+        },
+        "continue.editEngine.formatAfterApply": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Format only the lines written by Continue's Insert/Replace with the language's formatter. This is a second undo step."
+        },
+        "continue.editEngine.organizeImportsAfterApply": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Run the language service's Organize Imports after an edit made by Continue."
         },
         "continue.enableTabAutocomplete": {
           "type": "boolean",
@@ -132,21 +152,6 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Enable a console to log and explore model inputs and outputs. It can be found in the bottom panel."
-        },
-        "continue.remoteConfigServerUrl": {
-          "type": "string",
-          "default": null,
-          "markdownDescription": "If your team is set up to use shared configuration, enter the server URL here and your user token below to enable automatic syncing."
-        },
-        "continue.userToken": {
-          "type": "string",
-          "default": null,
-          "markdownDescription": "If your team is set up to use shared configuration, enter your user token here and your server URL above to enable automatic syncing."
-        },
-        "continue.remoteConfigSyncPeriod": {
-          "type": "number",
-          "default": 60,
-          "description": "The period of time in minutes between automatic syncs."
         }
       }
     },
@@ -233,6 +238,91 @@
       {
         "command": "continue.rewriteWithAutocomplete",
         "title": "Continue: Rewrite Code with Autocomplete",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.selectionActions",
+        "title": "Continue: Selection Actions…",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.insertClipboardAtCursor",
+        "title": "Continue: Insert Clipboard Code at Cursor",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.replaceSelectionWithClipboard",
+        "title": "Continue: Replace Selection with Clipboard Code",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.smartInsertClipboard",
+        "title": "Continue: Smart Insert Clipboard Code…",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.replaceSymbolWithClipboard",
+        "title": "Continue: Replace Function or Class with Clipboard Code",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.applyClipboardDiff",
+        "title": "Continue: Apply Diff from Clipboard",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.showTaskHistory",
+        "title": "Continue: Task History",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.clearTaskHistory",
+        "title": "Continue: Clear Task History",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.showEditHistory",
+        "title": "Continue: Edit History",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.repeatLastEdit",
+        "title": "Continue: Apply Last Edit Elsewhere",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.fixMissingImports",
+        "title": "Continue: Add Missing Imports",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.organizeImports",
+        "title": "Continue: Organize Imports",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.removeUnusedImports",
+        "title": "Continue: Remove Unused Imports",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.showAutocompleteInspector",
+        "title": "Continue: Autocomplete Inspector",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.clearAutocompleteCache",
+        "title": "Continue: Clear Autocomplete Cache",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.showAutocompleteStats",
+        "title": "Continue: Autocomplete Statistics",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.stopAutocompleteInspector",
+        "title": "Continue: Turn Off Autocomplete Inspector",
         "category": "Continue"
       },
       {
@@ -380,6 +470,17 @@
         "category": "Continue",
         "title": "Open in new window",
         "group": "Continue"
+      },
+      {
+        "command": "continue.generateCommitMessage",
+        "category": "Continue",
+        "title": "Generate Commit Message from Staged Changes",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "continue.showModelInfo",
+        "category": "Continue",
+        "title": "Show Model Information"
       }
     ],
     "keybindings": [
@@ -600,6 +701,13 @@
         {
           "command": "continue.debugTerminal",
           "group": "navigation@top"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "continue.generateCommitMessage",
+          "group": "navigation",
+          "when": "scmProvider == git"
         }
       ]
     },

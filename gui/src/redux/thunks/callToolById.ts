@@ -2,6 +2,7 @@ import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { ContextItem, McpUiState } from "core";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "core/tools/builtIn";
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
+import { perf, summarizeTrace } from "core/util/perfTrace";
 import {
   NOT_REQUESTED_MESSAGE,
   userRequestedVerification,
@@ -36,6 +37,7 @@ import {
 import { RootState, ThunkApiType } from "../store";
 import { findToolCallById, logToolUsage } from "../util";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
+import { isStreamWrapperActive } from "./streamThunkWrapper";
 
 /** Refuses the 3rd identical consecutive tool call: its result cannot differ. */
 function identicalCallRefusal(
@@ -80,6 +82,7 @@ function verificationRefusal(
     ? undefined
     : NOT_REQUESTED_MESSAGE;
 }
+import { taskRefOfToolCall } from "../../util/taskRef";
 
 export const callToolById = createAsyncThunk<
   void,
@@ -89,6 +92,8 @@ export const callToolById = createAsyncThunk<
   const { toolCallId, isAutoApproved, depth = 0 } = inputs;
 
   const state = getState();
+  const traceSession = state.session.id;
+  const guardStart = performance.now();
   const toolCallState = findToolCallById(state.session.history, toolCallId);
   if (!toolCallState) {
     console.warn(`Tool call with ID ${toolCallId} not found`);
@@ -113,6 +118,9 @@ export const callToolById = createAsyncThunk<
   // Agent Runtime State: this operation is now running (and a task waiting for approval is not)
   runtimeToolEvent(state.session.id, getState().session.history);
 
+  // a tool approved by hand starts the next segment of the request (see perfTrace)
+  perf.ensure(traceSession);
+  perf.count(traceSession, "toolCalls");
   let output: ContextItem[] | undefined = undefined;
   let mcpUiState: McpUiState | undefined = undefined;
   let error: ContinueError | undefined = undefined;
@@ -173,6 +181,7 @@ export const callToolById = createAsyncThunk<
         state.session.id,
         toolName,
         toolCallState.parsedArgs,
+        toolCallId,
       );
       return stale && waitedEarlier
         ? `An earlier edit to this file in the same step was applied first, so line numbers and text moved. ${stale}`
@@ -201,6 +210,9 @@ export const callToolById = createAsyncThunk<
           )
         : undefined;
     })();
+  const execStart = performance.now();
+  perf.stage(traceSession, "toolGuard", execStart - guardStart);
+  perf.span(traceSession, "toolGuard", guardStart, execStart);
   if (refusal) {
     error = new ContinueError(ContinueErrorReason.Unspecified, refusal);
     streamResponse = true;
@@ -222,14 +234,23 @@ export const callToolById = createAsyncThunk<
     output = clientToolOutput;
     error = clientToolError;
     streamResponse = respondImmediately;
+    perf.stage(traceSession, "apply", performance.now() - execStart);
   } else {
     // Tool is called on core side
     const result = await extra.ideMessenger.request("tools/call", {
       toolCall: toolCallState.toolCall,
+      task: taskRefOfToolCall(
+        state.session.id,
+        state.session.history,
+        toolCallId,
+      ),
     });
     if (result.status === "error") {
       throw new Error(result.error);
     } else {
+      if (typeof result.content.durationMs === "number") {
+        perf.stage(traceSession, "toolCore", result.content.durationMs);
+      }
       output = result.content.contextItems;
       mcpUiState = result.content.mcpUiState;
       error = result.content.errorMessage
@@ -241,6 +262,15 @@ export const callToolById = createAsyncThunk<
     }
     streamResponse = true;
   }
+
+  if (!refusal) {
+    const execEnd = performance.now();
+    const ms = execEnd - execStart;
+    perf.stage(traceSession, "tool", ms);
+    perf.span(traceSession, "tool", execStart, execEnd);
+    perf.tool(traceSession, toolName, ms);
+  }
+  if (error) perf.count(traceSession, "toolErrors");
 
   if (error && !refusal) {
     // A failure of the edit itself (not one of our refusals): remember it, see failedEditGuard.
@@ -304,6 +334,14 @@ export const callToolById = createAsyncThunk<
     );
     unwrapResult(wrapped);
   } else {
+    // An edit handed to the editor, or a question for the user: nothing runs until they answer.
+    // When no model step is running, this stretch of work is over; the next one starts when
+    // they answer, so their decision time is not counted as the extension's.
+    if (!isStreamWrapperActive()) {
+      const done = perf.end(traceSession);
+      if (done) console.info("[perf]", summarizeTrace(done).headline);
+    }
+    perf.markEdit(toolCallId);
     dispatch(setInactive());
   }
 });

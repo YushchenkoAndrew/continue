@@ -13,12 +13,40 @@ import { VsCodeWebviewProtocol } from "../../webviewProtocol";
 import { myersDiff } from "core/diff/myers";
 import { ApplyAbortManager } from "core/edit/applyAbortManager";
 import { EDIT_MODE_STREAM_ID } from "core/edit/constants";
+import { reviewOperation } from "core/edit/journal/review";
 import { stripImages } from "core/util/messageContent";
 import { StageTimer } from "core/util/stageTimer";
 import { getLastNPathParts } from "core/util/uri";
 import { editOutcomeTracker } from "../../extension/EditOutcomeTracker";
+import {
+  ChangeContext,
+  currentChange,
+  recordChange,
+} from "../../taskHistory/context";
 import { VerticalDiffHandler, VerticalDiffHandlerOptions } from "./handler";
 import { getFirstChangedLine } from "./util";
+
+/** What is needed to record a review once it is decided. */
+interface Review {
+  change: ChangeContext;
+  uri: string;
+  before: string;
+  handler: VerticalDiffHandler;
+}
+
+/** A review that has been accepted or rejected, waiting to be written to the history. */
+export interface DecidedReview {
+  change: ChangeContext;
+  uri: string;
+  before: string;
+  proposed: string;
+  decided: string;
+}
+
+export function recordReview(review: DecidedReview, saved?: string) {
+  const operation = reviewOperation(review.uri, { ...review, saved });
+  if (operation) recordChange(review.change, operation);
+}
 
 export interface VerticalDiffCodeLens {
   start: number;
@@ -33,6 +61,7 @@ export class VerticalDiffManager {
   fileUriToCodeLens: Map<string, VerticalDiffCodeLens[]> = new Map();
 
   private userChangeListener: vscode.Disposable | undefined;
+  private reviews: Map<string, Review> = new Map();
 
   logDiffs: DiffLine[] | undefined;
 
@@ -50,8 +79,11 @@ export class VerticalDiffManager {
     endLine: number,
     options: VerticalDiffHandlerOptions,
   ): VerticalDiffHandler | undefined {
-    if (this.fileUriToHandler.has(fileUri)) {
-      this.fileUriToHandler.get(fileUri)?.clear(false);
+    const previous = this.fileUriToHandler.get(fileUri);
+    if (previous) {
+      void this.decide(fileUri, previous, false).then(
+        (r) => r && recordReview(r),
+      );
       this.fileUriToHandler.delete(fileUri);
     }
     const editor = vscode.window.activeTextEditor;
@@ -66,6 +98,15 @@ export class VerticalDiffManager {
         options,
       );
       this.fileUriToHandler.set(fileUri, handler);
+      this.reviews.set(fileUri, {
+        change: currentChange(
+          options.input ? `Edit: ${options.input}` : "Inline edit",
+          "edit-mode",
+        ),
+        uri: fileUri,
+        before: editor.document.getText(),
+        handler,
+      });
       return handler;
     } else {
       return undefined;
@@ -128,7 +169,50 @@ export class VerticalDiffManager {
     });
   }
 
-  clearForfileUri(fileUri: string | undefined, accept: boolean) {
+  /** True while a diff in this file waits to be accepted or rejected. */
+  isReviewPending(fileUri: string): boolean {
+    return this.fileUriToHandler.has(fileUri);
+  }
+
+  pendingReview(fileUri: string) {
+    const review = this.reviews.get(fileUri);
+    if (!review || !this.fileUriToHandler.has(fileUri)) return undefined;
+    return {
+      toolCallId: review.change.toolCallId,
+      streaming: review.handler.streaming,
+    };
+  }
+
+  /** Accept or reject what is left of a review. Resolves once the document shows the result. */
+  private decide(
+    fileUri: string,
+    handler: VerticalDiffHandler,
+    accept: boolean,
+  ): Promise<DecidedReview | undefined> {
+    const review = this.reviews.get(fileUri);
+    this.reviews.delete(fileUri);
+    return Promise.resolve(handler.clear(accept)).then(() =>
+      review && review.handler === handler
+        ? {
+            change: review.change,
+            uri: review.uri,
+            before: review.before,
+            proposed: handler.proposedText(),
+            decided: handler.documentText(),
+          }
+        : undefined,
+    );
+  }
+
+  /**
+   * `record: false`: the caller writes the history itself, after it has saved the file.
+   * Resolves to the decided review, when there was one.
+   */
+  async clearForfileUri(
+    fileUri: string | undefined,
+    accept: boolean,
+    { record = true }: { record?: boolean } = {},
+  ): Promise<DecidedReview | undefined> {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (!activeEditor) {
@@ -138,8 +222,9 @@ export class VerticalDiffManager {
     }
 
     const handler = this.fileUriToHandler.get(fileUri);
+    let decided: Promise<DecidedReview | undefined> | undefined;
     if (handler) {
-      handler.clear(accept);
+      decided = this.decide(fileUri, handler, accept);
       this.fileUriToHandler.delete(fileUri);
     }
 
@@ -155,6 +240,25 @@ export class VerticalDiffManager {
       "focusContinueInputWithoutClear",
       undefined,
     );
+
+    const review = await decided;
+    if (review && record) recordReview(review);
+    return review;
+  }
+
+  /** The window is closing: note the reviews nobody decided, so that nothing goes unrecorded. */
+  dispose() {
+    for (const review of this.reviews.values()) {
+      recordChange(review.change, {
+        type: "modify",
+        uri: review.uri,
+        status: "failed",
+        before: review.before,
+        after: review.handler.proposedText(),
+        note: "left undecided when the window closed; the inline diff may still be in the file",
+      });
+    }
+    this.reviews.clear();
   }
 
   async acceptRejectVerticalDiffBlock(
@@ -197,7 +301,7 @@ export class VerticalDiffManager {
     );
 
     if (blocks.length === 1) {
-      this.clearForfileUri(fileUri, true);
+      await this.clearForfileUri(fileUri, true);
     } else {
       // Re-enable listener for user changes to file
       this.enableDocumentChangeListener();
@@ -224,9 +328,8 @@ export class VerticalDiffManager {
     const endLine = editor.document.lineCount - 1;
 
     // Check for existing handlers in the same file the new one will be created in
-    const existingHandler = this.getHandlerForFile(fileUri);
-    if (existingHandler) {
-      existingHandler.clear(false);
+    if (this.getHandlerForFile(fileUri)) {
+      await this.clearForfileUri(fileUri, false);
     }
 
     await new Promise((resolve) => {
@@ -240,7 +343,7 @@ export class VerticalDiffManager {
       endLine,
       {
         instant,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
+        onStatusUpdate: (status, numDiffs, fileContent, outcome) =>
           void this.webviewProtocol.request("updateApplyState", {
             streamId,
             status,
@@ -248,6 +351,7 @@ export class VerticalDiffManager {
             fileContent,
             filepath: fileUri,
             toolCallId,
+            outcome,
           }),
         streamId,
       },
@@ -302,6 +406,10 @@ export class VerticalDiffManager {
     streamId: string,
     toolCallId?: string,
   ) {
+    const open = vscode.window.activeTextEditor?.document.uri.toString();
+    if (open && this.getHandlerForFile(open)) {
+      await this.clearForfileUri(open, false);
+    }
     vscode.commands.executeCommand("setContext", "continue.diffVisible", true);
 
     const editor = vscode.window.activeTextEditor;
@@ -321,7 +429,7 @@ export class VerticalDiffManager {
       editor.document.lineCount - 1,
       {
         instant: true,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
+        onStatusUpdate: (status, numDiffs, fileContent, outcome) =>
           void this.webviewProtocol.request("updateApplyState", {
             streamId,
             status,
@@ -329,6 +437,7 @@ export class VerticalDiffManager {
             fileContent,
             filepath: fileUri,
             toolCallId,
+            outcome,
           }),
         streamId,
       },
@@ -437,7 +546,7 @@ export class VerticalDiffManager {
       // startLine += effectiveLineDelta;
       // endLine += effectiveLineDelta;
 
-      await existingHandler.clear(false);
+      await this.clearForfileUri(fileUri, false);
     }
 
     await new Promise((resolve) => {
@@ -452,7 +561,7 @@ export class VerticalDiffManager {
       {
         instant: isFastApplyModel(llm),
         input,
-        onStatusUpdate: (status, numDiffs, fileContent) =>
+        onStatusUpdate: (status, numDiffs, fileContent, outcome) =>
           streamId &&
           void this.webviewProtocol.request("updateApplyState", {
             streamId,
@@ -461,6 +570,7 @@ export class VerticalDiffManager {
             fileContent,
             filepath: fileUri,
             toolCallId,
+            outcome,
           }),
         streamId,
       },

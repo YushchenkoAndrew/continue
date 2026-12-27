@@ -9,6 +9,7 @@ import ErrorPage from "./pages/error";
 import Chat from "./pages/gui";
 import History from "./pages/history";
 import Stats from "./pages/stats";
+import TasksPage from "./pages/tasks";
 import ThemePage from "./styles/ThemePage";
 import { ROUTES } from "./util/navigation";
 
@@ -29,6 +30,10 @@ const router = createMemoryRouter([
       {
         path: "/history",
         element: <History />,
+      },
+      {
+        path: ROUTES.TASKS,
+        element: <TasksPage />,
       },
       {
         path: ROUTES.STATS,

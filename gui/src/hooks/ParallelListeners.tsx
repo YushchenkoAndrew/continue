@@ -32,6 +32,7 @@ import {
 import { isJetBrains } from "../util";
 import { setLocalStorage } from "../util/localStorage";
 import { migrateLocalStorage } from "../util/migrateLocalStorage";
+import { turnReport } from "../util/taskRef";
 import { useWebviewListener } from "./useWebviewListener";
 
 function ParallelListeners() {
@@ -46,6 +47,19 @@ function ParallelListeners() {
     (store) => store.ui.reasoningSettings,
   );
   const hasDoneInitialConfigLoad = useRef(false);
+
+  // Tell the task history how each turn ended. A string, so that it only changes when a turn
+  // settles (nothing is computed while a reply is streaming).
+  const turn = useAppSelector((store) => {
+    if (store.session.isStreaming) return "";
+    const report = turnReport(store.session.id, store.session.history);
+    return report ? JSON.stringify(report) : "";
+  });
+  useEffect(() => {
+    if (typeof turn === "string" && turn.startsWith("{") && !isJetBrains()) {
+      ideMessenger.post("taskHistory/finish", JSON.parse(turn));
+    }
+  }, [turn]);
 
   // Load symbols for chat on any session change
   const sessionId = useAppSelector((state) => state.session.id);

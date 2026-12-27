@@ -6,24 +6,57 @@ import {
   AddToChatPayload,
   ApplyState,
   ApplyToFilePayload,
+  ApplyTransactionPayload,
+  ApplyTransactionResponse,
   HighlightedCodePayload,
   MessageContent,
   RangeInFileWithContents,
   SetCodeToEditPayload,
   ShowFilePayload,
 } from "../";
+import type {
+  Attempt,
+  RevertReport,
+  TaskDetail,
+  TaskRef,
+  TaskStatus,
+  TaskSummary,
+} from "../edit/journal/types";
 
 export type ToIdeFromWebviewProtocol = ToIdeFromWebviewOrCoreProtocol & {
   openUrl: [string, void];
   applyToFile: [ApplyToFilePayload, void];
-  overwriteFile: [{ filepath: string; prevFileContent: string | null }, void];
+  /** Several files changed as one step: shown together, then applied or not at all. */
+  applyTransaction: [ApplyTransactionPayload, ApplyTransactionResponse];
+  "taskHistory/list": [
+    { allWorkspaces?: boolean; status?: TaskStatus; query?: string },
+    TaskSummary[],
+  ];
+  "taskHistory/get": [{ taskId: string }, TaskDetail | null];
+  "taskHistory/openDiff": [{ taskId: string; opId?: string }, void];
+  "taskHistory/openFile": [{ taskId: string; opId: string }, void];
+  "taskHistory/revert": [{ taskId: string; opIds?: string[] }, RevertReport];
+  "taskHistory/clear": [{ taskId?: string }, { removed: number }];
+  /** a task's turn ended; `attempts` are its edits that changed nothing */
+  "taskHistory/finish": [
+    {
+      task: TaskRef;
+      outcome: "completed" | "cancelled" | "failed";
+      attempts: Attempt[];
+    },
+    void,
+  ];
   showTutorial: [undefined, void];
   showFile: [ShowFilePayload, void];
   toggleDevTools: [undefined, void];
   reloadWindow: [undefined, void];
   focusEditor: [undefined, void];
   toggleFullScreen: [{ newWindow?: boolean } | undefined, void];
-  insertAtCursor: [{ text: string }, void];
+  insertAtCursor: [{ text: string; task?: TaskRef }, void];
+  replaceSelection: [{ text: string; task?: TaskRef }, void];
+  smartInsert: [{ text: string; task?: TaskRef }, void];
+  replaceSymbolAtCursor: [{ text: string; task?: TaskRef }, void];
+  applyDiffBlock: [{ text: string; filepath?: string; task?: TaskRef }, void];
   copyText: [{ text: string }, void];
   "jetbrains/isOSREnabled": [undefined, boolean];
   "jetbrains/onLoad": [

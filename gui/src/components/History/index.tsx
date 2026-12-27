@@ -20,7 +20,7 @@ import {
 } from "../../redux/slices/sessionSlice";
 import { setDialogMessage, setShowDialog } from "../../redux/slices/uiSlice";
 import { refreshSessionMetadata } from "../../redux/thunks/session";
-import { getFontSize, getPlatform } from "../../util";
+import { getFontSize, getPlatform, isJetBrains } from "../../util";
 import { ROUTES } from "../../util/navigation";
 import ConfirmationDialog from "../dialogs/ConfirmationDialog";
 import { Button } from "../ui";
@@ -65,6 +65,7 @@ export function History() {
   }, [allSessionMetadata]);
 
   const platform = useMemo(() => getPlatform(), []);
+  const jetbrains = useMemo(() => isJetBrains(), []);
 
   const filteredAndSortedSessions: BaseSessionMetadata[] = useMemo(() => {
     // 1. Exact phrase matching
@@ -210,6 +211,15 @@ export function History() {
       </div>
 
       <div className="border-border flex flex-col items-end justify-center border-0 border-t border-solid px-2 py-3 text-xs">
+        {!jetbrains && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => navigate(ROUTES.TASKS)}
+          >
+            Task history (files changed by AI)
+          </Button>
+        )}
         <Button variant="secondary" size="sm" onClick={showClearSessionsDialog}>
           Clear chats
         </Button>

@@ -30,6 +30,7 @@ export const multiEditImpl: ClientToolImpl = async (
       streamId,
       toolCallId,
       text: newFileContents,
+      base: editingFileContents,
       filepath: fileUri,
       isSearchAndReplace: true,
     }),

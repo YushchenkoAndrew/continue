@@ -20,6 +20,7 @@ export interface VerticalDiffHandlerOptions {
     status?: ApplyState["status"],
     numDiffs?: ApplyState["numDiffs"],
     fileContent?: ApplyState["fileContent"],
+    outcome?: ApplyState["outcome"],
   ) => void;
   streamId?: string;
 }
@@ -36,6 +37,13 @@ export class VerticalDiffHandler implements vscode.Disposable {
   private addedLineDecorations: AddedLineDecorationManager;
   private _diffLinesQueue: DiffLine[] = [];
   private _queueLock = false;
+  /** true while the stream is being written into the document */
+  streaming = false;
+  private editingOurselves = 0;
+  private interrupted = false;
+  private acceptedBlocks = 0;
+  private rejectedBlocks = 0;
+  private proposed?: string;
 
   constructor(
     private startLine: number,
@@ -120,6 +128,76 @@ export class VerticalDiffHandler implements vscode.Disposable {
     return this.cancelled;
   }
 
+  /** The document as it would be with everything accepted: without the removed lines. */
+  proposedText(): string {
+    if (this.proposed !== undefined) return this.proposed;
+    const removed = new Set<number>();
+    for (const { range } of this.removedLineDecorations.ranges) {
+      for (let l = range.start.line; l <= range.end.line; l++) removed.add(l);
+    }
+    return this.editor.document
+      .getText()
+      .split("\n")
+      .filter((_, i) => !removed.has(i))
+      .join("\n");
+  }
+
+  documentText(): string {
+    return this.editor.document.getText();
+  }
+
+  get outcome(): ApplyState["outcome"] {
+    if (this.rejectedBlocks === 0) return "applied";
+    return this.acceptedBlocks === 0 ? "rejected" : "partial";
+  }
+
+  /** Every change this handler makes goes through here, to tell it from the user's typing. */
+  private async ownEdit(
+    build: (edit: vscode.TextEditorEdit) => void,
+    options?: { undoStopAfter: boolean; undoStopBefore: boolean },
+  ) {
+    this.editingOurselves++;
+    try {
+      return await this.editor.edit(build, options);
+    } finally {
+      this.editingOurselves--;
+    }
+  }
+
+  private async idle() {
+    while (this._queueLock) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  /**
+   * The user typed while the answer was streaming in. Line positions of what is still to come
+   * can no longer be trusted, so nothing more is written; what is shown stays reviewable.
+   */
+  private watchForTyping(): vscode.Disposable {
+    return vscode.workspace.onDidChangeTextDocument((e) => {
+      if (
+        this.editingOurselves > 0 ||
+        e.contentChanges.length === 0 ||
+        !URI.equal(e.document.uri.toString(), this.fileUri)
+      ) {
+        return;
+      }
+      this.interrupted = true;
+      for (const change of e.contentChanges) {
+        const delta =
+          change.text.split("\n").length -
+          1 -
+          (change.range.end.line - change.range.start.line);
+        if (delta === 0) continue;
+        if (change.range.start.line < this.currentLineIndex) {
+          this.currentLineIndex += delta;
+        }
+        this.updateLineDelta(this.fileUri, change.range.start.line, delta);
+      }
+    });
+  }
+
   private get fileUri() {
     return this.editor.document.uri.toString();
   }
@@ -130,6 +208,18 @@ export class VerticalDiffHandler implements vscode.Disposable {
       "continue.streamingDiff",
       false,
     );
+
+    // stop the stream first, and put back the lines it has taken out but not yet shown
+    this.cancelled = true;
+    await this.idle();
+    if (this.streaming && this.deletionBuffer.length) {
+      await this.insertDeletionBuffer();
+    }
+    this.proposed ??= this.proposedText();
+    const open =
+      this.editorToVerticalDiffCodeLens.get(this.fileUri)?.length ?? 0;
+    if (accept) this.acceptedBlocks += open;
+    else this.rejectedBlocks += open;
 
     const removedRanges = this.removedLineDecorations.ranges;
     if (accept) {
@@ -145,9 +235,9 @@ export class VerticalDiffHandler implements vscode.Disposable {
       "closed",
       this.editorToVerticalDiffCodeLens.get(this.fileUri)?.length ?? 0,
       this.editor.document.getText(),
+      this.outcome,
     );
 
-    this.cancelled = true;
     this.refreshCodeLens();
     this.dispose();
   }
@@ -187,6 +277,8 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
   async run(diffLineGenerator: AsyncGenerator<DiffLine>) {
     let diffLines = [];
+    this.streaming = true;
+    const typing = this.watchForTyping();
 
     try {
       // As an indicator of loading
@@ -196,20 +288,34 @@ export class VerticalDiffHandler implements vscode.Disposable {
         if (this.isCancelled) {
           return;
         }
+        if (this.interrupted) {
+          void vscode.window.showWarningMessage(
+            "You edited this file while the change was being written, so it stopped there. Accept or reject what is shown.",
+          );
+          break;
+        }
         diffLines.push(diffLine);
         await this.queueDiffLine(diffLine);
       }
 
       // Clear deletion buffer
       await this.insertDeletionBuffer();
+      if (this.isCancelled) {
+        return;
+      }
 
-      const myersDiffs = await this.reapplyWithMyersDiff(diffLines);
+      // the tidy-up rewrites the whole range: not over lines the user has typed in
+      if (!this.interrupted) {
+        const myersDiffs = await this.reapplyWithMyersDiff(diffLines);
 
-      // Scroll to the first diff
-      const scrollToLine =
-        getFirstChangedLine(myersDiffs, this.startLine) ?? this.startLine;
-      const range = new vscode.Range(scrollToLine, 0, scrollToLine, 0);
-      this.editor.revealRange(range, vscode.TextEditorRevealType.Default);
+        // Scroll to the first diff
+        const scrollToLine =
+          getFirstChangedLine(myersDiffs, this.startLine) ?? this.startLine;
+        const range = new vscode.Range(scrollToLine, 0, scrollToLine, 0);
+        this.editor.revealRange(range, vscode.TextEditorRevealType.Default);
+      }
+      this.proposed = undefined;
+      this.proposed = this.proposedText();
 
       this.options.onStatusUpdate(
         "done",
@@ -227,6 +333,9 @@ export class VerticalDiffHandler implements vscode.Disposable {
     } catch (e) {
       this.clearForFileUri(this.fileUri, false);
       throw e;
+    } finally {
+      this.streaming = false;
+      typing.dispose();
     }
     return diffLines;
   }
@@ -238,6 +347,11 @@ export class VerticalDiffHandler implements vscode.Disposable {
     numRed: number,
     skipStatusUpdate?: boolean,
   ) {
+    if (!skipStatusUpdate) {
+      this.proposed ??= this.proposedText();
+      if (accept) this.acceptedBlocks++;
+      else this.rejectedBlocks++;
+    }
     if (numGreen > 0) {
       // Delete the editor decoration
       this.addedLineDecorations.deleteRangeStartingAt(startLine + numRed);
@@ -279,6 +393,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
         status,
         numDiffs,
         this.editor.document.getText(),
+        status === "closed" ? this.outcome : undefined,
       );
     }
   }
@@ -392,7 +507,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
         spanEnd,
         this.editor.document.lineAt(spanEnd).text.length,
       );
-      await this.editor.edit((editBuilder) =>
+      await this.ownEdit((editBuilder) =>
         editBuilder.replace(spanRange, span.text),
       );
     } else {
@@ -403,7 +518,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
           .join("\n") + (originalContentEndsWithNewline ? "\n" : "");
 
       // Then, we insert our diff lines
-      await this.editor.edit((editBuilder) => {
+      await this.ownEdit((editBuilder) => {
         (editBuilder.replace(this.range, replaceContent),
           { undoStopAfter: false, undoStopBefore: false });
       });
@@ -506,7 +621,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
   private async insertTextAboveLine(index: number, text: string) {
     await this.ensureCurrentFileIsFocused();
-    await this.editor.edit(
+    await this.ownEdit(
       (editBuilder) => {
         const lineCount = this.editor.document.lineCount;
         if (index >= lineCount) {
@@ -535,7 +650,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
   private async deleteLinesAt(index: number, numLines = 1) {
     const startLine = new vscode.Position(index, 0);
     await this.ensureCurrentFileIsFocused();
-    await this.editor.edit(
+    await this.ownEdit(
       (editBuilder) => {
         editBuilder.delete(
           new vscode.Range(startLine, startLine.translate(numLines)),
@@ -547,7 +662,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
   private async deleteRangeLines(ranges: vscode.Range[]) {
     await this.ensureCurrentFileIsFocused();
-    await this.editor.edit(
+    await this.ownEdit(
       (editBuilder) => {
         for (const range of ranges) {
           editBuilder.delete(
@@ -681,7 +796,7 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
     const finalContent = lines.join("\n");
 
-    await this.editor.edit(
+    await this.ownEdit(
       (editBuilder) => {
         const fullRange = new vscode.Range(0, 0, document.lineCount, 0);
         editBuilder.replace(fullRange, finalContent);
