@@ -1,15 +1,25 @@
 /**
- * The same tasks with a real local model, for the numbers a script cannot give: how often it
- * repeats itself, how soon it changes something, whether it finishes and verifies. Skipped unless
- * LLAMA_URL is set, so the normal test run needs no server:
+ * Real tasks with a real local model, for what a script cannot show: how often it repeats itself,
+ * how soon it changes something, whether it finishes, verifies and is right. Everything but the
+ * editor and the test runner is the extension's own code. Skipped in the normal test run:
  *
- *   LLAMA_URL=http://localhost:11434/v1 LLAMA_MODEL=qwen3.5:9b \
- *     npx vitest run src/redux/thunks/taskReplay.live.test.ts
+ *   LIVE=1 npx vitest run src/redux/thunks/taskReplay.live.test.ts
+ *
+ * It uses the Qwen4 entry of ~/.continue/config.yaml and refuses to run with another model; see
+ * liveModel.ts for the switches. The table at the end is what to compare between versions.
  */
-import { toChatMessage } from "core/llm/openaiTypeConverters";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 const tmp = vi.hoisted(() => {
   const nodeFs = require("node:fs");
@@ -23,159 +33,218 @@ const tmp = vi.hoisted(() => {
   return dir as string;
 });
 
+import { CustomToolManager } from "core/tools/custom/manager";
+import { buildSandboxForTests, diskIde } from "core/tools/custom/testing";
+import { live, LiveModel, liveModel } from "../../util/test/liveModel";
 import {
   createReplay,
-  ModelStream,
   REQUEST,
   SERVICE,
+  SPEC,
 } from "../../util/test/replayHarness";
+import { cancelStream } from "./cancelStream";
 
-const apiBase = process.env.LLAMA_URL;
-const modelName = process.env.LLAMA_MODEL ?? "qwen3.5:9b";
 const MINUTES = 60_000;
+const rows: string[][] = [];
 
-describe.skipIf(!apiBase)(`tasks with ${modelName}`, () => {
+describe.skipIf(!live)("tasks with the local model", () => {
   const { repo, world, start, restart, reset } = createReplay(tmp);
+  const manager = CustomToolManager.getInstance();
+  let model: LiveModel;
+  beforeAll(async () => {
+    model = await liveModel();
+    console.log(`[live] model: ${model.label}`);
+  });
   beforeEach(reset);
-  afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
-
-  // plain requests: the OpenAI client refuses to run in the GUI's browser-like test environment
-  const stream: ModelStream = async function* (messages, tools) {
-    const response = await fetch(
-      `${apiBase!.replace(/\/$/, "")}/chat/completions`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: modelName,
-          temperature: 0,
-          messages: messages.map((m) => toChatMessage(m, { model: modelName })),
-          tools: tools.map((t) => ({ type: "function", function: t.function })),
-        }),
-      },
-    );
-    if (!response.ok)
-      throw new Error(`${response.status}: ${await response.text()}`);
-    const { message } = ((await response.json()) as any).choices[0];
-    yield [
-      {
-        role: "assistant",
-        content: message.content ?? "",
-        ...(message.tool_calls?.length
-          ? {
-              toolCalls: message.tool_calls.map((c: any) => ({
-                id: c.id,
-                type: "function",
-                function: c.function,
-              })),
-            }
-          : {}),
-      },
+  afterEach(() => manager.dispose());
+  afterAll(() => {
+    const head = [
+      "scenario",
+      "result",
+      "correct",
+      "calls",
+      "different",
+      "reused",
+      "refused",
+      "loops",
+      "files read",
+      "to edit",
+      "to verify",
+      "seconds",
     ];
-  };
-
-  function report(name: string, session: ReturnType<typeof start>) {
-    const t = session.ledger();
-    const m = t.metrics;
-    const firstEdit = world.executed.findIndex(([n]) =>
-      /edit|create|insert|replace|patch/.test(n),
-    );
     console.log(
-      `[live] ${name}: ${t.status}; ${m.toolCalls} calls, ${m.unique} different, ` +
-        `${m.reused} reused, ${m.prevented} refused, ${m.loops} loops; ` +
-        `calls before the first edit: ${firstEdit < 0 ? "no edit" : firstEdit}; ` +
-        `verified: ${t.verifications.length > 0}\n  ${world.executed.map(([n]) => n).join(" > ")}`,
+      `[live] ${model?.label ?? "no model"}\n| ${head.join(" | ")} |\n|${head.map(() => " --- ").join("|")}|\n${rows.map((r) => `| ${r.join(" | ")} |`).join("\n")}`,
     );
-    return t;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  type Session = ReturnType<typeof start>;
+  const used = (name: string) => world.executed.some(([n]) => n === name);
+  const answer = (s: Session) =>
+    String(s.session().history.at(-1)?.message.content ?? "");
+
+  /** Runs one scenario and records it, whether it was right or not. */
+  function scenario(
+    name: string,
+    minutes: number,
+    play: () => Promise<{ session: Session; correct: boolean }>,
+  ) {
+    it(
+      name,
+      async () => {
+        const started = Date.now();
+        const { session, correct } = await play();
+        const t = session.ledger();
+        const m = t.metrics;
+        const files = new Set(
+          world.executed
+            .filter(([n]) => /^read_|file_outline/.test(n))
+            .map(([, a]) => String((a as any).filepath)),
+        );
+        rows.push(
+          [
+            name,
+            t.status,
+            correct ? "yes" : "NO",
+            m.toolCalls,
+            m.unique,
+            m.reused,
+            m.prevented,
+            m.loops,
+            files.size,
+            m.callsToEdit ?? "-",
+            m.callsToVerify ?? "-",
+            Math.round((Date.now() - started) / 1000),
+          ].map(String),
+        );
+        console.log(
+          `[live] ${name}: ${world.executed.map(([n]) => n).join(" > ")}\n  ${answer(session).slice(0, 400)}`,
+        );
+        expect(correct, answer(session)).toBe(true);
+      },
+      minutes * MINUTES,
+    );
   }
 
-  it(
-    "creates a test from a bug description",
-    async () => {
-      const one = start("one");
-      await one.ask(REQUEST, stream);
-      const t = report("test from a bug", one);
-      expect(t.changes.some((c) => c.state === "applied")).toBe(true);
-    },
-    15 * MINUTES,
-  );
-
-  it(
-    "explains a code path without changing it",
-    async () => {
-      const one = start("one");
-      await one.ask(
-        "How does the requests service build the details response?",
-        stream,
-      );
-      const t = report("explain", one);
-      expect(t.changes).toEqual([]);
-    },
-    10 * MINUTES,
-  );
-
-  it(
-    "takes an interrupted task up again in another conversation",
-    async () => {
-      const one = start("one");
-      await one.say(REQUEST, [
-        [["read_file", { filepath: SERVICE }]],
-        "stopped",
-        "stopped",
-        "stopped",
-      ]);
-      const id = one.ledger().id;
-      restart("one");
-      world.executed = [];
-      const two = start("two");
-      await two.ask("continue", stream);
-      const t = report("resumed", two);
-      expect(t.id).toBe(id);
-      expect(t.changes.some((c) => c.state === "applied")).toBe(true);
-      expect(fs.existsSync(path.join(repo, SERVICE))).toBe(true);
-    },
-    15 * MINUTES,
-  );
+  const newTests = () =>
+    fs
+      .readdirSync(path.join(repo, path.dirname(SPEC)))
+      .filter((f) => f !== path.basename(SPEC));
+  scenario("create an e2e test from a bug", 15, async () => {
+    const one = start("one");
+    await one.ask(REQUEST, model.stream);
+    return {
+      session: one,
+      correct: newTests().length > 0 && used("run_tests"),
+    };
+  });
 
   /** The tests pass once the service no longer turns the id into text. */
   const fixed = () =>
     !fs.readFileSync(path.join(repo, SERVICE), "utf8").includes("String(");
   const tested = () =>
     fixed() ? "Tests: 1 passed, 1 total" : "Tests: 1 failed, 1 total";
+  scenario("find and fix a small bug", 15, async () => {
+    world.testResult = tested;
+    const one = start("one");
+    await one.ask(
+      "GET /requests/:id/details returns the id as a string, it has to be a number. Find the bug, fix it and run the tests.",
+      model.stream,
+    );
+    return {
+      session: one,
+      correct: fixed() && one.ledger().verifications.some((v) => v.passed),
+    };
+  });
 
-  it(
-    "finds and fixes a small bug",
-    async () => {
-      world.testResult = tested;
-      const one = start("one");
-      await one.ask(
-        "GET /requests/:id/details returns the id as a string, it has to be a number. Find the bug, fix it and run the tests.",
-        stream,
-      );
-      const t = report("bug fix", one);
-      expect(fixed()).toBe(true);
-      expect(t.changes.some((c) => c.found?.onDisk)).toBe(true);
-    },
-    15 * MINUTES,
-  );
+  scenario("find a function the parser misses", 10, async () => {
+    fs.writeFileSync(
+      path.join(repo, "src/report.ts"),
+      `const draft = {{{ ;\n${"// notes\n".repeat(300)}function buildReport(rows) {\n  return rows.filter((r) => r.total > 0).slice(0, 7);\n}\n`,
+    );
+    const one = start("one");
+    await one.ask(
+      "What exactly does the function buildReport in src/report.ts return? Look it up by its symbol.",
+      model.stream,
+    );
+    return {
+      session: one,
+      correct:
+        /\b(7|seven)\b/i.test(answer(one)) &&
+        /total/i.test(answer(one)) &&
+        one.ledger().changes.length === 0,
+    };
+  });
 
-  it(
-    "understands a code path, then modifies it",
-    async () => {
-      world.testResult = tested;
-      const one = start("one");
-      await one.ask(
-        "How does the requests service build the details response?",
-        stream,
+  scenario("read the Git history", 10, async () => {
+    const one = start("one");
+    await one.ask(
+      "Which commit added the requests service, who made it and which files did it touch?",
+      model.stream,
+    );
+    return {
+      session: one,
+      correct:
+        /request details/i.test(answer(one)) &&
+        /\bAnn\b/.test(answer(one)) &&
+        world.executed.some(([n]) => /^git_/.test(n)) &&
+        !used("run_terminal_command"),
+    };
+  });
+
+  scenario("resume after a restart", 20, async () => {
+    const one = start("one");
+    let steps = 0;
+    // the model works on its own; it is cut off in the middle, then the extension is gone
+    await one
+      .ask(REQUEST, async function* (messages, options) {
+        if (++steps > 3) {
+          void one.store.dispatch(cancelStream(undefined) as any);
+          return;
+        }
+        yield* model.stream(messages, options);
+      })
+      .catch(() => {});
+    const { id, ops } = one.ledger();
+    const known = new Set(ops.map((o) => o.key));
+    restart("one");
+    world.executed = [];
+    const two = start("two");
+    await two.ask("continue", model.stream);
+    const again = two
+      .ledger()
+      .ops.filter((o) => known.has(o.key) && o.asked > 1);
+    console.log(
+      `[live] known before the restart: ${known.size}; asked for again: ${again.map((o) => o.summary).join("; ") || "nothing"}`,
+    );
+    return {
+      session: two,
+      correct: two.ledger().id === id && newTests().length > 0,
+    };
+  });
+
+  scenario("call a tool the user wrote", 10, async () => {
+    buildSandboxForTests(path.resolve("../core"), tmp);
+    const dir = path.join(repo, ".continue/tools");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const f of ["count_project_files.js", "convert_case.js"])
+      fs.copyFileSync(
+        path.resolve("../core/tools/custom/examples", f),
+        path.join(dir, f),
       );
-      expect(one.ledger().changes).toEqual([]);
-      await one.ask(
-        "Now change it so that the id is returned as a number.",
-        stream,
-      );
-      report("understand, then modify", one);
-      expect(fixed()).toBe(true);
-    },
-    20 * MINUTES,
-  );
+    await manager.setDirectories(diskIde(repo));
+    await manager.refresh();
+    for (const t of manager.list().tools)
+      await manager.decide(t.path, true, t.permissions);
+    world.customTools = manager.toolsFor([]);
+    const one = start("one");
+    await one.ask(
+      "Convert the names getHTTPUrl and userID to snake case with the tool for that, and tell me the results.",
+      model.stream,
+    );
+    return {
+      session: one,
+      correct: used("convert_case") && /get_http_url/.test(answer(one)),
+    };
+  });
 });

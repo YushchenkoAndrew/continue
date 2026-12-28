@@ -42,6 +42,31 @@ function stamp(file: string): string {
   }
 }
 
+const MAX_REF_DIRS = 300;
+
+/**
+ * Branches, tags and remotes, also nested ones (`feature/x`): git writes a ref by renaming a lock
+ * file in its directory, so the times of the directories tell. Loose refs only; packed-refs is
+ * stamped on its own.
+ */
+function refDirs(root: string): string {
+  let newest = 0;
+  let seen = 0;
+  const pending = [root];
+  while (pending.length > 0 && seen < MAX_REF_DIRS) {
+    const dir = pending.pop()!;
+    seen++;
+    try {
+      newest = Math.max(newest, fs.statSync(dir).mtimeMs);
+      for (const e of fs.readdirSync(dir, { withFileTypes: true }))
+        if (e.isDirectory()) pending.push(path.join(dir, e.name));
+    } catch {
+      /* no such refs */
+    }
+  }
+  return `${newest}/${seen}`;
+}
+
 /** Where a work tree keeps its git data (`.git` can be a file: worktrees, submodules). */
 function gitDirs(root: string): { own: string; common: string } | undefined {
   const dot = path.join(root, ".git");
@@ -85,13 +110,11 @@ function repoState(repo: GitRepo): { head: string; index: string } {
     head = "?";
   }
   const refs = [
-    "packed-refs",
-    "FETCH_HEAD",
-    "refs/heads",
-    "refs/remotes/origin",
-  ]
-    .map((f) => stamp(path.join(dirs.common, f)))
-    .join(",");
+    ...["packed-refs", "FETCH_HEAD"].map((f) =>
+      stamp(path.join(dirs.common, f)),
+    ),
+    refDirs(path.join(dirs.common, "refs")),
+  ].join(",");
   return {
     head: `${head}|${stamp(path.join(dirs.own, "logs/HEAD"))}|${refs}`,
     index: stamp(path.join(dirs.own, "index")),

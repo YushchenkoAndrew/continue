@@ -1,6 +1,12 @@
 import { getTaskJournal } from "core/edit/journal";
 import { inspectChanges } from "core/edit/journal/inspect";
-import { ChatHistoryItem, ChatMessage, ModelDescription, Tool } from "core";
+import {
+  ChatHistoryItem,
+  ChatMessage,
+  LLMFullCompletionOptions,
+  ModelDescription,
+  Tool,
+} from "core";
 import { getBaseToolDefinitions, serializeTool } from "core/tools";
 import { callTool } from "core/tools/callTool";
 import { grepSearchTool } from "core/tools/definitions";
@@ -55,7 +61,7 @@ export type Call = [string, Record<string, unknown>];
 export type Step = Call[] | string;
 export type ModelStream = (
   messages: ChatMessage[],
-  tools: Tool[],
+  options: LLMFullCompletionOptions,
 ) => AsyncGenerator<ChatMessage[]>;
 
 const TOOLS = [...getBaseToolDefinitions(), grepSearchTool];
@@ -173,6 +179,8 @@ export function createReplay(tmp: string) {
     testResult: "Tests: 1 failed, 1 total" as string | (() => string),
     fail: undefined as ((name: string) => string | undefined) | undefined,
     acceptEdits: true,
+    /** Tools of the user, next to the built-in ones. */
+    customTools: [] as Tool[],
     /** Accepted edits stay in the editor, as with a file that could not be saved. */
     saveEdits: true,
     unsaved: new Map<string, string>(),
@@ -188,10 +196,11 @@ export function createReplay(tmp: string) {
     state.session.id = sessionId;
     state.session.mode = "agent";
     state.session.history = history as any;
-    state.config.config.tools = TOOLS.map(serializeTool);
+    const tools = [...TOOLS, ...world.customTools];
+    state.config.config.tools = tools.map(serializeTool);
     state.config.config.selectedModelByRole.chat = model;
     state.ui.toolSettings = Object.fromEntries(
-      TOOLS.map((t) => [t.function.name, "allowedWithoutPermission"]),
+      tools.map((t) => [t.function.name, "allowedWithoutPermission"]),
     );
     const store = createMockStore(state);
     const m = store.mockIdeMessenger;
@@ -223,7 +232,7 @@ export function createReplay(tmp: string) {
         setWorkspaceWatched(true);
         return evidenceVersion(ide);
       },
-      "tools/call": async ({ toolCall, ledgerId }) => {
+      "tools/call": async ({ toolCall, ledgerId, policies }) => {
         const name = toolCall.function.name;
         const args = JSON.parse(toolCall.function.arguments);
         world.executed.push([name, args]);
@@ -245,14 +254,15 @@ export function createReplay(tmp: string) {
             ],
           };
         }
-        const tool = TOOLS.find((t) => t.function.name === name)!;
+        const tool = tools.find((t) => t.function.name === name)!;
         const result = await callTool(tool, toolCall, {
           ide,
           tool,
           ledgerId,
+          toolPolicies: policies,
           toolCallId: toolCall.id,
           config: {
-            tools: TOOLS,
+            tools,
             selectedModelByRole: { chat: { contextLength: 32768 } },
           },
         } as any);
@@ -360,7 +370,7 @@ export function createReplay(tmp: string) {
       );
       m.llmStreamChat = vi.fn().mockImplementation(async function* (req: any) {
         try {
-          yield* stream(req.messages, req.completionOptions.tools ?? []);
+          yield* stream(req.messages, req.completionOptions);
         } catch (e) {
           modelError = e;
           throw e;
@@ -417,6 +427,7 @@ export function createReplay(tmp: string) {
     world.executed = [];
     world.fail = undefined;
     world.acceptEdits = true;
+    world.customTools = [];
     world.saveEdits = true;
     world.unsaved.clear();
     world.testResult = "Tests: 1 failed, 1 total";

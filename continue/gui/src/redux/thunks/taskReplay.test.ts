@@ -1,4 +1,5 @@
 import { loadTask, unfinishedTasks } from "core/util/taskStore";
+import { workspaceChanged } from "core/util/workspaceVersion";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -102,6 +103,9 @@ describe("the reported trace", () => {
     expect(two.requests[0]).toContain(`read ${SPEC} lines 1-100, 101-120`);
     expect(two.requests[0]).toContain(`Write the test now, following ${SPEC}`);
     expect(world.executed.map(([n]) => n)).toEqual([
+      // loaded by the extension for the resumed task; the model itself read nothing
+      "read_file",
+      "read_file",
       "create_new_file",
       "run_tests",
     ]);
@@ -469,6 +473,173 @@ describe("what a task remembers", () => {
     expect(two.requests[0]).toContain("feat: request details");
     expect(two.requests[0]).toContain(
       "Still unknown: Does the client rely on the string?",
+    );
+  });
+});
+
+describe("retries that make sense", () => {
+  const missing: Step = [["read_file", { filepath: "src/new.ts" }]];
+  const create = () => {
+    fs.writeFileSync(path.join(repo, "src/new.ts"), "export const n = 1;\n");
+    workspaceChanged(); // what the editor's file watcher reports
+  };
+
+  it("a call that failed twice runs again once the workspace is different", async () => {
+    const one = start("one");
+    world.fail = (name) => {
+      // the user creates the file while the agent keeps asking for it
+      if (name === "ls") create();
+      return undefined;
+    };
+    await one.say("What does src/new.ts export?", [
+      missing,
+      missing,
+      missing,
+      [["ls", { dirPath: "src" }]],
+      missing,
+      "It exports n.",
+    ]);
+    expect(one.outputs()[2]).toContain("failed 2 times in the same way");
+
+    expect(one.outputs()[4]).toContain("export const n");
+  });
+
+  it("the user's word is enough to try a failed call again", async () => {
+    const one = start("one");
+    await one.say("Read src/new.ts", [missing, missing, missing, "Not there."]);
+    expect(count("read_file")).toBe(2);
+    create();
+    await one.say("I created it, try once more", [missing, "Done."]);
+    expect(one.outputs().at(-1)).toContain("export const n");
+  });
+
+  it("running the same command on the user's request is not a repetition", async () => {
+    const one = start("one");
+    const run: Step = [["run_tests", { files: [SPEC] }]];
+    for (const text of ["Run the tests", "run the tests", "run the tests now"])
+      await one.say(text, [run, "Failed."]);
+    expect(count("run_tests")).toBe(3);
+  });
+
+  it("a branch committed to in another work tree makes git results old", async () => {
+    git("branch", "feature/deep/x");
+    const one = start("one");
+    const log: Step = [["git_log", { ref: "feature/deep/x" }]];
+    await one.say("what is on feature/deep/x?", [log, "One commit."]);
+    await new Promise((r) => setTimeout(r, 20));
+    const other = path.join(tmp, "other-tree");
+    fs.rmSync(other, { recursive: true, force: true });
+    git("worktree", "add", "-q", other, "feature/deep/x");
+    git("-C", other, "commit", "-q", "--allow-empty", "-m", "feat: elsewhere");
+    await one.say("and now?", [log, "Two."]);
+    expect(count("git_log")).toBe(2);
+    expect(one.outputs().at(-1)).toContain("feat: elsewhere");
+  });
+});
+
+describe("a step is done when something shows it", () => {
+  const plan: Step = [
+    [
+      "update_plan",
+      {
+        goal: "Fix the id",
+        steps: [
+          { text: "Read the requests service", status: "in_progress" },
+          { text: "Fix the conversion of the id" },
+          { text: "Run the affected test" },
+        ],
+      },
+    ],
+  ];
+  const done = (step: number): Step => [
+    ["update_plan", { set: [{ step, status: "done" }] }],
+  ];
+  const plannedStatus = (one: ReturnType<typeof start>) =>
+    one.ledger().steps.map((s) => s.state);
+
+  it("saying so is not enough; the edit and the run are", async () => {
+    world.testResult = "Tests: 1 passed, 1 total";
+    const one = start("one");
+    await one.say(
+      "Fix the bug in the requests service: details must return the id as a number. Run the tests.",
+      [
+        plan,
+        done(2),
+        [["read_file", { filepath: SERVICE }]],
+        done(1),
+        [
+          [
+            "multi_edit",
+            {
+              filepath: SERVICE,
+              edits: [{ old_string: "String(id)", new_string: "id" }],
+            },
+          ],
+        ],
+        done(2),
+        done(3),
+        [["run_tests", { files: [SPEC] }]],
+        done(3),
+        "Fixed and tested.",
+      ],
+    );
+    const out = one.outputs();
+    expect(out[1]).toContain("Not marked done");
+    expect(out[5]).toContain("[x] 2. Fix the conversion");
+    expect(out[6]).toContain("nothing was run since the last change");
+    expect(out[8]).toContain("Progress: 3/3");
+    expect(plannedStatus(one)).toEqual(["completed", "completed", "completed"]);
+    expect(one.ledger().status).toBe("completed");
+    expect(one.ledger().metrics).toMatchObject({
+      callsToEdit: 2, // the edit included
+      callsToVerify: 3,
+    });
+  });
+});
+
+describe("a task taken up after a restart", () => {
+  it("gets the code it had read, current, and does not read it again", async () => {
+    const one = start("one");
+    await one.say(REQUEST, [
+      [["read_file", { filepath: SPEC, startLine: 1, endLine: 30 }]],
+      [["read_file", { filepath: SERVICE }]],
+      [
+        [
+          "save_task_state",
+          { findings: ["details() wraps the id with String()"] },
+        ],
+      ],
+      "stop",
+      "stop",
+    ]);
+    runtimeStopped("one", one.session().history, false);
+    await flushTasks();
+    restart("one");
+    // changed while the extension was not running
+    fs.appendFileSync(path.join(repo, SERVICE), "// edited meanwhile\n");
+    world.executed = [];
+
+    const two = start("two");
+    await two.say("continue", [
+      [["read_file", { filepath: SPEC, startLine: 1, endLine: 30 }]],
+      [["create_new_file", { filepath: NEW_SPEC, contents: "x\n" }]],
+      "stop",
+      "stop",
+    ]);
+    const first = two.requests[0];
+    expect(first).toContain("Code this unfinished task had already read");
+    expect(first).toContain("return { output: String(id) };");
+    expect(first).toContain(`${SERVICE} (changed since it was last read)`);
+    expect(first).toContain("// edited meanwhile");
+    expect(first).toContain("details() wraps the id with String()");
+    // the two reads are the ones made for the resumption; the model's own ran nothing
+    expect(count("read_file")).toBe(2);
+    expect(two.outputs()[0]).toContain("Already known and unchanged");
+    expect(two.ledger().id).toBe(one.ledger()?.id ?? two.ledger().id);
+    // it stays part of that one message and is not stored with the task
+    const { workspace, id } = two.ledger();
+    expect(JSON.stringify(loadTask(workspace, id))).not.toContain(
+      "output: String",
     );
   });
 });

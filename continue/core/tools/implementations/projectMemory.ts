@@ -1,3 +1,4 @@
+import { CustomToolManager } from "../custom/manager";
 import { ToolImpl } from ".";
 import { IDE, ToolExtras } from "../..";
 import {
@@ -211,6 +212,23 @@ function taskLine(t: TaskSummary): string {
   return `- id=${t.id} [${t.status}, ${t.done}/${t.total}] ${t.request.slice(0, 160)}${files}`;
 }
 
+/** Runs of the user's own tools in this window, for `/report`: counts and errors, no output. */
+function customToolActivity(): string[] {
+  const used = CustomToolManager.getInstance()
+    .list()
+    .tools.filter((t) => t.runs > 0);
+  return used.length === 0
+    ? []
+    : [
+        `Custom tools: ${used
+          .map(
+            (t) =>
+              `${t.name} ${t.runs} runs${t.failures ? `, ${t.failures} failed` : ""}`,
+          )
+          .join("; ")}`,
+      ];
+}
+
 /**
  * The state of the current task, or of the one asked for, from its ledger. It is found by task and
  * workspace: that it was worked on in another conversation says nothing against it.
@@ -240,6 +258,7 @@ export const getTaskStateImpl: ToolImpl = async (args, extras) => {
       parts.push(
         "Agent activity:",
         ...renderMetrics(ledger),
+        ...customToolActivity(),
         `Tasks: ${outcomes}`,
       );
     }

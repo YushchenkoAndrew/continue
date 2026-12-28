@@ -14,6 +14,7 @@ import {
 import { ProfileDescription } from "../config/ProfileLifecycleManager";
 import { SharedConfigSchema } from "../config/sharedConfig";
 import { GlobalContextModelSelections } from "../util/GlobalContext";
+import type { CustomToolList, CustomToolSource } from "../tools/custom/types";
 import type { ChangeToInspect, InspectedChange } from "../edit/journal/inspect";
 import type { EvidenceVersion } from "../util/evidence";
 import type { RuntimeState } from "../util/runtimeState";
@@ -347,6 +348,8 @@ export type ToCoreFromIdeOrWebviewProtocol = {
       task?: TaskRef;
       /** The ledger the call belongs to (see util/taskLedger.ts). */
       ledgerId?: string;
+      /** The user's tool settings, sent with calls of tools that use other tools. */
+      policies?: Record<string, ToolPolicy>;
     },
     {
       contextItems: ContextItem[];
@@ -356,6 +359,20 @@ export type ToCoreFromIdeOrWebviewProtocol = {
       /** Time the tool took in core (diagnostics only) */
       durationMs?: number;
     },
+  ];
+  /** Ends a custom tool that is still running. */
+  "tools/cancel": [{ toolCallId: string }, void];
+  "customTools/list": [undefined, CustomToolList];
+  /** `permissions` are the ones the user was shown. */
+  "customTools/decide": [
+    { path: string; approve: boolean; permissions: string[] },
+    void,
+  ];
+  "customTools/setEnabled": [{ path: string; enabled: boolean }, void];
+  "customTools/reload": [{ path?: string } | undefined, void];
+  "customTools/create": [
+    { name: string; source: CustomToolSource },
+    { path: string },
   ];
   "tools/evaluatePolicy": [
     {

@@ -23,6 +23,9 @@ import Ollama from "./llm/llms/Ollama";
 import { EditAggregator } from "./nextEdit/context/aggregateEdits";
 import { createNewPromptFileV2 } from "./promptFiles/createNewPromptFile";
 import { inspectChanges } from "./edit/journal/inspect";
+import { pathToFileURL } from "node:url";
+import type { ToolPolicy } from "@continuedev/terminal-security";
+import { CustomToolManager } from "./tools/custom/manager";
 import { getTaskJournal } from "./edit/journal";
 import type { TaskRef } from "./edit/journal/types";
 import { BuiltInToolNames } from "./tools/builtIn";
@@ -163,6 +166,9 @@ export class Core {
         this.ide,
         this.messenger,
       );
+
+      CustomToolManager.getInstance().onChange = () =>
+        void this.configHandler.reloadConfig("Custom tools changed");
 
       MCPManagerSingleton.getInstance().onConnectionsRefreshed = () => {
         void this.configHandler.reloadConfig("MCP Connections refreshed");
@@ -1119,9 +1125,28 @@ export class Core {
       return { url: "" };
     });
 
-    on("tools/call", async ({ data: { toolCall, task, ledgerId } }) =>
-      this.handleToolCall(toolCall, task, ledgerId),
+    on("tools/call", async ({ data: { toolCall, task, ledgerId, policies } }) =>
+      this.handleToolCall(toolCall, task, ledgerId, policies),
     );
+
+    on("tools/cancel", ({ data: { toolCallId } }) => {
+      CustomToolManager.getInstance().cancel(toolCallId);
+    });
+
+    const customTools = CustomToolManager.getInstance();
+    on("customTools/list", () => customTools.list());
+    on("customTools/decide", ({ data: { path, approve, permissions } }) =>
+      customTools.decide(path, approve, permissions),
+    );
+    on("customTools/setEnabled", ({ data: { path, enabled } }) =>
+      customTools.setEnabled(path, enabled),
+    );
+    on("customTools/reload", ({ data }) => customTools.reload(data?.path));
+    on("customTools/create", async ({ data: { name, source } }) => {
+      const file = await customTools.create(name, source);
+      await this.ide.openFile(pathToFileURL(file).toString());
+      return { path: file };
+    });
 
     on(
       "tools/evaluatePolicy",
@@ -1244,6 +1269,7 @@ export class Core {
     toolCall: ToolCall,
     task?: TaskRef,
     ledgerId?: string,
+    toolPolicies?: Record<string, ToolPolicy>,
   ) {
     const { config } = await this.configHandler.loadConfig();
     if (!config) {
@@ -1276,6 +1302,7 @@ export class Core {
     const result = await callTool(tool, toolCall, {
       task,
       ledgerId,
+      toolPolicies,
       config,
       ide: this.ide,
       llm: config.selectedModelByRole.chat,

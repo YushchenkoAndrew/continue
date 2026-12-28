@@ -4,6 +4,7 @@ import { MCPManagerSingleton } from "../context/mcp/MCPManagerSingleton";
 import { ContinueError, ContinueErrorReason } from "../util/errors";
 import { canParseUrl } from "../util/url";
 import { BuiltInToolNames } from "./builtIn";
+import { CustomToolManager, customToolPath } from "./custom/manager";
 
 import { codebaseToolImpl } from "./implementations/codebaseTool";
 import { createNewFileImpl } from "./implementations/createNewFile";
@@ -214,6 +215,16 @@ async function callToolFromUri(
         }
       });
       return { contextItems, mcpUiState };
+    case "custom:":
+      return {
+        contextItems: await CustomToolManager.getInstance().run(
+          customToolPath(uri),
+          args,
+          extras,
+          (tool, builtInArgs, builtInExtras) =>
+            callBuiltInTool(tool.function.name, builtInArgs, builtInExtras),
+        ),
+      };
     default:
       throw new Error(`Unsupported protocol: ${parsedUri?.protocol}`);
   }

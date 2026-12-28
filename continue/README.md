@@ -1,0 +1,355 @@
+# Continue — Local Agent Edition
+
+A fork of [Continue](https://github.com/continuedev/continue) for people who run the agent on a **small local model with a small context window** (for example Gemma 4 26B-A4B on llama.cpp at 32-64K). Autocomplete is unchanged. The agent tooling is rewritten so that it works inside that budget.
+
+The upstream project is read-only and no longer maintained; this fork keeps it usable. License: Apache-2.0.
+
+## What was wrong, and what changed
+
+| Problem with a 32K model                                                       | What this fork does                                                                                                                                                                                                                                               |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Large files crash the agent or get "too large" errors                          | `read_file` returns a **window** sized to ~18% of the model's context, with line numbers and a note saying which `startLine` to use next. It never errors on size. `file_outline` and `read_symbol` let the model read one function or class instead of the file. |
+| Edits rewrite whole files, slowly                                              | New small-footprint edits: `replace_lines`, `insert_lines`, `multi_edit`, and `apply_patch` (context-anchored, multi-file, all-or-nothing). No LLM "apply" step. The legacy whole-file edit tools are off by default.                                             |
+| The model greps/seds in the terminal instead of using the index                | A terminal guard rejects `grep`, `rg`, `cat`, `head`, `tail`, `find`, `sed -n` and `sed -i` with a message pointing at the right tool. Search tools are cheaper and always allowed.                                                                               |
+| New chat means the agent forgets everything                                    | Per-project memory files, task state, and automatic **context compaction** that keeps the latest request verbatim.                                                                                                                                                |
+| Endless thinking / repeating the same step                                     | Loop detection aborts the stream, retries once without reasoning, and refuses a third identical tool call.                                                                                                                                                        |
+| Slow, shallow code navigation                                                  | VS Code language-server tools (definition, references, rename, call hierarchy, ...) and a cheap project graph.                                                                                                                                                    |
+| Autocomplete misses what is above the window; stalls on slow context sources   | Cheap structural context for autocomplete (enclosing scope, imports, nearby declarations), per-source time budgets, no extra model calls. See [Autocomplete](#autocomplete).                                                                                      |
+| Large-file edits feel slow; `Document ... not found in AST tracker` errors     | Diffs run only on the changed region, the editor is written only for the changed lines, and the AST tracker lifecycle is fixed. See [Edit performance](#edit-performance).                                                                                        |
+| Big tasks lose their thread; the agent guesses instead of asking               | `update_plan` checklist with progress, `ask_user` questions in the chat, and `AI-TASK` markers for unfinished work. See [Planning and questions](#planning-and-questions).                                                                                        |
+| The agent ends an implementation request with analysis; no idea how far it got | An execution guard that pushes analysis-only answers into the change, a live **Implementation Progress** panel, and short live activity titles. See [Progress and execution](#progress-and-execution).                                                            |
+
+## Tools
+
+Defaults are intentionally short to keep token cost low. Policies shown are the defaults; change them in Continue's tool settings.
+
+**Read and navigate** (no permission needed)
+
+- `read_file` — windowed, numbered, never "too large".
+- `file_outline` — symbols with line ranges. `read_symbol` — one symbol's body.
+- `codebase` — semantic search over the index, output bounded by the read budget.
+- `file_glob_search`, `grep_search`, `ls`, `view_diff`, `read_currently_open_file`.
+
+**Language intelligence** (VS Code providers; needs the language extension for your language)
+
+- `find_definition`, `find_references`, `get_type_definition`, `get_implementations`, `get_hover_info`, `get_call_hierarchy`.
+- Results are paginated (`limit` default 20, max 50, `offset`). Target a symbol with `symbol` plus optional `line`, or with `line` plus `column`.
+- `rename_symbol` — computes the rename edits and opens them in Continue's normal diff review, one file at a time. It never applies anything silently.
+
+**Project understanding** (no LLM calls, no extra services)
+
+- `project_map` — layout, entry points, manifests, key directories.
+- `dependency_graph` — import edges for a file or the project. Edges from resolved import statements are verified and carry line numbers; text-match fallbacks are labelled `INFERRED`.
+- `prepare_context` — for a task description, gathers relevant files, outlines, imports, references, name-matched tests, memory and docs pointers in one bounded result.
+
+**Editing** (all go through Continue's existing diff review)
+
+- `replace_lines`, `insert_lines` — line-addressed, line-number prefixes from `read_file` are stripped automatically.
+- `apply_patch` — `*** Begin Patch` / `*** Update File:` / `@@ anchor` / `*** Add File:` format. Exact match first, then whitespace-tolerant with re-indent. Ambiguous or stale hunks are rejected with a message, not guessed. Line endings and trailing newline are preserved. Multi-file patches are reviewed file by file.
+- `multi_edit`, `create_new_file`.
+
+**Memory** (stored in `<workspace>/.continue/memory/`)
+
+- `get_project_memory`, `update_project_memory` — durable conventions and facts (`project.md`).
+- `save_task_state`, `get_task_state` — progress for the current task (`task.md`).
+- `update_plan` — see [Planning and questions](#planning-and-questions); the plan is stored in the same `task.md`.
+- Entries are tagged `[verified]` or `[assumed]`, deduplicated, capped (25 per section, 300 chars each, 6000 per file). Secrets and code blocks are rejected. A one-line hint is added to the system message only when these files exist.
+
+**Web** (default: ask permission)
+
+- `web_search` — DuckDuckGo HTML endpoint, no API key. Queries containing secrets or code are refused, so private source never reaches the provider. An optional `library` argument looks up the installed version from your lockfile/manifest.
+- `fetch_url` — HTTP(S) only. Local and private-network addresses are rejected (DNS result and every redirect are re-checked), 15 s timeout, 2 MB cap, readable text as markdown, labelled as untrusted content.
+
+**Git** (read-only; no permission needed; only sent to the model once the conversation is about Git)
+
+- `git_status`, `git_log`, `git_show`, `git_diff`, `git_file_history`, `git_blame`, `git_changed_files`, `git_search_commits`. Results are compact text, paginated (`limit`/`skip`) and bounded (a patch is cut at 40,000 characters in total and 300 lines per file; lock files, generated output, binary files and secret-like files such as `.env` or `*.pem` are listed with counts but their content is never shown).
+- Never changes the repository and never contacts a remote: only `status`, `log`, `show`, `diff`, `blame`, `rev-parse`, `merge-base` and `rev-list` can run, git is started with an argument array (no shell), revisions and dates are validated, paths must lie inside the workspace folder and the repository, and lazy fetching and credential prompts are switched off. Commit messages, file names and code are marked as untrusted data in every result.
+- Hardened against hostile repositories (each point has a test with a hostile configuration or a planted program):
+  - **No program from the repository or its configuration is started.** `filter.*` commands from `.git/config` (run by git when it compares files), external diff drivers, textconv (also for `blame`, which runs it by default), `gpg.program` for signed commits, aliases, pagers, hooks, fsmonitor, credential helpers, submodule recursion and `core.sshCommand` are switched off for every call. `.gitattributes` can only _name_ a filter or driver; without a command for it in the configuration nothing runs.
+  - **git itself is found only through absolute PATH entries.** Empty or relative entries (`""`, `.`, `bin`) are dropped, because they would resolve inside the repository, where a checked-out `git`, `sh` or `less` could be planted. The executable is resolved once and started by absolute path.
+  - **git-lfs is not run by default**, because it is an executable that a `PATH` or filter setting can replace. While the repository's LFS filters are skipped, files tracked by LFS can show up as modified in `git_status` / `git_diff`, and those two results say so. To run LFS filters anyway, set `CONTINUE_GIT_LFS_PATH` to the absolute path of a program you trust (not inside the repository, not group- or world-writable, not in a writable directory). It is then run by absolute path as `clean`/`smudge --skip`/`filter-process --skip`; note that `git lfs clean` writes into `.git/lfs/objects`, so that opt-in is the one case where a Git tool call touches `.git`.
+  - Limits of this: it was tested on Linux with git 2.43. The planted-executable protection on Windows (where the search order differs) is implemented but not tested there. Other settings in the repository's own `.git/config` that do not start programs are treated as yours, like in any git you run yourself. This is a defence against the execution paths listed and tested, not a proof that no other path exists.
+  - Obvious secrets inside any output (private keys, AWS and GitHub/GitLab/Slack tokens, `sk-` keys, JWTs, passwords in URLs, `password = ...` assignments) are replaced by `[REDACTED ...]` in addition to the secret-file rule.
+- Handles several workspace folders (pass `repo=<folder name>`), linked worktrees, detached HEAD, repositories without commits, and workspaces that are not Git repositories (a plain message).
+- Context providers `git` (status and recent commits) and `commits` (pick a recent commit, uncommitted changes, staged changes, or this branch against main/master) can be added to `context:` in your config (`- provider: git`, `- provider: commits`). The existing `diff` and `commit` providers are unchanged. Nothing is loaded until you add one to a message.
+- `/report [scope]` writes a report from real repository activity (`/report since 2026-12-01`, `/report between abc123 and def456`, `/report since main`, `/report uncommitted`, `/report this week brief`). It instructs the model to inspect diffs rather than trust commit messages, to cite hashes and files, to label committed / staged / uncommitted / unverifiable work, and never to state test results it did not see.
+
+**Verification** (never automatic)
+
+- `find_tests` — locate relevant tests by name/import. `run_tests`, `run_checks` (lint, typecheck, build) — commands are picked from your project's scripts/config and run without a shell, 5 minute timeout, condensed output (full log by `logId`).
+- `run_tests`/`run_checks` are refused unless **your latest message asks for them**. The agent is also told not to write tests unless asked.
+
+## How the loop and context protections work
+
+- **Loop guard.** A repeated tail block in the stream, or reasoning beyond ~20% of the context, aborts generation. The partial output is dropped, the request is retried once with reasoning off and a "take a concrete action" nudge. A second trip shows an error instead of spinning. A third identical consecutive tool call is refused.
+- **Auto-compaction.** At ~70% context use (or after pruning), older steps are summarised into a briefing; the last two assistant steps and the latest user request are kept verbatim. This runs at most once per history length.
+- **Read budget.** `clamp(18% of contextLength, 1200..12000)` tokens per read. It scales with the `contextLength` you set on the model.
+
+## Planning and questions
+
+Both tools add one short schema each to the agent's tool list; they cost nothing else unless the model calls them.
+
+- **`update_plan`** is for complex work (the description tells the model to skip it for simple tasks). The first call creates a checklist (objective, approach, affected files, steps with optional dependencies, risks, completion criteria). Later calls send only `set:[{step,status}]`, so the plan is updated, not recreated. The chat shows it as a checklist with `Progress: n/N`. The plan lives in `.continue/memory/task.md` (sections `plan`, `approach`, `criteria`, `risks`, plus `done` and `remaining`, which are kept in step), so a new chat can resume it through `get_task_state`. When the conversation is compacted, the latest checklist is copied into the summary verbatim.
+- **`ask_user`** shows a form in the chat: multiple choice (single or multiple), free text, and a custom answer next to the options. It needs no approval, the agent waits, and when you answer the same task continues. At most **6 questions per task** (counted since your last typed message); after that the call is refused and the agent is told to choose a default and state it.
+- **`AI-TASK` markers.** For multi-stage work that may span sessions the agent leaves `// AI-TASK [INCOMPLETE]: <what remains>` at the unfinished spot. It is told to search for existing markers first (no duplicates) and to remove one only after verifying the work. When every plan step is `done`, `update_plan` searches the workspace for remaining markers and reports them instead of "all steps done". Markers are ordinary comments you can grep for or delete.
+
+## Progress and execution
+
+None of this adds an LLM call, and nothing is added to the request when you are not asking for an implementation.
+
+- **Execution guard.** In agent mode, a request that asks to implement, fix or change something gets a short extra instruction: reading is preparation, call `update_plan` after reading for multi-step work, and mark steps done only after changing files. If the model ends a turn without having changed anything ("I am ready to implement..."), the partial answer is discarded and the turn is re-run once or twice with an instruction to make the change, state exactly what is missing, or ask with `ask_user`. After 6 reads (10 for simple requests) without a plan or a change, the model is told to stop exploring. A plan with open steps and no blocked step gets a "continue" push instead of ending the turn. Questions and pure analysis requests are left alone. The same detection is used for any project; nothing is specific to one scenario.
+- **Execution state, separate from the plan.** The panel is driven by a state derived from what actually happened in the task (finished tool calls, their errors, pending questions, the stream), not by text the model writes. `update_plan` supplies only the step list. A step counts as completed only through a real change: `update_plan` refuses to mark an edit step done when no file was changed since the last plan update, and a started or failed tool call never advances anything. "Review the changes" completes after a read-only check following the last change (or the final answer), and "Report" only after the final answer; if the agent asks you something it shows **Waiting for your input**, an errored last call shows **Failed**, an unfinished stopped task shows **Paused**. A step can be `pending`, `in_progress`, `done` or `blocked`; a blocked step needs a short note.
+- **Implementation Progress panel.** Above the input: `Agent task — Executing`, `done / total`, a progress bar, and a step list (Analyze, Create the plan, your plan steps, Review, Report) with the current step and its live activity highlighted and blocked steps with their note. It appears as soon as the agent uses tools for a larger task, even before a plan exists; small tasks get a one-line summary instead. It is derived from the chat history, so it survives switching conversations and compaction (the plan is also stored in `.continue/memory/task.md`, and a new chat that continues earlier work is pointed at it and resumes at the first unfinished step). It re-renders only when the state changes.
+- **Plan fields are normalised, not rejected.** `update_plan` flattens multi-line or code-fenced text in `objective`, `approach`, `risks`, `files` and step text, and trims long text, so a verbose field can no longer make the whole plan fail. Secrets are still refused.
+- **Activity titles.** While the agent is working, the toolbar shows a short, specific title instead of "Generating": the running tool with its file or query ("Reading user.service.ts", "Searching for 'stages'"), "Writing the response", the current plan step, or "Analyzing the request" while the model is thinking. Titles are derived from tool names and arguments locally; nothing is shown when idle.
+
+## Tool configuration notice
+
+On startup and whenever the chat model changes, the extension checks whether your configuration needs a change for the agent tools. Tools that register themselves (every built-in tool) never ask for anything. The one check today: if the chat model is not recognised as tool-capable and has no `tool_use` capability, the agent falls back to describing tools in the prompt, which costs tokens and is less reliable with small local models.
+
+When that applies, a notice appears above the input with **Review changes**, **Update configuration** and **Later**:
+
+- **Review changes** shows exactly what would be added.
+- **Update configuration** inserts one `- tool_use` line (or a `capabilities:` block) under your model in the active `config.yaml`. Nothing else in the file is touched: comments, order and formatting stay as they are. Nothing is changed in VS Code `settings.json`.
+- **Later** hides the notice for a day. A change you applied or dismissed is never offered again, and a configuration that already works shows nothing.
+- If the file cannot be edited (read-only, managed by Nix or Home Manager, or the model comes from a hub block), the notice shows the lines to add by hand instead. Edit your Nix source to include `capabilities: [tool_use]` for the model.
+
+## Chat appearance
+
+The chat panel uses a quiet, text-first layout that follows the active VS Code theme (light, dark or high contrast); no colours are hard-coded. Messages and the composer use a thin neutral border and a faint fill derived from the editor foreground (`--chat-border`, `--chat-fill`, `--chat-radius` in `gui/src/index.css`). Sent messages are a soft block, tool calls and thinking are single muted lines, and while the model is working the composer border pulses once per couple of seconds instead of cycling through colours. The progress panel, tool-configuration notice and `ask_user` form share the same surface. A one-line header above an ongoing conversation shows its title, the model and a "new session" button. With no bookmarked slash commands the empty chat offers four starting points that only fill the composer. In a wide editor tab the conversation is kept to a readable width. No setting is needed.
+
+## Activity timeline and thinking
+
+While the agent works, the chat shows what it is doing as one continuous timeline (a thin vertical line with a dot per step), without a single model call or poll behind it. Everything is derived from the events the app already has.
+
+- **Thinking** is the reasoning the provider actually streamed, shown with a small label and a quiet accent colour (`--chat-thinking`, from the theme's purple chart colour). While it streams, its newest two lines stay visible even when collapsed; click to expand the whole trace. If a provider exposes no reasoning, no thinking block is shown. In that case a single line with the current activity (the same text as the progress panel) covers the wait before the first tool call or text. Nothing is reconstructed or invented.
+- **Tool activity** is one compact row per call: an icon, the action (`Searching code`, `Reading`, `Editing`, ...), the file, query or symbol as code, and a status (Running with elapsed time, Awaiting approval, done with a check, Failed). When the call finishes, a one-line result is taken from what the tool really returned, for example `Found 8 matches in 4 files`, `Read 240 lines`, `Updated 2 sections` or `Found 5 results`. Where a result does not say enough, the line says less. A failed call shows a short error and the full text behind the expander. Arguments and the full output are behind the expander too, so large outputs never flood the conversation.
+- **Grouping:** several calls in one turn are grouped under `Performed N actions · 2 searches · 3 reads · 1 edit` and can be collapsed. Edits, the terminal and the plan keep their existing diff, terminal and checklist views inside the timeline.
+- **Elapsed time** is measured in the chat from the moment a call is seen running until it is seen finished. Calls that were already finished when a session is reopened show no time.
+- **Implementation Progress stays the task-level view** (planned steps, executing / waiting / paused / failed / blocked, derived from real tool events); the timeline is the step-by-step record of what ran. Neither reads progress from model-written text.
+
+## Custom tools
+
+Your own tools for the agent: one JavaScript file each, in `.continue/tools` of a workspace or `~/.continue/tools` for all of them. A file is found when it is saved, runs in a sandbox after you approved what it asks for, and reaches the model like a built-in tool. **Continue: Create Custom Tool** writes a starter file; Settings → Tools lists what was found and what went wrong. API, permissions and five complete examples: [`core/tools/custom/README.md`](core/tools/custom/README.md).
+
+After pulling this change run `npm install` in `core` (two new packages with the sandbox engine) and rebuild `packages/config-yaml`, which gained the optional `customTools` block.
+
+## Council (opt-in)
+
+An agent-mode toggle (the people icon next to the model picker) that has several agents analyse a task before the normal agent starts. It is off by default; with it off nothing changes.
+
+How a run goes: context is prepared once (`prepare_context`, read-only) and shared; the proposing agents each write a structured plan independently; a reviewer scores the proposals blind (shuffled, labelled A/B); the cited file and line references are checked by code, not by a model; scores are weighted and normalised (correctness 35, requirements 25, maintainability 15, performance 10, security 10, simplicity 5); an optional judge is asked only when scores are close, a reviewer disagrees, or `requireJudge` is set. The result is assembled by code into a plan that is added to the agent's system prompt for that turn only. The council never edits files: implementation goes through the normal agent, diffs and approvals. If fewer than two proposals are produced, or nothing is adequately supported, the normal agent runs without a plan.
+
+With no configuration it uses three agents on the selected chat model (architect, an independent alternative, a reviewer). To use different models, add an optional block to `config.yaml`; every field is optional:
+
+```yaml
+council:
+  execution:
+    maxAgents: 3
+    timeout: 300000
+  context:
+    maxContextPerAgent: 12000 # tokens, capped by the smallest model window
+    maxOutputTokens: 2048
+  selection:
+    requireJudge: false
+  agents:
+    - { id: primary, role: architect, model: qwen3.5-9b }
+    - { id: alternative, role: alternative-thinker, model: qwen3.5-9b }
+    - { id: reviewer, role: code-reviewer, model: qwen3.5-9b }
+    - { id: judge, role: judge, model: gemma-4-26b-a4b }
+```
+
+`model` is the title of a model with the chat role. Run is sequential (one request at a time, which suits a single llama.cpp slot); the shared context comes first and is identical for every agent so the server can reuse its prompt cache. `parallel`/`hybrid` modes, a revision round (`maxRounds`) and reputation are not implemented yet and are ignored.
+
+After pulling this change rebuild `packages/config-yaml` (`npm run build` there) before building core and the GUI, because the schema gained the `council` block.
+
+## Edit safety
+
+- **Stale files.** The GUI remembers what the model last read or wrote of each file (a fingerprint, not the text). If the file differs when the model next edits it (format on save, your own edits), the edit is not applied. The model is handed the file's current content with line numbers (or told to read the part it needs, for large files) and redoes the edit. This guards `edit_existing_file`, `single_find_and_replace`, `multi_edit`, `replace_lines` and `insert_lines`. It costs one file read per edit and no model call. A file the model has not read in the current window is not guarded.
+- **Cut-off tool calls.** If the output limit ends a stream inside a tool call (for example a long `create_new_file`), the call is reported to the model as cut off, with advice to work in smaller pieces, and its broken arguments are no longer sent back to the server. llama.cpp answers HTTP 500 "Failed to parse tool call arguments as JSON" for those. If it keeps happening, raise the model's `maxTokens` in its completion options.
+
+## Autocomplete
+
+The prompt format (FIM) and the number of tokens are unchanged; what changed is what fills the existing budget and how long it takes to gather.
+
+- **Structural context.** For code that fell outside the prompt window, autocomplete adds a short block: the enclosing scope chain (class/function headers up the indentation), the file's imports, and nearby sibling declarations. It is pure string work, with no parsing, I/O or model call, and is capped at half of the remaining prompt budget (max ~1600 characters).
+- **Time budgets.** Import definitions, root-path context, opened files, clipboard and static context each have a 60-120 ms budget; a source that is slow is skipped for that request instead of delaying the suggestion. Completions that continue the middle of a line also skip clipboard and opened-file context.
+- **Opened files** are cached for 5 s (shared in-flight reads), limited to the 4 most recent, instead of being re-read on every keystroke.
+- **Deterministic prompts.** Snippet order is no longer shuffled, so identical situations give identical prompts.
+- **Cancellation.** A request aborted while context was being gathered never starts inference. The parse tree is freed after each request.
+- **Measuring.** Each outcome carries `contextTime` (ms before inference starts) next to `time`.
+
+### Autocomplete, Phase 4
+
+- **Cache first.** A request whose answer is already cached is answered immediately: no debounce, no context gathering, no prompt rendering. The cache is keyed by model, language, whether multiline is allowed, the code after the cursor, the prompt format and the generation settings, and it is reused when you backspace or move back to a spot you already visited. Entries expire after 30 minutes; the cache holds at most 1000 entries. Because the lookup happens before context is gathered, a hit does not depend on which snippets would have been used today.
+- **Manual trigger** (`Continue: Force Autocomplete`) skips the debounce and the cache, so it always asks the model again, and it does not reuse a running generation.
+- **Abandoned requests are cancelled.** If the editor cancels a request and no newer request starts within `debounceDelay + 400 ms`, the model request is aborted. Before, an abandoned generation kept a single-slot llama.cpp server busy until the next completion request. A request that continues what was typed still reuses the running generation.
+- **Stale answers.** The extension remembers the document version, cursor and the text around it when a request starts. A suggestion that arrives after the document or cursor changed in a way that no longer fits (and was not cancelled by VS Code) is dropped; if you typed the first characters of the suggestion, the rest is shown; an edit far away from the cursor does not discard it.
+- **Context profiles.** `tabAutocompleteOptions.contextProfile`: `rich` (default, previous behaviour) or `fast`, which does not parse the file, skips enclosing-scope, clipboard, opened-file and static context and gives imports a 40 ms budget. Use `fast` on huge files or slow machines.
+- **Prompt format.** `tabAutocompleteOptions.fimFormat` selects a built-in format by id (`qwen`, `qwen-single-file`, `stable-code`, `starcoder`, `codestral`, `deepseek`, `codellama`, `codegemma`, `codegeex`, `seed-coder`, `granite4`, `hole-filler`); `template` still overrides everything. Qwen models whose name has no `coder` (qwen3, qwen3.5) used the StableCode tokens before; they now use Qwen's `<|fim_prefix|>` tokens. This could not be checked against your model here: if your model answers badly, set `fimFormat` or `template` explicitly.
+- **Post-processing** drops special tokens the model leaked (`<|endoftext|>`, `<|fim_*|>`, `<|im_end|>`, ...) and a first line that repeats the line above; it never removes brackets, semicolons or whitespace because they look redundant.
+- **Recently edited code** (the last three places you edited, from the in-memory document, never from disk) is used as context again; the upstream tracker had been disabled.
+- **Autocomplete Inspector** (`Continue: Autocomplete Inspector`, off until you switch it on): counters (requests, cache hits, superseded, cancelled, stale, no completion, discarded, errors, handed to VS Code, accepted) and the last 200 requests with the reason each ended and which context sources were used or skipped. It never contains code, prompts, completions or file paths. "Handed to VS Code" is all the extension can know: whether VS Code drew the suggestion cannot be observed, and the report says so. `Continue: Turn Off Autocomplete Inspector` clears it.
+
+### Autocomplete, Phase 5
+
+- **llama.cpp `/infill`** (`tabAutocompleteOptions.useNativeInfill: true`, off by default). Sends prefix and suffix to the server's own FIM endpoint and falls back to the normal request when the server has no `/infill` or the model has no FIM tokens. For Qwen2.5-Coder the server builds almost the same prompt as Continue, so expect the same answers and speed.
+- **Prompt order.** Context that changes between keystrokes (recently edited code) now comes last, so llama.cpp can keep more of the prompt cached.
+- **Server setting worth trying.** `cache-reuse = 64` in the llama.cpp preset for the autocomplete model lets the server reuse the cache after the prompt window moves.
+- **Cache.** `cachePersist: false` keeps completions in memory only; `cacheRetentionMinutes` sets how long they live. `Continue: Clear Autocomplete Cache` empties it. Saving a file drops the entries whose context came from it. See [NETWORK.md](NETWORK.md).
+- **Numbers.** `Continue: Autocomplete Statistics` reports requests, acceptance, latency, cache hits and generation speed, without any code.
+- **Benchmark your server:** `node scripts/llm-bench.mjs --file <a source file>` (options are listed at the top of the script).
+
+## Commit messages and model status
+
+- **`Continue: Generate Commit Message from Staged Changes`** (also the sparkle button in the Source Control title bar). The selected chat model sees the staged diff only, with credentials masked and secret or generated files withheld. The message goes into the commit box for you to edit; nothing is ever committed.
+- **Model status bar item.** Shows the chat model, whether it is waiting, generating or failed, and tok/s when llama.cpp reports it. Click it for details. It sends no inference requests; it asks a local router for the model's state when you select a model and when you click.
+
+## Editing engine
+
+Insert, replace and apply-diff actions from the chat and the command palette share one engine (`core/edit/proposal`, `extensions/vscode/src/editEngine`):
+
+- A **proposal** is a list of text changes against the document as it was proposed, each with its original text and a little surrounding text. Before anything is applied the engine checks it against the document as it is _now_: unchanged place, or the original text found again exactly once, otherwise a conflict (not applied, nothing guessed). Changes that would do nothing, that are already present, or that overlap are reported, not applied.
+- **Preview.** By default a diff opens and asks Apply/Cancel; the file is not touched until you apply (`continue.editEngine.preview`). If the file changed while the preview was open, the proposal is checked again and a conflict is reported rather than applied.
+- **Apply.** One `WorkspaceEdit` with only the changed ranges: one undo step, line endings and indentation of the file respected (a block pasted from chat is re-indented to the target line and converted between tabs and spaces when its own indentation is consistent).
+- **Chat code-block actions:** Insert at cursor (never deletes: a selection is left alone), Replace selection, Replace function or class at cursor, Insert at… (before/after the enclosing function, end of the enclosing class, with the imports, end of file), and for `diff` blocks Apply patch (hunks found by content, line numbers only break ties; pick hunks; several files get one combined preview; new and deleted files are handled).
+- **Symbols** come from the shared symbol index (language server and/or syntax tree), not regular expressions.
+- **Edit history** (`Continue: Edit History`): what the engine changed in this window, with revert. Revert only touches the text the edit wrote; if you changed that text since, it is a conflict. It lives in memory only and is not a replacement for Git or undo.
+- **After an edit:** it warns if the edit added errors and offers to revert it (`continue.editEngine.checkDiagnostics`); optionally formats only the written lines (`formatAfterApply`) or organizes imports (`organizeImportsAfterApply`). `Continue: Add Missing Imports` applies the language service's own import fix only when it offers exactly one import for an error; `Organize Imports` and `Remove Unused Imports` call the language service. None of these asks a model.
+- **Selection Actions** (`Continue: Selection Actions…`): Explain, Fix, Refactor, Optimize, Add tests, Add docs, Wrap in error handling, Generate implementation, custom instruction. Edits stream through the existing edit mode; Explain and Add tests go to the chat.
+- **Apply Last Edit Elsewhere** (`Continue: Apply Last Edit Elsewhere`): a model-free "next edit": finds other places in the file where the text the last edit replaced occurs and offers the same replacement there.
+
+Not changed: the streaming vertical diff of the Edit mode still writes into the open document while it streams and reverts on reject (see Limitations).
+
+## Task history and revert
+
+Every change the AI makes to a file is recorded under the request that asked for it, stays after a restart, and can be taken back. Open it with `Continue: Task History`, or from the button on the chat history page.
+
+**What is recorded.** Agent edit tools (`edit_existing_file`, `single_find_and_replace`, `multi_edit`, `replace_lines`, `insert_lines`, `apply_patch`, `rename_symbol`, `create_new_file`, `create_rule_block`), the chat code-block actions (Apply, Insert at cursor, Replace selection, Replace function or class, Insert at, Apply patch), Edit mode, and the plan and project memory files (marked as agent notes). Proposals you rejected, edits that failed and conflicts are recorded too, and a task with any of those is not shown as completed.
+
+**What is not recorded.** Files changed by `run_terminal_command` or by MCP tools (the task carries a note saying so), autocomplete and next-edit suggestions you accept, and the language service's `Organize Imports` / `Add Missing Imports`.
+
+**Safety.** An edit is checked against the file as it is when it is applied. If you typed elsewhere in the file in the meantime, your typing is kept; if you typed where the edit goes, nothing is written and the agent is told why. While a file has an inline diff waiting, nothing else edits it.
+
+**Revert** works per operation or per task, shows the result first and asks. It removes only the lines the operation wrote: later edits of yours stay. Where those lines were changed since, that operation is left alone and listed; the others are still reverted, and the task shows as partly reverted. A file created by the AI is only deleted if its content is still what the AI wrote; a deleted file is only restored if nothing is there now. A revert is itself recorded. Renames made in the editor are followed; renames made outside VS Code are not.
+
+**Storage.** `~/.continue/task-history`, on this machine only: changed lines with a little context, not copies of your files (a file the AI created or deleted is all changed lines, so its content is kept in order to check or restore it). Files that look like secrets (`.env`, keys) are listed without their content and cannot be reverted. Changes over about 400,000 characters are listed without content. `continue.taskHistory.maxTasks` (200) and `continue.taskHistory.maxDays` (30) bound it, as does a 50 MB cap. `Continue: Clear Task History` removes this workspace's tasks.
+
+**Limits.** A change to several files is one `WorkspaceEdit`, but VS Code does not guarantee that file creations and deletions roll back together with it: if something fails part way, what was written is put back, and any file that could not be is named. If you use Ctrl+Z on an AI change, reverting it later reports a conflict instead of doing anything. This is not a replacement for Git.
+
+## Edit performance
+
+- The line diff trims the unchanged start and end of the file first and diffs only the changed region.
+- Applying a diff replaces only the changed lines in the editor (falls back to the whole range if the document is not in the expected state), so the language server and tokenizer are not re-fed the entire file.
+- The full new file text is no longer sent to the chat UI a second time when an edit starts; the final text arrives once, at the end.
+- If an edit takes 400 ms or more, a single line is logged to the extension host output: `[perf] instantApplyDiff 812ms (diff=40ms, edit+decorate=700ms, ...)`. Nothing is logged for fast edits.
+
+The Next Edit AST tracker no longer holds a parse tree per file revision forever (trees are freed and history is capped at 4), file paths are normalised so a document is found whichever form of its URI is used, and Next Edit work (chain reset, cursor-move handling, editor-change handling) is skipped entirely when Next Edit is not enabled.
+
+## Performance diagnostics
+
+Every user request gets a request id and a small trace: time per stage and a few counters. Nothing is logged except durations and counts (no prompts, answers, source, file names or message contents), nothing is written to disk and nothing is sent anywhere.
+
+- **Reading it:** one line per finished request goes to the webview console (`[perf] 8.4s total · model 7.1s · tools 0.6s · extension/GUI 0.5s · 4 LLM req · 6 tool calls · 14 IPC`). For the full breakdown: `localStorage.setItem("continue.perf", "1")` in the webview devtools, reload, and a collapsible line appears under the last answer. In the devtools console, `copy(__continuePerf())` copies the last 20 requests as text, and `copy(__continuePerf("csv"))` as CSV (one row per request, every column in milliseconds or plain counts, no content).
+- **Wall-clock versus cumulative:** the total is wall-clock and is split into _model_ (time to first token + generation), _tools_ (the union of the time intervals in which at least one tool ran, so tools running in parallel count once) and _extension/GUI_ (what is left: context preparation, waiting between steps, reducer, IPC outside tools, saving). The cumulative sums (tool time of all calls added together, IPC time added together) are shown separately and marked as such; they can be larger than the wall-clock time and are never used as a share of it.
+- **Segments:** when the agent stops for you (a tool waiting for approval, a diff you review, a question), the request ends there and your decision time is not counted. What happens after your answer is the next segment of the same turn (`turn 7 · segment 2`, `waited for you 12.0s`), so the overhead numbers are not inflated by how long you took to read a diff.
+- **Stages:** preprocessing and context collection, prompt construction, token counting/pruning round trip, wait before dispatch, model time to first token, generation, time _between_ model steps (end of a step to the next dispatch: tool-result handling, compaction, bookkeeping), reducer time, tool pre-checks (stale-file guard), tool execution (and the part spent in core), edit application (how long until the edit was ready in the editor), saving the conversation, and main-thread long tasks (>50 ms) as a measure of UI blocking.
+- **IPC:** the number of messages sent to the extension host and the time they took, per tool execution and per request, by message type (names and counts only), e.g. `IPC 14 calls (wall 38 ms, cumulative 61 ms): readFile x4, fileExists x3, ...`.
+- **Counters:** model requests, tool calls and errors, file reads and repeated file reads, approximate prompt size, cache hits/misses, retries, cancellations, streamed chunks and the state updates they became.
+- Model server timings (prompt processing, prompt-cache reuse) are not part of the trace; read those from the llama.cpp server log. Rendering time in the browser is not part of the trace; the Markdown render benchmark below measures it separately, and long tasks remain the in-app proxy.
+
+### Streaming Markdown rendering
+
+While an answer is streaming, only the part of it that can still change is re-parsed. Before this, every update (up to 20 per second) rebuilt a Markdown processor and ran the whole message through parsing, math, syntax highlighting of every code block and React conversion, so the cost of one update grew with the length of the answer and a 100 KB answer saturated the UI thread in a real browser.
+
+- **How it works:** the streaming text is split into top-level Markdown blocks by a real parser (`mdast-util-from-markdown`, already a transitive dependency; no second Markdown implementation). Blocks before the last one are final: each is rendered once and kept (`React.memo`, keyed by its start offset). Only the last block, the one still receiving text, is parsed again on every update. Code block numbering (`data-codeblockindex`), the "last code block" flag and the code block toolbars behave as if the message was rendered in one piece.
+- **Open code fences:** while a fence is not closed, the block is shown as plain code without syntax highlighting (highlighting a half-written block is wasted work and flickers); it is highlighted when the fence closes.
+- **When it finishes:** the message is rendered once more in one canonical pass, exactly as a message loaded from history. A test checks that the DOM is identical to the one produced by the incremental path, so nothing visibly changes at the end except that the last block may be highlighted if it was still open.
+- **When it falls back:** if the text contains something whose meaning can depend on text far away (raw HTML, link reference definitions `[x]: ...`, `$$` math, indented code blocks, empty list items), the message is rendered as one block for the rest of the stream, the way it was before. Code samples inside fences never trigger this. Incomplete syntax (an unclosed fence, a half-written link, a one-row table, a list that continues, an unclosed inline code span) is handled by never finalising a block until a later block proves it complete, and by holding back when the last line is a bare list marker or a lone number.
+- **Not changed:** the 50 ms chunk batching, the stop/cancel handling, partial-answer preservation and the thinking/tool-call boundaries. Only the renderer was changed. Every code block toolbar used to subscribe to the entire chat history (so each streamed token re-rendered all of them); it now subscribes to the history length only.
+- **Tests:** `markdownSegmenter.test.ts` (including a randomized character-by-character comparison against one-shot segmentation) and `streaming.test.tsx` (randomized chunking against a single-pass render: identical DOM; stop in the middle of a block; messages replaced; fallbacks; a bound on the amount of text parsed).
+- **Measuring it:** `gui/bench` is a harness that mounts the real chat component on the real store, reducer and chunk batcher in a real Chromium (Playwright) and streams recorded responses at 10 to 80 tokens per second. See `BENCHMARK.md` ("Rendering benchmark"). The numbers it produces are for Chromium in a sandbox, not for VS Code's Electron; run it on your own machine for numbers that apply to you.
+
+### Comparing two runs
+
+1. Same model, same server flags, same repository state, same prompt. For a cold run restart the llama.cpp server (empty prompt cache) and reload the window; for a warm run repeat the identical request without restarting.
+2. After each run, in the webview devtools: `copy(__continuePerf("csv"))`, paste into a file named for the build and the run (`before-cold-1.csv`).
+3. Repeat at least 3 times per condition and compare medians, not single runs; local models vary a lot between runs.
+4. Compare `totalMs`, `modelMs`, `toolWallMs`, `overheadMs`, `betweenStepsMs`, `ipcCalls` and `ipcWallMs`. Model time should be the same in both builds (if it differs the runs were not comparable); the extension changes show in `overheadMs`, `betweenStepsMs` and `ipc*`.
+5. `BENCHMARK.md` has the full procedure, the scenarios and a results template.
+
+What changed because of what was found (see also the notes in the code):
+
+- The conversation was saved once per model step after a tool call, back to back, when the turn had already finished (nested stream wrappers each saved on the way out). It is saved once per turn now.
+- Streamed chunks are delivered to the UI at most every 50 ms (the first one at once) instead of one state update per token. Chunks are **not merged**: the batch is applied by the reducer one chunk after the other, exactly as if they had arrived separately, so leading-whitespace handling, `<think>` detection and tool-call fragments behave identically (a randomized equivalence test checks this against the real reducer). Text that is still waiting when you press stop is not delivered afterwards.
+- A bug in the reducer was fixed on the way: a chunk that contained a complete `<think>...</think>` block made it drop every later chunk of the same payload (`return` instead of `continue`).
+- Every rendered message re-did its file/symbol bookkeeping on every streamed update; now only the streaming message does. Finished messages and tool-call blocks are not re-rendered when only a later message changes.
+- The stale-file bookkeeping after a read or edit needed three sequential round trips to the extension (workspace folders, file exists, then read and stat). With one workspace folder it now issues `fileExists`, `readFile` and `getFileStats` together (the folder list is shared between concurrent calls), and after a guarded edit it reuses the path the pre-edit check already resolved: 2 calls and 1 round trip instead of 4 and 3. The checks themselves (content comparison, stale refusal, deleted or moved files, several workspace folders) are unchanged and have tests.
+- The Git tools are added to the request when the conversation is about history (it mentions Git, commits, blame, "who last changed", "what changed this week", a regression, release notes, and so on) or when `@git` / `@commits` / `@diff` was used, and stay for the rest of that conversation (so the tool list does not flip back and forth and invalidate the server's prompt cache). No extra model call decides this.
+- Not changed on purpose: tool calls of one step already run in parallel, edits to the same file are already ordered. Also unchanged is the automatic chat title: after the first answer of a conversation Continue makes one extra short request to your chat model to name the chat. It is an existing feature, not something added here; turning off "Enable Session Titles" in Continue's user settings (`disableSessionTitles`) avoids that request, which matters on a single-slot llama.cpp server because it competes with your next message.
+
+## Local logs and privacy
+
+- **`~/.continue/dev_data/0.2.0/*.jsonl`** (written after every model step, quick-edit, autocomplete, and so on). Default: `metrics` — each event is written in its "noCode" form: prompts, completions, code before/after the cursor, diffs, previous/new code, tool arguments and tool output are removed (event types that have no such form are not written at all). What remains is metadata: model and provider, token counts, timings, tool names, rule ids and session id. **File paths and repository names are not written by default**: a path becomes `*.ts` (extension only), a repository name becomes empty, and the IDE user token is blanked. Any other field that looks like an absolute path is treated the same way. Environment variables, read when the extension host starts:
+  - `CONTINUE_DEV_DATA_PATHS=off|hash|full`. `off` (default) as described. `hash` writes a stable 12-character hash of each path plus its extension (`3fa9c1d07b2e.ts`), so you can see that two events concern the same file without the path; the salt is a random value stored in `~/.continue/dev_data/.path_salt` (mode 0600), so the hashes cannot be matched against guessed paths. `full` writes real paths.
+  - Metrics events carry no source code in any mode. Code and prompts only appear with `CONTINUE_DEV_DATA_LOG=full`, which also writes real paths.
+  - `CONTINUE_DEV_DATA_LOG=off|metrics|full`. `off` writes nothing. `full` also writes the complete prompts and completions (and code) and is meant for debugging only; it is never the default.
+  - `CONTINUE_DEV_DATA_MAX_MB` size of one file before it is rotated (default 10, range 0.1 to 1024) and `CONTINUE_DEV_DATA_MAX_FILES` how many files are kept (default 3: `name.jsonl`, `.1`, `.2`; range 1 to 20), so the log can never grow without bound.
+  - Writing is queued and done in the background in order; the queue is bounded (2 MB, oldest entries are dropped first), and a failing disk pauses logging for a minute instead of failing a request. Nothing about it can delay or fail a model request.
+- Destinations you configure yourself under `data:` in `config.yaml`: a `file://` destination goes through the same level filter and the same bounded, asynchronous, rotated writer as the default log (it used to write the unfiltered event with a synchronous write, which put prompts and code into the file whatever the level was). `http(s)` destinations are your own explicit setting and send the event at the level you configured for that destination; they are not touched by the path settings above.
+- **Still synchronous, and where:** the log directory is created and its existence checked with `existsSync`/`mkdirSync` once per event (a few microseconds, no content involved); the log settings are read from the environment per event; the path salt is read (or created) synchronously once per process. The writes themselves, rotation and size accounting are asynchronous and bounded. Failures in any of this are swallowed and never reach a request.
+- **`~/.continue/dev_data/devdata.sqlite`** holds token counts per model and day, no content.
+- **The Continue Console** (bottom panel) keeps prompts and completions in memory only, for the last 50 interactions, and only when `continue.enableConsole` is on (default off).
+- **Saved sessions** (`~/.continue/sessions`) contain the conversation, as before. That is the chat history feature, not a log.
+- The performance trace above is memory-only and never contains content.
+- This fork contains no code that sends telemetry anywhere (the `allowAnonymousTelemetry` flag from upstream's config is accepted and ignored).
+- Every request that can leave the machine, what triggers it and what it carries: [NETWORK.md](NETWORK.md).
+
+## Slow-loading local models
+
+A large local model can take a minute or more to load on the first request. llama.cpp keeps the HTTP request open while it loads, so the client has to wait instead of treating the silence as a failure.
+
+- **Cause fixed:** `requestOptions.timeout` is in seconds, but it was handed to the OpenAI client, which expects milliseconds. `timeout: 1800` therefore became 1.8 s, the client cancelled the request, then re-sent it twice more; on the server this appears as repeated `request cancelled while waiting for model` lines.
+- **Separate limits** (all in seconds, all optional, `0` disables one):
+  - `connectTimeout`: opening the connection. Not limited by default.
+  - `firstTokenTimeout`: the server accepted the request but has not produced any output yet (model loading, prompt processing; the headers alone do not end the wait). Default **600** for localhost, private-network and bare host names; unlimited for remote hosts.
+  - `idleTimeout`: no data for this long in the middle of a response. Default **300** for the same local hosts; unlimited for remote hosts.
+  - `timeout`: the whole request, start to end. Not limited unless set.
+- Remote providers keep their previous behaviour unless you set these explicitly.
+- Local requests are never re-sent automatically: the OpenAI client's connection retries are off for local hosts so a slow request can't turn into a duplicate generation. Cancelling still works at every stage.
+- While a response has produced nothing for 4 seconds the chat shows `Waiting for the model to respond (Ns)`. This is derived from the chat state; nothing polls the server.
+- When a limit is hit the error names the limit and the setting to raise.
+
+## Setup
+
+```bash
+# build a VSIX (see BUILD_DEPENDENCIES.md for prerequisites)
+npm install
+cd extensions/vscode && npm run package   # produces build/*.vsix
+codium --install-extension build/continue-*.vsix
+```
+
+Copy `config.yaml.example` to `~/.continue/config.yaml`. Notes:
+
+- `contextLength` on the model must match your server's `--ctx-size`; the read budget and compaction thresholds derive from it.
+- `capabilities: [tool_use]` is required for custom OpenAI-compatible endpoints.
+- `requestOptions.timeout` is in **seconds** and limits the whole request. For slow local models see "Slow-loading local models" above; the defaults already allow a 10 minute model load.
+- Recommended llama.cpp flags (names vary by build): `--jinja`, `--reasoning-format deepseek`, `--reasoning-budget <N>`.
+- To restore the legacy whole-file edit tools, enable experimental tools in Continue's settings.
+- Nothing new is required in config; existing Continue configs keep working. No new services, background processes or settings were added.
+
+## Limitations
+
+- Language tools need a working language server in VS Code (they return nothing for languages without one). They are not available in the CLI or JetBrains builds.
+- Only the first workspace root is indexed. The dependency graph is capped at 4000 source files and skips generated paths.
+- Import resolution covers TS/JS, Python, Go, Rust, Ruby, Java/Kotlin/Scala, C-family, PHP and Dart; bare specifiers are tried relative to the workspace root and `src/` only; `tsconfig` `paths` aliases are not parsed, so those imports are treated as external.
+- Rename and multi-file patches are reviewed per file; rejecting one aborts the remaining files.
+- `web_search` scrapes DuckDuckGo's HTML endpoint and can rate-limit or change format.
+- Compaction uses the same local model, so a summary costs one extra generation.
+- The structural autocomplete context is indentation-based; it is least precise for files that mix tabs and spaces or put declarations on continuation lines.
+- `ask_user` only works in the chat UI (not in the CLI).
+- The JetBrains plugin and CLI were not changed.
+
+## Upstream
+
+Documentation for the original project: [docs.continue.dev](https://docs.continue.dev). Thanks to the Continue contributors whose work this builds on.

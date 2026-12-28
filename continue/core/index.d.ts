@@ -1211,6 +1211,8 @@ export interface ToolExtras {
   task?: import("./edit/journal/types").TaskRef;
   /** the task ledger this call belongs to (see util/taskLedger.ts) */
   ledgerId?: string;
+  /** the user's tool settings, for tools that call other tools (see tools/custom) */
+  toolPolicies?: Record<string, ToolPolicy>;
 }
 
 export interface McpToolMeta {
@@ -2023,6 +2025,7 @@ export interface ContinueConfig {
   ui?: ContinueUIConfig;
   experimental?: ExperimentalConfig;
   council?: CouncilConfig;
+  customTools?: { directories?: string[] };
   analytics?: AnalyticsConfig;
   docs?: SiteIndexingConfig[];
   tools: Tool[];
@@ -2046,6 +2049,7 @@ export interface BrowserSerializedContinueConfig {
   ui?: ContinueUIConfig;
   experimental?: ExperimentalConfig;
   council?: CouncilConfig;
+  customTools?: { directories?: string[] };
   analytics?: AnalyticsConfig;
   docs?: SiteIndexingConfig[];
   tools: Omit<Tool, "preprocessArgs", "evaluateToolCallPolicy">[];

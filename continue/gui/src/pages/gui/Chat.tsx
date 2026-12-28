@@ -28,6 +28,7 @@ import { LiveActivity } from "../../components/LiveActivity";
 import { PerfBreakdown } from "../../components/PerfBreakdown";
 import { CouncilPanel } from "../../components/council/CouncilPanel";
 import type { CouncilRunState } from "../../redux/slices/councilSlice";
+import { CustomToolApproval } from "../../components/CustomToolApproval";
 import { ToolConfigNotice } from "../../components/ToolConfigNotice";
 import { useOnboardingCard } from "../../components/OnboardingCard";
 import StepContainer from "../../components/StepContainer";
@@ -444,6 +445,7 @@ export function Chat() {
       </StepsDiv>
       <div className={"relative mx-auto w-full max-w-3xl shrink-0"}>
         <ToolConfigNotice />
+        <CustomToolApproval />
         <ErrorBoundary
           fallbackRender={({ error }) => (
             <div

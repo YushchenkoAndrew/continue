@@ -13,6 +13,8 @@ export interface OpTrace {
   error?: string;
   /** Short text for the model: what was asked and what came of it. */
   summary: string;
+  /** State of the workspace when it failed; the same call may work once that is different. */
+  world?: string;
 }
 
 export interface LoopFinding {
@@ -54,6 +56,7 @@ export function detectLoop(ops: OpTrace[]): LoopFinding | undefined {
   const failed = ops.slice(-FAILURE_LIMIT);
   if (
     failed.length === FAILURE_LIMIT &&
+    !isTransientFailure(failed[0].error) &&
     failed.every(
       (o) =>
         o.outcome === "failed" &&
@@ -72,7 +75,8 @@ export function detectLoop(ops: OpTrace[]): LoopFinding | undefined {
 
 /** Failures that say nothing about the call itself: the same call may well work next time. */
 export function isTransientFailure(message: string | undefined): boolean {
-  return /timed? ?out|timeout|ECONN|EAI_AGAIN|EBUSY|ENETUNREACH|temporar|try again|not ready|unavailable|429|502|503|504/i.test(
+  // "check the path and try again" is not one: the path has to be a different one
+  return /timed? ?out|timeout|ECONN|EAI_AGAIN|EBUSY|ENETUNREACH|temporar|try again (?:later|in |shortly|soon)|not ready|unavailable|\b(?:http|status|code|error)\b\D{0,12}\b(?:429|50[234])\b/i.test(
     message ?? "",
   );
 }

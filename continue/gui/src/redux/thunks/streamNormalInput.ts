@@ -17,10 +17,12 @@ import {
 } from "../../util/agentRuntime";
 import { shouldCompact } from "../../util/autoCompaction";
 import {
+  changedEarlier,
   endOfTurnProblem,
   hasEditsToInspect,
   inspectEdits,
   ledgerIdOf,
+  resumeContext,
   taskNote,
   taskRequestStarted,
   taskTurnEnded,
@@ -43,7 +45,9 @@ import {
   setIsPruned,
   setToolGenerated,
   streamUpdate,
+  updateHistoryItemAtIndex,
 } from "../slices/sessionSlice";
+import { lastUserIndex } from "../../util/agentPlan";
 import { RootState, ThunkApiType } from "../store";
 import { constructMessages } from "../util/constructMessages";
 import {
@@ -228,7 +232,7 @@ export const streamNormalInput = createAsyncThunk<
       console.error(message, JSON.stringify(getState(), null, 2));
       throw new Error(message);
     }
-    const state = getState();
+    let state = getState();
     const selectedChatModel = selectSelectedChatModel(state);
     const traceSession = state.session.id;
     const prepStart = performance.now();
@@ -247,6 +251,23 @@ export const streamNormalInput = createAsyncThunk<
       state.session.history,
       state.session.mode !== "chat",
     );
+    const resumed = await resumeContext(
+      extra.ideMessenger,
+      state.session.id,
+      state.session.history,
+    );
+    const asked = lastUserIndex(state.session.history);
+    if (resumed && asked >= 0) {
+      // part of the user's message, so it stays where it is for the rest of the turn
+      const item = state.session.history[asked];
+      dispatch(
+        updateHistoryItemAtIndex({
+          index: asked,
+          updates: { contextItems: [...(item.contextItems ?? []), resumed] },
+        }),
+      );
+      state = getState();
+    }
     // Agent Runtime State: a step is starting (also folds the tool results of the last step)
     runtimeStepStarted(state.session.id, state.session.history);
     // the edits of the last step as they are in the files now; can wait a moment for a save
@@ -626,10 +647,10 @@ export const streamNormalInput = createAsyncThunk<
     for (const tc of selectPendingToolCalls(getState()).filter(
       (c) => c.toolCall.function?.name === BuiltInToolNames.UpdatePlan,
     )) {
-      const problem = unearnedCompletion(
-        getState().session.history,
-        tc.parsedArgs,
-      );
+      const { id, history } = getState().session;
+      const problem = changedEarlier(id, history)
+        ? undefined // judged from the task instead, see provenPlan in taskExecution
+        : unearnedCompletion(history, tc.parsedArgs);
       if (problem) {
         dispatch(
           errorToolCall({

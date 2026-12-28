@@ -1,4 +1,5 @@
 import { redactSecretText, similarity } from "../tools/memory/memoryStore";
+import { BuiltInToolNames } from "../tools/builtIn";
 import { PlanStep } from "../tools/memory/plan";
 import { inferRole } from "./contextMap";
 
@@ -86,6 +87,8 @@ export interface LedgerOp {
   summary: string;
   version?: string;
   novel: boolean;
+  /** Run by a tool that can change things, unlike one that only looks. */
+  effect?: boolean;
   /** How often it was asked for, repeats that did not run included. */
   asked: number;
   at: number;
@@ -141,6 +144,9 @@ export interface LedgerMetrics {
   /** Milliseconds of work, from the start of the task. */
   firstEditAt?: number;
   verifiedAt?: number;
+  /** Tool calls up to and including the first applied edit, and the run that verified it. */
+  callsToEdit?: number;
+  callsToVerify?: number;
 }
 
 export interface TaskLedger {
@@ -520,6 +526,7 @@ export function recordChange(
   }
   if (change.state === "applied") {
     t.metrics.firstEditAt ??= now - t.createdAt;
+    t.metrics.callsToEdit ??= t.metrics.toolCalls;
     progressed(t, now);
   } else if (change.state === "failed") {
     addFailure(t, `${change.tool} on ${change.files.join(", ")} failed`);
@@ -549,8 +556,10 @@ export function recordVerification(
   });
   t.verifications.splice(0, t.verifications.length - MAX.verifications);
   progressed(t, now);
-  if (t.implementation && criteriaState(t).every((c) => c.met))
+  if (t.implementation && criteriaState(t).every((c) => c.met)) {
     t.metrics.verifiedAt ??= now - t.createdAt;
+    t.metrics.callsToVerify ??= t.metrics.toolCalls;
+  }
   touch(t, now);
 }
 
@@ -655,6 +664,45 @@ export function criteriaState(t: TaskLedger): CriterionState[] {
       }
     }
   });
+}
+
+const CHANGES =
+  /^(add|create|write|edit|implement|change|fix|update|refactor|remove|rename|replace|delete|extract|move|adjust|modify|correct|insert)$/;
+const LOOKS =
+  /^(read|find|inspect|look|search|check|understand|locate|review|trace|analy[sz]e|identify|determine|investigate|explore|study)$/;
+
+/**
+ * Why a plan step cannot count as done yet, judged by what was executed: a step that changes
+ * something needs an edit, one that runs something needs a run, one that looks something up needs a
+ * lookup. Steps that are none of these are taken at their word. An edit that waits for the user's
+ * decision counts here; whether the task is completed is decided from the applied ones.
+ */
+export function stepProblem(t: TaskLedger, text: string): string | undefined {
+  const lead =
+    /^\W*(?:\d+[.)]\s*)?([a-z]+)/.exec(text.toLowerCase())?.[1] ?? "";
+  const ok = t.ops.filter((o) => o.status === "ok");
+  if (CHANGES.test(lead)) {
+    const changed =
+      t.changes.some((c) => c.state === "applied" || c.state === "pending") ||
+      // commands and other tools can change files, too; running tests is not a change
+      ok.some(
+        (o) =>
+          o.effect &&
+          o.tool !== BuiltInToolNames.RunTests &&
+          o.tool !== BuiltInToolNames.RunChecks,
+      );
+    return changed ? undefined : "no edit was applied";
+  }
+  if (
+    /^(run|rerun|execute)$/.test(lead) &&
+    /\b(tests?|specs?|suites?|checks?|lint|build|type-?check)/i.test(text)
+  )
+    return currentVerifications(t).length > 0
+      ? undefined
+      : "nothing was run since the last change";
+  if (LOOKS.test(lead) && ok.length === 0 && t.changes.length === 0)
+    return "nothing was looked up";
+  return undefined;
 }
 
 /** What was found in the files an edit changed. Returns whether that is news. */
@@ -1188,13 +1236,16 @@ const seconds = (ms: number | undefined) =>
   ms === undefined ? "not reached" : `${Math.round(ms / 1000)}s`;
 
 /** Counts and durations only. */
+const calls = (n: number | undefined) =>
+  n === undefined ? "" : ` (${n} calls)`;
+
 export function renderMetrics(t: TaskLedger): string[] {
   const m = t.metrics;
   return [
     `Tool calls: ${m.toolCalls} (${m.unique} different)`,
     `Repeats answered from known results: ${m.reused}; repeats refused: ${m.prevented}; file lines not read again: ${m.linesNotReread}`,
     `Loops detected: ${m.loops}; longest run without progress: ${m.maxNoProgress} calls`,
-    `First edit after: ${seconds(m.firstEditAt)}; verified after: ${seconds(m.verifiedAt)}`,
+    `First edit after: ${seconds(m.firstEditAt)}${calls(m.callsToEdit)}; verified after: ${seconds(m.verifiedAt)}${calls(m.callsToVerify)}`,
   ];
 }
 

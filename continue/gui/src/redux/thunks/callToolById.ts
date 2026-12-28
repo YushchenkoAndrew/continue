@@ -1,6 +1,7 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { ContextItem, McpUiState } from "core";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "core/tools/builtIn";
+import { CUSTOM_TOOL_GROUP } from "core/tools/custom/types";
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { perf, summarizeTrace } from "core/util/perfTrace";
 import {
@@ -14,6 +15,7 @@ import {
 } from "core/util/repetitionDetector";
 
 import { normalizePathArg, scopeOf } from "core/util/evidence";
+import { lastUserIndex } from "../../util/agentPlan";
 import { peekRuntime, runtimeToolEvent } from "../../util/agentRuntime";
 import {
   afterTool,
@@ -59,9 +61,12 @@ function identicalCallRefusal(
 ): string | undefined {
   if (scopeOf(name, args)) return undefined;
   const prior: string[] = [];
-  for (const item of history) {
+  // since the user's last message: "run it again" is a reason to run it again
+  for (const item of history.slice(lastUserIndex(history) + 1)) {
     for (const tc of item.toolCallStates ?? []) {
       if (tc.toolCallId === toolCallId) continue;
+      // failures are counted by taskExecution, which knows temporary ones and what changed since
+      if (tc.status === "errored") continue;
       prior.push(toolCallSignature(tc.toolCall.function.name, tc.parsedArgs));
     }
   }
@@ -293,6 +298,11 @@ export const callToolById = createAsyncThunk<
             }
           : toolCallState.toolCall,
         ledgerId: ledgerIdOf(state.session.id),
+        // it may use built-in tools: only as far as the user allows them
+        policies:
+          toolCallState.tool?.group === CUSTOM_TOOL_GROUP
+            ? state.ui.toolSettings
+            : undefined,
         task: taskRefOfToolCall(
           state.session.id,
           state.session.history,

@@ -1,4 +1,11 @@
-import { ChatHistoryItem, ContextItem, ToolCallState } from "core";
+import {
+  ChatHistoryItem,
+  ContextItem,
+  ContextItemWithId,
+  ToolCallState,
+} from "core";
+import { CUSTOM_TOOL_GROUP, FILES_WRITTEN } from "core/tools/custom/types";
+import { normalizeStatus } from "core/tools/memory/plan";
 import { BuiltInToolNames as T } from "core/tools/builtIn";
 import { renderContextItems } from "core/util/messageContent";
 import {
@@ -44,6 +51,7 @@ import {
   renderBrief,
   setLedgerStatus,
   setUnknowns,
+  stepProblem,
   syncPlan,
   TaskLedger,
   TaskSummary,
@@ -56,7 +64,7 @@ import { v4 as uuidv4 } from "uuid";
 
 import { IIdeMessenger } from "../context/IdeMessenger";
 import { lastUserIndex, userMessageText } from "./agentPlan";
-import { onRuntimeChange, userTaskId } from "./agentRuntime";
+import { onRuntimeChange, peekRuntime, userTaskId } from "./agentRuntime";
 import { fileFingerprint } from "./staleFileGuard";
 import { taskRefOfToolCall } from "./taskRef";
 
@@ -84,6 +92,10 @@ interface Session {
   messageId?: string;
   messageAt: number;
   wantsFresh: boolean;
+  /** The task was just taken over: what it had read is loaded once for the request. */
+  resume?: boolean;
+  /** Repeats of a failed call let through because the workspace had changed, per call. */
+  retried: Map<string, number>;
   /** The original request is not part of this conversation: the brief has to carry it. */
   takenOver: boolean;
   /** Several unfinished tasks fit; the user has to say which one. */
@@ -119,6 +131,7 @@ function sessionFor(id: string): Session {
       trace: [],
       messageAt: 0,
       wantsFresh: false,
+      retried: new Map(),
       takenOver: false,
       summaries: 0,
       inFlight: new Map(),
@@ -269,6 +282,9 @@ export async function taskRequestStarted(
   s.messageAt = now;
   s.wantsFresh = FRESH.test(text);
   s.loop = undefined;
+  // the user has spoken: what failed before may have been put right
+  s.trace = s.trace.filter((o) => o.outcome !== "failed");
+  s.retried.clear();
   s.choice = undefined;
   messenger ??= m;
   if (!withTask) return;
@@ -300,6 +316,7 @@ export async function taskRequestStarted(
           leaveCurrent(s, now);
           s.ledger = ledger;
           s.takenOver = true;
+          s.resume = true;
         }
       }
       if (s.ledger) continueLedger(s.ledger, sessionId, text, now);
@@ -395,6 +412,18 @@ async function currentVersion(
     return { watched: false };
   }
 }
+/** Everything a call can depend on, to tell whether trying it again makes sense. */
+async function worldOf(m: IIdeMessenger): Promise<string | undefined> {
+  try {
+    const res = await m.request("evidence/version", undefined);
+    return res.status === "success" && res.content
+      ? versionKey("git-tree", res.content)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const NO_VERSION: EvidenceVersion = {
   workspace: 0,
   gitHead: "",
@@ -421,6 +450,47 @@ const withNote = (items: ContextItem[], note: string): ContextItem[] =>
   items.map((item, i) =>
     i === 0 ? { ...item, content: `${note}\n${item.content}` } : item,
   );
+
+const MAX_RETRIES = 2;
+
+/**
+ * An update_plan call in which steps are marked done that nothing executed supports: those stay in
+ * progress, and the model is told why. The plan then says what happened, not what was claimed.
+ */
+function provenPlan(s: Session, args: any): ToolDecision {
+  const t = s.ledger;
+  const plan = peekRuntime(s.id)?.plan ?? [];
+  if (!t) return { action: "run" };
+  const open: string[] = [];
+  const check = (item: any, text: string | undefined) => {
+    if (normalizeStatus(item?.status) !== "done" || !text) return item;
+    if (plan.some((p) => p.text === text && p.status === "done")) return item;
+    const problem = stepProblem(t, text);
+    if (!problem) return item;
+    open.push(`"${text.slice(0, 80)}": ${problem}`);
+    return { ...item, status: "in_progress" };
+  };
+  const next = { ...args };
+  if (Array.isArray(args?.steps))
+    next.steps = args.steps.map((x: any) =>
+      check(x, x?.text && String(x.text)),
+    );
+  if (Array.isArray(args?.set))
+    next.set = args.set.map((x: any) =>
+      check(
+        x,
+        plan[Number(x?.step) - 1]?.text ??
+          (next.steps?.[Number(x?.step) - 1]?.text as string | undefined),
+      ),
+    );
+  return open.length === 0
+    ? { action: "run" }
+    : {
+        action: "run",
+        args: next,
+        note: `[Not marked done, because nothing shows it yet: ${open.join("; ")}. Do it, then update the plan.]`,
+      };
+}
 
 /** The hypotheses of a save_task_state call, checked against what was already ruled out. */
 function saveFindings(s: Session, args: any, now: number): string | undefined {
@@ -474,14 +544,25 @@ export async function beforeTool(
     return ticket(message ? { action: "refuse", message } : { action: "run" });
   }
   if (tool === T.GetTaskState) await flushTasks();
+  if (tool === T.UpdatePlan) return ticket(provenPlan(s, args));
   if (BOOKKEEPING.has(tool)) return ticket({ action: "run" });
 
   // the state before something with side effects is on disk before it happens
   if (call.tool && !call.tool.readonly) await flushTasks();
 
-  const failures = failuresOf(s.trace, key);
+  let failures = failuresOf(s.trace, key);
+  const last = s.trace.filter((o) => o.key === key).at(-1);
+  if (failures >= FAILURE_LIMIT && last?.world) {
+    const times = s.retried.get(key) ?? 0;
+    // something changed since it failed; not for ever, the call may change things itself
+    if (times < MAX_RETRIES && (await worldOf(m)) !== last.world) {
+      s.retried.set(key, times + 1);
+      s.trace = s.trace.filter((o) => o.key !== key);
+      s.loop = undefined;
+      failures = 0;
+    }
+  }
   if (failures >= FAILURE_LIMIT) {
-    const last = s.trace.filter((o) => o.key === key).at(-1);
     if (s.ledger) recordRepeat(s.ledger, key, "prevented", now);
     changed(s);
     return ticket({
@@ -654,23 +735,30 @@ export function afterTool(
     );
     changed(s);
   }
+  if (tool === T.UpdatePlan && !error && ticket.decision.action === "run") {
+    const { note } = ticket.decision;
+    // after the list, which is what the panel reads
+    return note
+      ? output?.map((x, i) =>
+          i === 0 ? { ...x, content: `${x.content}\n${note}` } : x,
+        )
+      : output;
+  }
   if (BOOKKEEPING.has(tool) || ticket.decision.action !== "run") return output;
 
   const key = operationKey(tool, args);
   const t = s.ledger;
   if (error !== undefined) {
     // never kept as a result: the same call may be made again
-    push(
-      s,
-      {
-        key,
-        outcome: "failed",
-        progress: false,
-        error: error.slice(0, 200),
-        summary: `${tool} ${targetOf(tool, args)} failed: ${error.slice(0, 120)}`,
-      },
-      now,
-    );
+    const op: OpTrace = {
+      key,
+      outcome: "failed",
+      progress: false,
+      error: error.slice(0, 200),
+      summary: `${tool} ${targetOf(tool, args)} failed: ${error.slice(0, 120)}`,
+    };
+    push(s, op, now);
+    if (messenger) void worldOf(messenger).then((world) => (op.world = world));
     if (t) {
       recordOp(
         t,
@@ -752,9 +840,23 @@ export function afterTool(
         summary: summary || summarizeResult(tool, args, items),
         version: ticket.version?.slice(0, 80),
         novel: novel || !!verification,
+        effect: !!call.tool && !call.tool.readonly,
       },
       now,
     );
+    // what a tool of the user wrote; said by the extension, the script cannot make it up
+    const written = items.find((i) => i.name === FILES_WRITTEN);
+    if (written && call.tool?.group === CUSTOM_TOOL_GROUP)
+      recordChange(
+        t,
+        {
+          op: call.toolCallId,
+          tool,
+          files: written.description.split("\n"),
+          state: "applied",
+        },
+        now,
+      );
     if (verification)
       recordVerification(t, { op: call.toolCallId, ...verification }, now);
     const commits = commitsIn(tool, content);
@@ -903,6 +1005,90 @@ export function taskTurnEnded(
 }
 
 // ------------------------------------------------------------ for the request
+
+const RESUME_FILES = 4;
+const RESUME_LINES = 160;
+const RESUME_CHARS = 9000;
+
+/**
+ * What an unfinished task had read when it was cut off, read again from disk now, for the message
+ * that takes it up in another conversation. The task itself only keeps paths and line numbers, so
+ * without this the first thing a resumed task does is repeat its reads. The results are known to
+ * the registry afterwards: asking for the same lines does not run anything.
+ */
+export async function resumeContext(
+  m: IIdeMessenger,
+  sessionId: string,
+  history: ChatHistoryItem[],
+): Promise<ContextItemWithId | undefined> {
+  const s = sessions.get(sessionId);
+  const t = s?.ledger;
+  if (!s || !t || !s.resume) return undefined;
+  s.resume = false;
+  const ranges = new Map<
+    string,
+    { from: number; to: number; version?: string }
+  >();
+  for (const o of [...t.ops].reverse()) {
+    const r = /(?:^| in )(\S+) lines (\d+)-(\d+)(?: of (\d+))?/.exec(o.summary);
+    if (o.status !== "ok" || !/^read_(file|symbol)/.test(o.tool) || !r)
+      continue;
+    const from = Number(r[2]);
+    const most = from + RESUME_LINES - 1;
+    // read to the end: to wherever the end is now
+    const to = r[3] === r[4] ? most : Math.min(Number(r[3]), most);
+    const known = ranges.get(r[1]);
+    if (known) {
+      // the latest range counts; an earlier one next to it is taken along
+      const a = Math.min(known.from, from);
+      const b = Math.max(known.to, to);
+      if (b - a < RESUME_LINES) Object.assign(known, { from: a, to: b });
+    } else if (ranges.size < RESUME_FILES)
+      ranges.set(r[1], { from, to, version: o.version });
+  }
+  if (ranges.size === 0) return undefined;
+
+  const epoch = epochOf(s, history);
+  const parts: string[] = [];
+  let left = RESUME_CHARS;
+  for (const [filepath, { from, to, version }] of ranges) {
+    const args = { filepath, startLine: from, endLine: to };
+    const call = {
+      id: `resume-${uuidv4()}`,
+      type: "function" as const,
+      function: { name: T.ReadFile, arguments: JSON.stringify(args) },
+    };
+    try {
+      const now = await currentVersion(m, T.ReadFile, args);
+      const res = await m.request("tools/call", { toolCall: call });
+      const items = res.status === "success" ? res.content.contextItems : [];
+      const content = items?.[0]?.content;
+      if (!content || res.status !== "success" || res.content.errorMessage) {
+        parts.push(`${filepath}: cannot be read any more.`);
+        continue;
+      }
+      if (content.length > left) continue; // the summary still names it
+      left -= content.length;
+      s.registry.record(T.ReadFile, args, now.version, items, {
+        epoch,
+        now: Date.now(),
+      });
+      const same = version && now.version?.slice(0, 80) === version;
+      parts.push(
+        `${filepath}${same ? "" : " (changed since it was last read)"}:\n${content}`,
+      );
+    } catch {
+      /* the model can still read it */
+    }
+  }
+  if (parts.length === 0) return undefined;
+  return {
+    id: { providerTitle: "resumed-task", itemId: t.id },
+    name: "Resumed task",
+    description: "Code this task had already read",
+    content: `Code this unfinished task had already read, loaded from disk just now. It is current: go on from here and do not read these lines again.\n${parts.join("\n\n")}`,
+  };
+}
 
 const MAX_EDIT_NOTE = 3000;
 
@@ -1081,6 +1267,19 @@ export function endOfTurnProblem(
     }
   }
   return undefined;
+}
+
+/** Edits of this task were applied in an earlier conversation, which this history does not show. */
+export function changedEarlier(
+  sessionId: string,
+  history: ChatHistoryItem[],
+): boolean {
+  const here = new Set(
+    history.flatMap((h) => (h.toolCallStates ?? []).map((c) => c.toolCallId)),
+  );
+  return !!sessions
+    .get(sessionId)
+    ?.ledger?.changes.some((c) => c.state === "applied" && !here.has(c.op));
 }
 
 /** Test files this task changed: the agent may run these without being asked to. */
