@@ -1,15 +1,2 @@
-core/edit/applyPatch/planFromIde.ts.orig
-core/index.d.ts.orig
-core/tools/callTool.ts.orig
-core/tools/definitions/index.ts.orig
-core/tools/definitions/index.ts.rej
-core/tools/definitions/searchWeb.ts
-core/tools/implementations/searchWeb.ts
-core/tools/implementations/searchWeb.vitest.ts
-core/tools/memory/memoryStore.ts.orig
-core/tools/memory/memoryStore.ts.rej
-gui/src/pages/gui/ToolCallDiv/AskUserQuestions.tsx.orig
-gui/src/pages/gui/ToolCallDiv/AskUserQuestions.tsx.rej
-gui/src/pages/gui/ToolCallDiv/PlanChecklist.tsx.orig
 core/util/toolRelevance.ts
 core/util/toolRelevance.vitest.ts

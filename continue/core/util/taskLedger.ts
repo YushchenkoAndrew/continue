@@ -1,0 +1,1314 @@
+import { redactSecretText, similarity } from "../tools/memory/memoryStore";
+import { PlanStep } from "../tools/memory/plan";
+import { inferRole } from "./contextMap";
+
+/**
+ * The durable record of one task: what was asked, what is known, what was done and what proves it.
+ *
+ * It belongs to the workspace, not to a chat session: a task outlives the session it was started
+ * in and is picked up by its own id. RuntimeState (runtimeState.ts) stays what it is, the live
+ * state of the request being worked on; the ledger is fed from it and from tool results and is the
+ * only part that is kept per task on disk (taskStore.ts).
+ *
+ * Pure data and functions, no Node or IDE imports. It holds one-line summaries, paths and line
+ * numbers, never file contents, command output or the conversation.
+ */
+
+export type LedgerStatus =
+  | "active"
+  | "waiting"
+  | "interrupted"
+  | "blocked"
+  | "failed"
+  | "completed"
+  | "abandoned";
+
+export type LedgerStepState =
+  "pending" | "in_progress" | "completed" | "blocked" | "superseded";
+
+export interface LedgerStep {
+  text: string;
+  state: LedgerStepState;
+  /** What shows that it was done: summaries of operations, never the model's word. */
+  evidence: string[];
+  note?: string;
+}
+
+export type CriterionKind =
+  /** files were changed */
+  | "change"
+  /** a test file was added or changed */
+  | "test-change"
+  /** tests were executed after the last change */
+  | "tests-run"
+  /** tests passed after the last change */
+  | "tests-pass"
+  /** build, lint or type check passed after the last change */
+  | "checks-pass";
+
+export interface Criterion {
+  text: string;
+  kind: CriterionKind;
+}
+
+export type FindingKind =
+  | "fact"
+  | "convention"
+  | "decision"
+  | "hypothesis"
+  | "failed-approach"
+  | "unknown";
+
+export type HypothesisState =
+  "unconfirmed" | "supported" | "confirmed" | "disproved" | "superseded";
+
+export const HYPOTHESIS_STATES: HypothesisState[] = [
+  "unconfirmed",
+  "supported",
+  "confirmed",
+  "disproved",
+  "superseded",
+];
+
+export interface Finding {
+  kind: FindingKind;
+  text: string;
+  /** hypotheses only */
+  state?: HypothesisState;
+  evidence?: string;
+}
+
+export interface LedgerOp {
+  key: string;
+  tool: string;
+  target: string;
+  status: "ok" | "failed";
+  summary: string;
+  version?: string;
+  novel: boolean;
+  /** How often it was asked for, repeats that did not run included. */
+  asked: number;
+  at: number;
+}
+
+export interface LedgerChange {
+  /** toolCallId; also the id of the edit in the task history */
+  op: string;
+  tool: string;
+  files: string[];
+  state: "pending" | "applied" | "rejected" | "failed";
+  at: number;
+  /** What was found in the files after it was applied (see edit/journal/inspect.ts). */
+  found?: {
+    onDisk: boolean;
+    /** The file is not there at all: removed since, or created only in the editor. */
+    gone?: boolean;
+    added: number;
+    removed: number;
+  };
+}
+
+export interface LedgerCommit {
+  hash: string;
+  subject: string;
+  files: string[];
+}
+
+export interface Verification {
+  op: string;
+  kind: "tests" | "checks";
+  label: string;
+  passed: boolean;
+  summary: string;
+  at: number;
+}
+
+export interface LedgerEvent {
+  at: number;
+  kind: "loop" | "resumed" | "blocked" | "interrupted";
+  text: string;
+}
+
+export interface LedgerMetrics {
+  toolCalls: number;
+  unique: number;
+  reused: number;
+  prevented: number;
+  linesNotReread: number;
+  loops: number;
+  noProgress: number;
+  maxNoProgress: number;
+  /** Milliseconds of work, from the start of the task. */
+  firstEditAt?: number;
+  verifiedAt?: number;
+}
+
+export interface TaskLedger {
+  v: 1;
+  id: string;
+  workspace: string;
+  repo?: string;
+  /** Sessions that worked on it, newest last. */
+  sessions: string[];
+  /** First request, and later ones that belong to it. */
+  request: string;
+  followUps: string[];
+  deliverable: string;
+  implementation: boolean;
+  criteria: Criterion[];
+  createdAt: number;
+  updatedAt: number;
+  lastProgressAt: number;
+  rev: number;
+  status: LedgerStatus;
+  steps: LedgerStep[];
+  findings: Finding[];
+  /** Commits that were looked at, or found by a search or a file's history. */
+  commits: LedgerCommit[];
+  ops: LedgerOp[];
+  changes: LedgerChange[];
+  verifications: Verification[];
+  blocker?: string;
+  failures: string[];
+  events: LedgerEvent[];
+  metrics: LedgerMetrics;
+}
+
+export interface TaskSummary {
+  id: string;
+  request: string;
+  status: LedgerStatus;
+  updatedAt: number;
+  done: number;
+  total: number;
+  files: string[];
+}
+
+const MAX = {
+  request: 1200,
+  followUps: 6,
+  followUp: 300,
+  ops: 60,
+  findings: 40,
+  commits: 15,
+  text: 300,
+  changes: 60,
+  verifications: 12,
+  events: 20,
+  failures: 8,
+  sessions: 12,
+  steps: 30,
+  evidence: 3,
+};
+
+const clip = (s: string, max: number) =>
+  s.length > max ? `${s.slice(0, max - 1)}…` : s;
+const line = (s: string, max = MAX.text) =>
+  clip(redactSecretText(s).replace(/\s+/g, " ").trim(), max);
+const isTestFile = (p: string) => inferRole(p) === "test";
+
+// ---------------------------------------------------------------- the request
+
+const IMPLEMENT_VERB =
+  /\b(implement|fix|add|update|modify|change|refactor|create|write|build|remove|delete|rename|migrate|replace|set up|integrate|extend|convert|rewrite|apply|patch|make)\b/i;
+const ANALYSIS_LEAD =
+  /^\s*(what|why|how\s+(does|do|is|are|can|would|should)|where|which|who|when|explain|describe|summari[sz]e|review|analy[sz]e|list|tell me|show me|is there|are there|does|do you)\b/i;
+export const CONTINUE_LEAD =
+  /^\s*(continue|resume|keep going|go on|finish( it| this)?)\b/i;
+
+/** The user wants something changed, as opposed to an answer. */
+export function isImplementationRequest(text: string): boolean {
+  return IMPLEMENT_VERB.test(text) && !ANALYSIS_LEAD.test(text);
+}
+
+const TEST_NOUN =
+  "(?:e2e|unit|integration|regression)?[\\s-]*(?:tests?|specs?)";
+const TEST_TASK = new RegExp(
+  `\\b(?:add|create|write|implement|extend|cover)\\b[^.\\n]{0,60}\\b${TEST_NOUN}\\b`,
+  "i",
+);
+export function isTestTask(text: string): boolean {
+  return TEST_TASK.test(text) && !ANALYSIS_LEAD.test(text);
+}
+
+/** What the user will look for when the task is done: the sentence that asks for a change. */
+function deliverableOf(request: string): string {
+  const parts = request
+    .split(/\n+|(?<=[.!?])\s+/)
+    .map((s) => s.replace(/^[\s#>*\-\d.)]+/, "").trim())
+    .filter((s) => s.length > 3);
+  const asking =
+    parts.find((s) => TEST_TASK.test(s)) ??
+    parts.find((s) => IMPLEMENT_VERB.test(s) && !ANALYSIS_LEAD.test(s));
+  return line(asking ?? parts[0] ?? request, 220);
+}
+
+function defaultCriteria(request: string): Criterion[] {
+  if (!isImplementationRequest(request)) return [];
+  if (isTestTask(request)) {
+    return [
+      { text: "The test is written in a test file", kind: "test-change" },
+      { text: "The test was executed", kind: "tests-run" },
+    ];
+  }
+  return [{ text: "The requested change is in the files", kind: "change" }];
+}
+
+/** What it takes to show that a criterion the model or the user wrote is met. */
+function criterionKind(text: string): CriterionKind {
+  if (/\b(tests?|specs?|suite)\b/i.test(text)) {
+    if (/\b(pass|green|succeed|successful)/i.test(text)) return "tests-pass";
+    if (/\b(run|ran|execut)/i.test(text)) return "tests-run";
+    return "test-change";
+  }
+  if (/\b(lint|type-?check|typecheck|build|compile|tsc)\w*\b/i.test(text))
+    return "checks-pass";
+  return "change";
+}
+
+// ------------------------------------------------------------------ lifecycle
+
+export function createLedger(params: {
+  id: string;
+  workspace: string;
+  repo?: string;
+  sessionId: string;
+  request: string;
+  now: number;
+}): TaskLedger {
+  const request = clip(redactSecretText(params.request).trim(), MAX.request);
+  return {
+    v: 1,
+    id: params.id,
+    workspace: params.workspace,
+    repo: params.repo,
+    sessions: [params.sessionId],
+    request,
+    followUps: [],
+    deliverable: deliverableOf(request),
+    implementation: isImplementationRequest(request),
+    criteria: defaultCriteria(request),
+    createdAt: params.now,
+    updatedAt: params.now,
+    lastProgressAt: params.now,
+    rev: 1,
+    status: "active",
+    steps: [],
+    findings: [],
+    commits: [],
+    ops: [],
+    changes: [],
+    verifications: [],
+    failures: [],
+    events: [],
+    metrics: {
+      toolCalls: 0,
+      unique: 0,
+      reused: 0,
+      prevented: 0,
+      linesNotReread: 0,
+      loops: 0,
+      noProgress: 0,
+      maxNoProgress: 0,
+    },
+  };
+}
+
+function touch(t: TaskLedger, now: number) {
+  t.rev++;
+  t.updatedAt = now;
+}
+
+export function isUnfinished(t: { status: LedgerStatus }): boolean {
+  return t.status !== "completed" && t.status !== "abandoned";
+}
+
+export function setLedgerStatus(
+  t: TaskLedger,
+  status: LedgerStatus,
+  now: number,
+): boolean {
+  if (t.status === status) return false;
+  t.status = status;
+  touch(t, now);
+  return true;
+}
+
+export function addEvent(
+  t: TaskLedger,
+  kind: LedgerEvent["kind"],
+  text: string,
+  now: number,
+) {
+  t.events.push({ at: now, kind, text: line(text) });
+  t.events.splice(0, t.events.length - MAX.events);
+  touch(t, now);
+}
+
+/** The task goes on in this session, with what the user said now. */
+export function continueLedger(
+  t: TaskLedger,
+  sessionId: string,
+  text: string,
+  now: number,
+) {
+  const resumed = t.sessions[t.sessions.length - 1] !== sessionId;
+  t.sessions = [...t.sessions.filter((s) => s !== sessionId), sessionId].slice(
+    -MAX.sessions,
+  );
+  const said = line(text, MAX.followUp);
+  if (said && !CONTINUE_LEAD.test(said) && !sameRequest(said, t.request)) {
+    t.followUps.push(said);
+    t.followUps.splice(0, t.followUps.length - MAX.followUps);
+    if (!t.implementation && isImplementationRequest(text)) {
+      t.implementation = true;
+      t.deliverable = deliverableOf(text);
+      t.criteria = defaultCriteria(text);
+    }
+  }
+  t.blocker = undefined;
+  if (resumed) addEvent(t, "resumed", "continued in another conversation", now);
+  t.status = "active";
+  touch(t, now);
+}
+
+// ------------------------------------------------------- which task is this?
+
+const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
+function tickets(text: string): Set<string> {
+  return new Set(text.match(TICKET) ?? []);
+}
+
+function sameRequest(a: string, b: string): boolean {
+  const ta = tickets(a);
+  if ([...tickets(b)].some((t) => ta.has(t))) return true;
+  return similarity(clip(a, MAX.request), b) >= 0.6;
+}
+
+const REFINES =
+  /^\s*(also|and|now|then|no\b|not\b|yes|ok|okay|instead|but|use|try|actually|wait|please|same|it|that|this|you)\b/i;
+
+export type TaskChoice =
+  | { action: "continue"; id: string }
+  | { action: "ask"; ids: string[] }
+  | { action: "new" };
+
+/**
+ * Which task a message is about. `current` is the task of this session, `others` the unfinished
+ * ones of the same workspace. A task is only taken up again when the message says so or repeats its
+ * request, and never when that fits several: then the user is asked.
+ */
+export function chooseTask(
+  text: string,
+  current: TaskLedger | undefined,
+  others: TaskSummary[],
+): TaskChoice {
+  const wantsMore = CONTINUE_LEAD.test(text);
+  if (current) {
+    if (isUnfinished(current)) {
+      const separate =
+        !wantsMore &&
+        !REFINES.test(text) &&
+        isImplementationRequest(text) &&
+        text.trim().length > 80 &&
+        !sameRequest(text, current.request) &&
+        similarity(text, current.request) < 0.2;
+      if (!separate) return { action: "continue", id: current.id };
+    } else if (wantsMore || !isImplementationRequest(text)) {
+      return { action: "continue", id: current.id };
+    }
+  }
+  const candidates = others.filter((o) => o.id !== current?.id);
+  const same = candidates.filter((o) => sameRequest(text, o.request));
+  if (same.length === 1) return { action: "continue", id: same[0].id };
+  if (same.length > 1) return { action: "ask", ids: same.map((o) => o.id) };
+  if (wantsMore && candidates.length > 0) {
+    // "continue the supplier export": words that point at one of them
+    const said = text.replace(CONTINUE_LEAD, "");
+    const scored = candidates
+      .map((o) => ({ id: o.id, score: overlap(said, o.request) }))
+      .sort((a, b) => b.score - a.score);
+    if (scored[0].score > 0 && scored[0].score > (scored[1]?.score ?? 0))
+      return { action: "continue", id: scored[0].id };
+    return candidates.length === 1
+      ? { action: "continue", id: candidates[0].id }
+      : { action: "ask", ids: candidates.map((o) => o.id) };
+  }
+  return { action: "new" };
+}
+
+const GENERIC =
+  /^(the|this|that|task|work|with|from|please|last|previous|where|left|off|you|were)$/;
+function overlap(said: string, request: string): number {
+  const words = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((w) => w.length > 2 && !GENERIC.test(w)),
+    );
+  const r = words(request);
+  return [...words(said)].filter((w) => r.has(w)).length;
+}
+
+// ------------------------------------------------------------------ recording
+
+export function progressed(t: TaskLedger, now: number) {
+  t.lastProgressAt = now;
+  t.metrics.noProgress = 0;
+}
+
+export function recordOp(
+  t: TaskLedger,
+  op: Omit<LedgerOp, "asked" | "at">,
+  now: number,
+) {
+  t.metrics.toolCalls++;
+  const i = t.ops.findIndex((o) => o.key === op.key);
+  const asked = i >= 0 ? t.ops[i].asked + 1 : 1;
+  if (i >= 0) t.ops.splice(i, 1);
+  else t.metrics.unique++;
+  t.ops.push({
+    ...op,
+    target: line(op.target, 120),
+    summary: line(op.summary, 200),
+    asked,
+    at: now,
+  });
+  t.ops.splice(0, t.ops.length - MAX.ops);
+  if (op.novel) progressed(t, now);
+  else noteIdle(t);
+  touch(t, now);
+}
+
+function noteIdle(t: TaskLedger) {
+  t.metrics.noProgress++;
+  t.metrics.maxNoProgress = Math.max(
+    t.metrics.maxNoProgress,
+    t.metrics.noProgress,
+  );
+}
+
+/** A repeat that was answered from what is known, or refused. */
+export function recordRepeat(
+  t: TaskLedger,
+  key: string,
+  kind: "reused" | "prevented",
+  now: number,
+) {
+  t.metrics.toolCalls++;
+  t.metrics[kind]++;
+  const op = t.ops.find((o) => o.key === key);
+  if (op) op.asked++;
+  noteIdle(t);
+  touch(t, now);
+}
+
+export function recordChange(
+  t: TaskLedger,
+  change: Omit<LedgerChange, "at">,
+  now: number,
+): boolean {
+  const known = t.changes.find((c) => c.op === change.op);
+  if (known?.state === change.state) return false;
+  if (known) {
+    known.state = change.state;
+    known.at = now;
+  } else {
+    t.changes.push({ ...change, at: now });
+    t.changes.splice(0, t.changes.length - MAX.changes);
+  }
+  if (change.state === "applied") {
+    t.metrics.firstEditAt ??= now - t.createdAt;
+    progressed(t, now);
+  } else if (change.state === "failed") {
+    addFailure(t, `${change.tool} on ${change.files.join(", ")} failed`);
+  }
+  touch(t, now);
+  return true;
+}
+
+export function addFailure(t: TaskLedger, text: string) {
+  const f = line(text, 200);
+  if (t.failures.includes(f)) return;
+  t.failures.push(f);
+  t.failures.splice(0, t.failures.length - MAX.failures);
+}
+
+export function recordVerification(
+  t: TaskLedger,
+  v: Omit<Verification, "at">,
+  now: number,
+) {
+  t.verifications = t.verifications.filter((x) => x.op !== v.op);
+  t.verifications.push({
+    ...v,
+    label: line(v.label, 120),
+    summary: line(v.summary, 200),
+    at: now,
+  });
+  t.verifications.splice(0, t.verifications.length - MAX.verifications);
+  progressed(t, now);
+  if (t.implementation && criteriaState(t).every((c) => c.met))
+    t.metrics.verifiedAt ??= now - t.createdAt;
+  touch(t, now);
+}
+
+/** Tests or checks started through the terminal, recognised by the command and its output. */
+export function verificationOf(
+  command: string,
+  output: string,
+): Omit<Verification, "op" | "at"> | undefined {
+  const tests =
+    /\b(jest|vitest|mocha|pytest|phpunit|rspec|playwright test|go test|cargo test|(npm|pnpm|yarn|bun)( run)? test\S*)\b/.test(
+      command,
+    );
+  const checks =
+    !tests &&
+    /\b(tsc|eslint|ruff|mypy|clippy|go vet|(npm|pnpm|yarn|bun) run (build|lint|typecheck|type-check|check)\S*)\b/.test(
+      command,
+    );
+  if (!tests && !checks) return undefined;
+  if (/NOT finished|moved this command to the background/.test(output))
+    return undefined; // nothing is known about the outcome
+  const failed =
+    /\b[1-9]\d* (failed|failing|errors?)\b|\bFAIL(ED)?\b|exit(ed with)? code [1-9]|error TS\d/i.test(
+      output,
+    );
+  const passed = tests
+    ? /\b[1-9]\d* (passed|passing)\b|^ok\s/im.test(output) && !failed
+    : !failed;
+  const shown =
+    output
+      .split("\n")
+      .find((l) =>
+        /\b\d+ (passed|failed|passing|failing|errors?)\b/i.test(l),
+      ) ??
+    (passed ? "no errors reported" : "no result line found in the output");
+  return {
+    kind: tests ? "tests" : "checks",
+    label: command,
+    passed,
+    summary: shown.trim(),
+  };
+}
+
+export function lastChangeAt(t: TaskLedger): number {
+  return Math.max(
+    0,
+    ...t.changes.filter((c) => c.state === "applied").map((c) => c.at),
+  );
+}
+
+/** Verifications of the files as they are now: the ones since the last applied change. */
+export function currentVerifications(t: TaskLedger): Verification[] {
+  const since = lastChangeAt(t);
+  return t.verifications.filter((v) => v.at >= since);
+}
+
+export interface CriterionState extends Criterion {
+  met: boolean;
+  evidence?: string;
+}
+
+export function criteriaState(t: TaskLedger): CriterionState[] {
+  const applied = t.changes.filter(
+    (c) => c.state === "applied" && c.found?.onDisk !== false,
+  );
+  const files = [...new Set(applied.flatMap((c) => c.files))];
+  const checks = currentVerifications(t);
+  const last = (kind: Verification["kind"]) =>
+    checks.filter((v) => v.kind === kind).at(-1);
+  return t.criteria.map((c) => {
+    switch (c.kind) {
+      case "change":
+        return {
+          ...c,
+          met: files.length > 0,
+          evidence: files.length
+            ? `changed ${files.slice(0, 4).join(", ")}`
+            : undefined,
+        };
+      case "test-change": {
+        const tests = files.filter(isTestFile);
+        return {
+          ...c,
+          met: tests.length > 0,
+          evidence: tests.length
+            ? `changed ${tests.slice(0, 3).join(", ")}`
+            : undefined,
+        };
+      }
+      case "tests-run":
+      case "tests-pass": {
+        const v = last("tests");
+        return {
+          ...c,
+          met:
+            !!v && applied.length > 0 && (c.kind === "tests-run" || v.passed),
+          evidence: v && `${v.passed ? "PASSED" : "FAILED"}: ${v.summary}`,
+        };
+      }
+      case "checks-pass": {
+        const v = last("checks");
+        return { ...c, met: !!v?.passed, evidence: v?.summary };
+      }
+    }
+  });
+}
+
+/** What was found in the files an edit changed. Returns whether that is news. */
+export function recordInspection(
+  t: TaskLedger,
+  op: string,
+  found: NonNullable<LedgerChange["found"]>,
+  now: number,
+): boolean {
+  const change = t.changes.find((c) => c.op === op);
+  if (!change || JSON.stringify(change.found) === JSON.stringify(found))
+    return false;
+  change.found = found;
+  touch(t, now);
+  return true;
+}
+
+/** Files of applied edits that are not on disk: unsaved in the editor, or gone. */
+export function notOnDisk(t: TaskLedger): {
+  unsaved: string[];
+  gone: string[];
+} {
+  const files = (gone: boolean) => [
+    ...new Set(
+      t.changes
+        .filter(
+          (c) =>
+            c.state === "applied" &&
+            c.found?.onDisk === false &&
+            !!c.found.gone === gone,
+        )
+        .flatMap((c) => c.files),
+    ),
+  ];
+  return { unsaved: files(false), gone: files(true) };
+}
+
+export function addCommits(
+  t: TaskLedger,
+  commits: LedgerCommit[],
+  now: number,
+) {
+  for (const c of commits) {
+    const known = t.commits.find((x) => x.hash === c.hash);
+    if (known) {
+      if (c.files.length > 0) known.files = c.files.slice(0, 20);
+      continue;
+    }
+    t.commits.push({
+      hash: c.hash,
+      subject: line(c.subject, 120),
+      files: c.files.slice(0, 20),
+    });
+  }
+  t.commits.splice(0, t.commits.length - MAX.commits);
+  touch(t, now);
+}
+
+/** The questions that are open now; answered ones are left out by the caller. */
+export function setUnknowns(t: TaskLedger, texts: string[], now: number) {
+  t.findings = [
+    ...t.findings.filter((f) => f.kind !== "unknown"),
+    ...texts
+      .map((x) => line(x))
+      .filter(Boolean)
+      .slice(0, 8)
+      .map((text) => ({ kind: "unknown" as const, text })),
+  ];
+  touch(t, now);
+}
+
+/** Commits in the output of a Git tool, with the files of the one that was shown. */
+export function commitsIn(tool: string, content: string): LedgerCommit[] {
+  const lines = content.split("\n");
+  if (tool === "git_show") {
+    const head = lines.findIndex((l) => /^commit [0-9a-f]{7,}/.test(l));
+    if (head < 0) return [];
+    const hash = lines[head].split(" ")[1].slice(0, 10);
+    const subject = /^subject: (.*)$/m.exec(content)?.[1] ?? "";
+    const files = lines
+      .map(
+        (l) =>
+          /^  [A-Z] (?:(?:\+\d+ -\d+|binary) )?(?:.* -> )?(.+?)(?: \[.*\])?$/.exec(
+            l,
+          )?.[1],
+      )
+      .filter((f): f is string => !!f);
+    return [{ hash, subject, files }];
+  }
+  if (tool !== "git_search_commits" && tool !== "git_file_history") return [];
+  return lines
+    .map((l) => /^([0-9a-f]{10}) \S+ [^|]*\| (.*)$/.exec(l))
+    .filter((m): m is RegExpExecArray => !!m)
+    .slice(0, 5)
+    .map((m) => ({ hash: m[1], subject: m[2], files: [] }));
+}
+
+/**
+ * How tests are written here, from one that was read: its blocks and what it imports. Names only,
+ * and nothing is assumed about the framework.
+ */
+export function testConvention(
+  path: string,
+  content: string,
+): string | undefined {
+  const blocks = new Map<string, number>();
+  const modules = new Set<string>();
+  for (const raw of content.split("\n")) {
+    const l = raw.replace(/^\s*\d+\| ?/, "");
+    const from =
+      /^import\b.*?["']([^"']+)["']/.exec(l) ??
+      /\brequire\(["']([^"']+)["']\)/.exec(l) ??
+      /^from (\S+) import\b/.exec(l);
+    if (from) modules.add(from[1]);
+    // calls that open a block and are given a title or a function, `def test_…`, `func Test…`
+    const block =
+      /^\s*(?:await\s+)?([A-Za-z_]\w*(?:\.\w+)*)\s*\(\s*(?:["'`]|(?:async\s*)?\()/.exec(
+        l,
+      ) ??
+      /^\s*([A-Za-z_][\w.]*)\s+["'].*\sdo\s*$/.exec(l) ??
+      /^\s*(?:async\s+)?def (test)_/.exec(l) ??
+      /^func (Test)[A-Z_]/.exec(l);
+    if (
+      block &&
+      !/^(if|for|while|switch|catch|return|with|elif)$/.test(block[1]) &&
+      /(=>\s*\{?|\{|:|\sdo)\s*$/.test(l)
+    )
+      blocks.set(block[1], (blocks.get(block[1]) ?? 0) + 1);
+  }
+  if (blocks.size === 0) return undefined;
+  const names = [...blocks]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([n]) => n);
+  return `Tests like ${path} use ${names.join(", ")}${modules.size ? `; imports ${[...modules].slice(0, 6).join(", ")}` : ""}`;
+}
+
+export function addCriteria(t: TaskLedger, texts: string[], now: number) {
+  for (const raw of texts) {
+    const text = line(raw, 160);
+    if (!text) continue;
+    const kind = criterionKind(text);
+    if (t.criteria.some((c) => c.text === text)) continue;
+    // the default for the same thing is replaced by the more specific wording
+    t.criteria = t.criteria.filter(
+      (c) =>
+        !(
+          c.kind === kind &&
+          defaultCriteria(t.request).some((d) => d.text === c.text)
+        ),
+    );
+    t.criteria.push({ text, kind });
+  }
+  t.criteria.splice(0, t.criteria.length - 12);
+  touch(t, now);
+}
+
+/** Findings the model reports. Returns a refusal for a disproved idea brought back as is. */
+export function addFinding(
+  t: TaskLedger,
+  finding: Finding,
+  now: number,
+): string | undefined {
+  const text = line(finding.text);
+  if (!text) return undefined;
+  const same = t.findings.find(
+    (f) => f.kind === finding.kind && similarity(f.text, text) >= 0.6,
+  );
+  if (finding.kind === "hypothesis") {
+    const state = finding.state ?? "unconfirmed";
+    if (
+      same?.state === "disproved" &&
+      state !== "disproved" &&
+      state !== "superseded" &&
+      (!finding.evidence || finding.evidence === same.evidence)
+    ) {
+      return `Already disproved: "${same.text}"${same.evidence ? ` (${same.evidence})` : ""}. Only new evidence reopens it; pass it as evidence, or follow another explanation.`;
+    }
+    if (same && same.state !== state) progressed(t, now);
+    if (same) t.findings.splice(t.findings.indexOf(same), 1);
+    else progressed(t, now);
+    t.findings.push({
+      kind: "hypothesis",
+      text,
+      state,
+      evidence: finding.evidence ? line(finding.evidence, 200) : same?.evidence,
+    });
+  } else if (!same) {
+    t.findings.push({ kind: finding.kind, text });
+    progressed(t, now);
+  }
+  t.findings.splice(0, t.findings.length - MAX.findings);
+  touch(t, now);
+  return undefined;
+}
+
+/** Brings the steps in line with the plan. A step that became done takes its evidence along. */
+export function syncPlan(t: TaskLedger, plan: PlanStep[], now: number) {
+  const before = new Map(t.steps.map((s) => [s.text, s]));
+  const states: Record<PlanStep["status"], LedgerStepState> = {
+    pending: "pending",
+    in_progress: "in_progress",
+    done: "completed",
+    blocked: "blocked",
+  };
+  const doneBefore = Math.max(
+    0,
+    ...t.steps.flatMap((s) => (s.state === "completed" ? [1] : [])),
+  );
+  const next: LedgerStep[] = plan.map((p) => {
+    const known = before.get(p.text);
+    before.delete(p.text);
+    const state = states[p.status];
+    const evidence =
+      state === "completed" && known?.state !== "completed"
+        ? evidenceNow(t)
+        : (known?.evidence ?? []);
+    return { text: p.text, state, evidence, note: p.note };
+  });
+  // steps the new plan no longer has are kept as history, once there was something to them
+  for (const old of before.values()) {
+    if (old.state === "superseded" || (doneBefore && old.state === "completed"))
+      next.push({
+        ...old,
+        state: old.state === "completed" ? "completed" : "superseded",
+      });
+    else if (old.state !== "pending")
+      next.push({ ...old, state: "superseded" });
+  }
+  t.steps = next.slice(0, MAX.steps);
+  const blocked = plan.find((p) => p.status === "blocked");
+  t.blocker = blocked
+    ? line(`${blocked.text}: ${blocked.note ?? ""}`)
+    : undefined;
+  touch(t, now);
+}
+
+/** What was achieved last, as the evidence of a step that is reported done now. */
+function evidenceNow(t: TaskLedger): string[] {
+  const used = new Set(t.steps.flatMap((s) => s.evidence));
+  const items = [
+    ...t.changes
+      .filter((c) => c.state === "applied")
+      .map((c) => ({ at: c.at, text: `${c.tool} ${c.files.join(", ")}` })),
+    ...t.verifications.map((v) => ({
+      at: v.at,
+      text: `${v.label}: ${v.passed ? "passed" : "failed"}`,
+    })),
+    ...t.ops
+      .filter((o) => o.status === "ok")
+      .map((o) => ({ at: o.at, text: o.summary })),
+  ]
+    .sort((a, b) => b.at - a.at)
+    .map((x) => clip(x.text, 120));
+  const fresh = items.filter((x) => !used.has(x));
+  return (fresh.length ? fresh : items).slice(0, MAX.evidence);
+}
+
+// ------------------------------------------------------------------- progress
+
+export type Stage =
+  "inspect" | "decide" | "implement" | "verify" | "report" | "blocked";
+
+const readFiles = (t: TaskLedger) =>
+  t.ops
+    .filter((o) => o.status === "ok" && /^(read_|file_outline)/.test(o.tool))
+    .map((o) => o.target)
+    .filter(Boolean);
+
+/**
+ * Enough is known to make the change: for a test, a test to follow and the code or setup it is
+ * about; otherwise code that was located and read. It does not mean everything is known.
+ */
+export function readyToImplement(t: TaskLedger): boolean {
+  if (!t.implementation) return false;
+  const read = [...new Set(readFiles(t))];
+  const tests = read.filter(isTestFile);
+  const code = read.filter((f) => !isTestFile(f));
+  if (isTestTask(t.request) || isTestTask(t.deliverable))
+    return tests.length >= 1 && (code.length >= 1 || tests.length >= 2);
+  return code.length >= 1 && t.ops.filter((o) => o.novel).length >= 3;
+}
+
+export function stageOf(t: TaskLedger): Stage {
+  if (t.blocker) return "blocked";
+  const state = criteriaState(t);
+  if (t.implementation && state.length > 0 && state.every((c) => c.met))
+    return "report";
+  if (t.changes.some((c) => c.state === "applied")) {
+    return state.some((c) => !c.met && /change/.test(c.kind))
+      ? "implement"
+      : "verify";
+  }
+  return readyToImplement(t) ? "decide" : "inspect";
+}
+
+/** Distinct investigation since there was enough to start changing something. */
+export function investigationsSinceReady(t: TaskLedger): number {
+  if (!readyToImplement(t) || t.changes.some((c) => c.state === "applied"))
+    return 0;
+  const probe: TaskLedger = { ...t, ops: [] };
+  for (const [i, op] of t.ops.entries()) {
+    probe.ops = [...probe.ops, op];
+    if (readyToImplement(probe)) return t.ops.length - i - 1;
+  }
+  return 0;
+}
+
+export function nextStep(t: TaskLedger): string {
+  if (t.blocker) return `Blocked: ${t.blocker}. Tell the user what is needed.`;
+  const step = t.steps.find(
+    (s) => s.state === "in_progress" || s.state === "pending",
+  );
+  const read = [...new Set(readFiles(t))];
+  const testFile = read.filter(isTestFile).at(-1);
+  const changed = [
+    ...new Set(
+      t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
+    ),
+  ];
+  switch (stageOf(t)) {
+    case "inspect":
+      return step
+        ? step.text
+        : t.implementation
+          ? "Find and read only the code this change touches."
+          : "Answer with what is known, or look up the one thing that is missing.";
+    case "decide":
+      return step &&
+        /\b(add|create|write|edit|implement|change|fix|update)\b/i.test(
+          step.text,
+        )
+        ? step.text
+        : isTestTask(t.request) && testFile
+          ? `Write the test now, following ${testFile}.`
+          : "Make the change now.";
+    case "implement":
+      return step?.text ?? "Finish the change.";
+    case "verify": {
+      const open = criteriaState(t).find((c) => !c.met);
+      const tests = changed.filter(isTestFile);
+      if (open && /^tests/.test(open.kind))
+        return `Run the affected test${tests.length ? `: run_tests files=${JSON.stringify(tests.slice(0, 3))}` : ""}.`;
+      return open
+        ? `Still open: ${open.text}.`
+        : (step?.text ?? "Check the diff.");
+    }
+    default:
+      return "Report what changed, what was run and its real result.";
+  }
+}
+
+/** Whether the task is done, decided from what happened. `open` says what is missing. */
+export function completion(t: TaskLedger): { done: boolean; open: string[] } {
+  const open: string[] = [];
+  if (t.implementation) {
+    for (const c of criteriaState(t)) if (!c.met) open.push(c.text);
+    for (const s of t.steps)
+      if (s.state === "pending" || s.state === "in_progress") open.push(s.text);
+  }
+  const { unsaved, gone } = notOnDisk(t);
+  if (unsaved.length > 0) open.push(`save ${unsaved.join(", ")}`);
+  if (gone.length > 0) open.push(`${gone.join(", ")} no longer on disk`);
+  for (const c of t.changes.filter((x) => x.state === "pending"))
+    open.push(`review the edit of ${c.files.join(", ")}`);
+  if (t.blocker) open.push(`blocked: ${t.blocker}`);
+  return { done: open.length === 0, open };
+}
+
+// ------------------------------------------------------------------ rendering
+
+export const TASK_BRIEF_HEADER =
+  "TASK STATE (kept by the extension from what was executed)";
+
+function knownLines(t: TaskLedger, max: number): string[] {
+  const ok = t.ops.filter((o) => o.status === "ok");
+  // several reads of one file are one line
+  const reads = new Map<string, string[]>();
+  const rest: string[] = [];
+  for (const o of ok) {
+    const m = /^(\S+) (lines \d+-\d+)/.exec(o.summary);
+    if (m && /^read_file/.test(o.tool))
+      reads.set(m[1], [...(reads.get(m[1]) ?? []), m[2].replace("lines ", "")]);
+    else rest.push(`${o.tool}: ${o.summary}`);
+  }
+  const files = [...reads].map(
+    ([f, r]) => `read ${f} lines ${[...new Set(r)].slice(-5).join(", ")}`,
+  );
+  return [...files, ...rest].slice(-max).map((l) => `- ${clip(l, 170)}`);
+}
+
+/**
+ * What the model needs for its next decision. `full` is for the first request after a task was
+ * taken up again; otherwise it is short, because it goes with every step.
+ */
+export function renderBrief(t: TaskLedger, full = false): string {
+  const out: string[] = [TASK_BRIEF_HEADER];
+  if (full) {
+    out.push(`Task: ${clip(t.request, 700)}`);
+    for (const f of t.followUps.slice(-3)) out.push(`Later request: ${f}`);
+  } else {
+    out.push(`Goal: ${clip(t.deliverable, 160)}`);
+  }
+  const criteria = criteriaState(t);
+  if (criteria.length > 0)
+    out.push(
+      `Done when: ${criteria.map((c) => `[${c.met ? "x" : " "}] ${c.text}`).join("; ")}`,
+    );
+  const steps = t.steps.filter((s) => s.state !== "superseded");
+  if (full && steps.length > 0) {
+    out.push("Plan (update it with update_plan, do not recreate it):");
+    for (const [i, s] of steps.entries())
+      out.push(
+        `${i + 1}. [${s.state}] ${clip(s.text, 110)}${s.evidence[0] ? ` (${clip(s.evidence[0], 80)})` : ""}`,
+      );
+  }
+  const by = (state: LedgerChange["state"]) => [
+    ...new Set(
+      t.changes.filter((c) => c.state === state).flatMap((c) => c.files),
+    ),
+  ];
+  const applied = by("applied").map((f) => {
+    const found = t.changes.filter(
+      (c) => c.state === "applied" && c.found && c.files.includes(f),
+    );
+    const n = (k: "added" | "removed") =>
+      found.reduce((sum, c) => sum + c.found![k], 0);
+    return found.length > 0 && n("added") + n("removed") > 0
+      ? `${f} (+${n("added")} -${n("removed")})`
+      : f;
+  });
+  const { unsaved, gone } = notOnDisk(t);
+  if (gone.length > 0)
+    out.push(
+      `NOT ON DISK: ${gone.join(", ")}, although the edit was accepted.`,
+    );
+  if (unsaved.length > 0)
+    out.push(
+      `NOT SAVED: ${unsaved.join(", ")}. Only the editor has the change; tests and other programs do not see it. Ask the user to save.`,
+    );
+  if (t.implementation || applied.length > 0)
+    out.push(`Files changed: ${applied.slice(0, 8).join(", ") || "none yet"}`);
+  if (applied.length > 0) {
+    const v = currentVerifications(t).at(-1);
+    out.push(
+      v
+        ? `Verified since the last change: ${v.label}: ${v.passed ? "PASSED" : "FAILED"} (${v.summary})`
+        : "Verified since the last change: nothing was run. Do not say that tests pass.",
+    );
+  }
+  const known = knownLines(t, full ? 16 : 10);
+  if (known.length > 0)
+    out.push(
+      full
+        ? "Already found out (read a file again only for the lines you need now):"
+        : "Already found out (do not look these up again):",
+      ...known,
+    );
+  if (t.commits.length > 0) {
+    const read = readFiles(t);
+    out.push(
+      "Commits looked at:",
+      ...t.commits.slice(full ? -8 : -3).map((c) => {
+        const touches = c.files.some((f) =>
+          read.some(
+            (r) => r === f || r.endsWith(`/${f}`) || f.endsWith(`/${r}`),
+          ),
+        );
+        const files = c.files.length
+          ? `: ${c.files.slice(0, 4).join(", ")}${c.files.length > 4 ? ", …" : ""}${read.length > 0 && !touches ? " (none of the files read so far)" : ""}`
+          : "";
+        return `- ${c.hash} ${clip(c.subject, 80)}${files}`;
+      }),
+    );
+  }
+  const unknowns = t.findings.filter((f) => f.kind === "unknown");
+  if (unknowns.length > 0)
+    out.push(
+      `Still unknown: ${unknowns.map((f) => clip(f.text, 120)).join("; ")}`,
+    );
+  const findings = t.findings.filter(
+    (f) =>
+      f.kind !== "unknown" &&
+      f.kind !== "failed-approach" &&
+      f.state !== "disproved" &&
+      f.state !== "superseded",
+  );
+  if (findings.length > 0)
+    out.push(
+      "Findings:",
+      ...findings
+        .slice(full ? -12 : -5)
+        .map((f) => `- ${f.state ? `[${f.state}] ` : ""}${clip(f.text, 180)}`),
+    );
+  const ruledOut = [
+    ...t.findings
+      .filter((f) => f.state === "disproved" || f.kind === "failed-approach")
+      .map((f) => `${f.text}${f.evidence ? ` (${f.evidence})` : ""}`),
+    ...(full ? t.failures : t.failures.slice(-2)),
+  ];
+  if (ruledOut.length > 0)
+    out.push(
+      "Ruled out or failed:",
+      ...ruledOut.slice(-6).map((r) => `- ${clip(r, 170)}`),
+    );
+  out.push(`Next: ${clip(nextStep(t), 220)}`);
+  return out.join("\n");
+}
+
+export function summaryOf(t: TaskLedger): TaskSummary {
+  const steps = t.steps.filter((s) => s.state !== "superseded");
+  const criteria = criteriaState(t);
+  return {
+    id: t.id,
+    request: clip(t.request.replace(/\s+/g, " "), 300),
+    status: t.status,
+    updatedAt: t.updatedAt,
+    done: steps.length
+      ? steps.filter((s) => s.state === "completed").length
+      : criteria.filter((c) => c.met).length,
+    total: steps.length || criteria.length,
+    files: [
+      ...new Set(
+        t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
+      ),
+    ].slice(0, 6),
+  };
+}
+
+const seconds = (ms: number | undefined) =>
+  ms === undefined ? "not reached" : `${Math.round(ms / 1000)}s`;
+
+/** Counts and durations only. */
+export function renderMetrics(t: TaskLedger): string[] {
+  const m = t.metrics;
+  return [
+    `Tool calls: ${m.toolCalls} (${m.unique} different)`,
+    `Repeats answered from known results: ${m.reused}; repeats refused: ${m.prevented}; file lines not read again: ${m.linesNotReread}`,
+    `Loops detected: ${m.loops}; longest run without progress: ${m.maxNoProgress} calls`,
+    `First edit after: ${seconds(m.firstEditAt)}; verified after: ${seconds(m.verifiedAt)}`,
+  ];
+}
+
+// ------------------------------------------------------------------- loading
+
+/** What a session's runtime state from before ledgers existed says about its task. */
+export interface EarlierRuntime {
+  sessionId: string;
+  taskId: string;
+  request: string;
+  status: string;
+  startedAt: number;
+  updatedAt: number;
+  plan?: PlanStep[];
+  files: { path: string; read: boolean; modified: boolean }[];
+  ops: { tool: string; status: string; digest: string; files: string[] }[];
+  edits: { op: string; tool: string; files: string[]; decision: string }[];
+  lastError?: { tool: string; message: string };
+}
+
+/** The ledger of an unfinished task that was started before tasks were recorded. */
+export function ledgerFromRuntime(
+  rt: EarlierRuntime,
+  workspace: string,
+): TaskLedger | undefined {
+  const status = (
+    {
+      interrupted: "interrupted",
+      failed: "failed",
+      waiting: "waiting",
+    } as const
+  )[rt.status as "interrupted" | "failed" | "waiting"];
+  if (!status || !rt.taskId || !rt.request) return undefined;
+  const t = createLedger({
+    id: `session-${rt.sessionId}`,
+    workspace,
+    sessionId: rt.sessionId,
+    request: rt.request,
+    now: rt.startedAt,
+  });
+  // an answered question that was left open is nothing to go on with
+  if (!t.implementation && !rt.plan?.length) return undefined;
+  for (const f of rt.files.filter((x) => x.read))
+    recordOp(
+      t,
+      {
+        key: `earlier:${f.path}`,
+        tool: "read_file",
+        target: f.path,
+        status: "ok",
+        summary: `${f.path} was read`,
+        novel: true,
+      },
+      rt.updatedAt,
+    );
+  for (const e of rt.edits)
+    if (e.decision === "accepted" || e.decision === "failed")
+      recordChange(
+        t,
+        {
+          op: e.op,
+          tool: e.tool,
+          files: e.files,
+          state: e.decision === "accepted" ? "applied" : "failed",
+        },
+        rt.updatedAt,
+      );
+  if (rt.plan?.length) syncPlan(t, rt.plan, rt.updatedAt);
+  if (rt.lastError)
+    addFailure(t, `${rt.lastError.tool}: ${rt.lastError.message}`);
+  // waiting for the user, with everything asked for in place: that was the end of it
+  if (status === "waiting" && completion(t).done) return undefined;
+  t.status = t.blocker ? "blocked" : status;
+  t.updatedAt = rt.updatedAt;
+  t.lastProgressAt = rt.updatedAt;
+  return t;
+}
+
+/** A ledger read from disk, or undefined when it is not one. Missing newer fields get defaults. */
+export function readLedger(raw: unknown): TaskLedger | undefined {
+  const t = raw as Partial<TaskLedger> | undefined;
+  if (
+    !t ||
+    t.v !== 1 ||
+    typeof t.id !== "string" ||
+    typeof t.workspace !== "string" ||
+    typeof t.request !== "string" ||
+    typeof t.createdAt !== "number"
+  )
+    return undefined;
+  const base = createLedger({
+    id: t.id,
+    workspace: t.workspace,
+    sessionId: "",
+    request: t.request,
+    now: t.createdAt,
+  });
+  const list = <K extends keyof TaskLedger>(k: K) =>
+    (Array.isArray(t[k]) ? t[k] : base[k]) as TaskLedger[K];
+  return {
+    ...base,
+    ...t,
+    v: 1,
+    sessions: list("sessions"),
+    followUps: list("followUps"),
+    criteria: list("criteria"),
+    steps: list("steps"),
+    findings: list("findings"),
+    commits: list("commits"),
+    ops: list("ops"),
+    changes: list("changes"),
+    verifications: list("verifications"),
+    failures: list("failures"),
+    events: list("events"),
+    metrics: { ...base.metrics, ...(t.metrics ?? {}) },
+  };
+}
