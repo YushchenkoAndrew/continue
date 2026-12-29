@@ -22,11 +22,13 @@ import { NewSessionButton } from "../../components/mainInput/belowMainInput/NewS
 import ThinkingBlockPeek from "../../components/mainInput/belowMainInput/ThinkingBlockPeek";
 import ContinueInputBox from "../../components/mainInput/ContinueInputBox";
 import { PlanRoadmap } from "../../components/PlanRoadmap";
+import { TaskActivity } from "../../components/TaskActivity";
 import { ChatHeader } from "../../components/ChatHeader";
 import { LiveActivity } from "../../components/LiveActivity";
 import { PerfBreakdown } from "../../components/PerfBreakdown";
 import { CouncilPanel } from "../../components/council/CouncilPanel";
 import type { CouncilRunState } from "../../redux/slices/councilSlice";
+import { CustomToolApproval } from "../../components/CustomToolApproval";
 import { ToolConfigNotice } from "../../components/ToolConfigNotice";
 import { useOnboardingCard } from "../../components/OnboardingCard";
 import StepContainer from "../../components/StepContainer";
@@ -443,6 +445,7 @@ export function Chat() {
       </StepsDiv>
       <div className={"relative mx-auto w-full max-w-3xl shrink-0"}>
         <ToolConfigNotice />
+        <CustomToolApproval />
         <ErrorBoundary
           fallbackRender={({ error }) => (
             <div
@@ -454,6 +457,7 @@ export function Chat() {
           )}
         >
           <PlanRoadmap />
+          <TaskActivity />
         </ErrorBoundary>
         <ContinueInputBox
           isMainInput

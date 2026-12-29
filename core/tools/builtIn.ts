@@ -51,6 +51,7 @@ export enum BuiltInToolNames {
   GitBlame = "git_blame",
   GitChangedFiles = "git_changed_files",
   GitSearchCommits = "git_search_commits",
+  GitBranches = "git_branches",
 
   // excluded from allTools for now
   ViewRepoMap = "view_repo_map",
@@ -58,6 +59,19 @@ export enum BuiltInToolNames {
 }
 
 export const BUILT_IN_GROUP_NAME = "Built-In";
+
+/** The read-only Git tools. They are offered in every mode, Chat included. */
+export const GIT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  BuiltInToolNames.GitStatus,
+  BuiltInToolNames.GitBranches,
+  BuiltInToolNames.GitLog,
+  BuiltInToolNames.GitShow,
+  BuiltInToolNames.GitDiff,
+  BuiltInToolNames.GitChangedFiles,
+  BuiltInToolNames.GitFileHistory,
+  BuiltInToolNames.GitBlame,
+  BuiltInToolNames.GitSearchCommits,
+]);
 
 export const CLIENT_TOOLS_IMPLS = [
   BuiltInToolNames.EditExistingFile,

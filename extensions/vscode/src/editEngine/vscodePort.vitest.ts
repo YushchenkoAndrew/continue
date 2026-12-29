@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
     edits: { start: number; end: number; text: string }[];
   }[],
   doc: undefined as any,
+  open: [] as any[],
 }));
 
 vi.mock("vscode", () => {
@@ -36,7 +37,11 @@ vi.mock("vscode", () => {
     Position,
     Range,
     WorkspaceEdit,
+    Uri: { parse: (u: string) => ({ toString: () => u }) },
     workspace: {
+      get textDocuments() {
+        return state.open;
+      },
       fs: { isWritableFileSystem: () => true },
       applyEdit: async (edit: WorkspaceEdit) => {
         const d = state.doc;
@@ -59,7 +64,7 @@ vi.mock("vscode", () => {
   };
 });
 
-import { VsCodeDocumentPort } from "./vscodePort";
+import { VsCodeDocumentPort, withoutUnsavedChanges } from "./vscodePort";
 
 function makeDoc(content: string) {
   const doc: any = {
@@ -148,5 +153,33 @@ describe("VsCodeDocumentPort + engine", () => {
     expect(result.status).toBe("conflict");
     expect(state.applied).toHaveLength(0);
     expect(doc.content).toBe("const a = 5;\n");
+  });
+});
+
+describe("which files of an accepted change are saved", () => {
+  it("those the user has no unsaved changes in", () => {
+    const open = (uri: string, isDirty: boolean) => ({
+      uri: { toString: () => uri },
+      isDirty,
+    });
+    state.open = [
+      open("file:///typed.ts", true),
+      open("file:///clean.ts", false),
+    ];
+    const modify = (uri: string) => ({
+      type: "modify" as const,
+      uri,
+      base: "",
+      changes: [],
+    });
+    expect(
+      withoutUnsavedChanges([
+        modify("file:///typed.ts"),
+        modify("file:///clean.ts"),
+        modify("file:///closed.ts"),
+        { type: "rename", uri: "file:///a.ts", to: "file:///b.ts", base: "" },
+        { type: "delete", uri: "file:///c.ts", base: "" },
+      ]),
+    ).toEqual(["file:///clean.ts", "file:///closed.ts", "file:///b.ts"]);
   });
 });

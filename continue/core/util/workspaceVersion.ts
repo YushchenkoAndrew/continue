@@ -3,7 +3,10 @@ import * as path from "node:path";
 
 import type { IDE } from "..";
 import { GitRepo, listRepos } from "../git/gitCore";
-import { EvidenceVersion } from "./evidence";
+import { gitDirs, headOf } from "../git/head";
+import { BuiltInToolNames as T } from "../tools/builtIn";
+import { EvidenceVersion, RepoVersion } from "./evidence";
+import { resolveRelativePathInDir } from "./ideUtils";
 
 /**
  * Cheap versions of what tool results depend on: a counter for the files of the workspace, and the
@@ -23,9 +26,64 @@ let watched = false;
 const IGNORED =
   /(^|\/)(\.git|node_modules|\.continue\/memory|dist|out|build|coverage|\.next|\.turbo|\.cache|__pycache__)(\/|$)/;
 
-export function workspaceChanged(uris?: string[]): void {
-  if (uris && uris.length > 0 && uris.every((u) => IGNORED.test(u))) return;
+interface Change {
+  version: number;
+  /** Without files it can have been anything. */
+  uris?: string[];
+  /** Files may have appeared or gone, not only changed. */
+  structure: boolean;
+}
+const recent: Change[] = [];
+const MAX_RECENT = 200;
+
+/** `*` stands for more files than were counted. */
+export function workspaceChanged(uris?: string[], structure = true): void {
+  const real = uris?.filter((u) => !IGNORED.test(u));
+  if (uris && uris.length > 0 && real?.length === 0) return;
   counter++;
+  recent.push({
+    version: counter,
+    uris: real?.length && !real.includes("*") ? real : undefined,
+    structure,
+  });
+  if (recent.length > MAX_RECENT) recent.shift();
+}
+
+/** What changed after `version`, or undefined when that is not known. */
+export function changedSince(
+  version: number,
+): { files: string[]; structure: boolean } | undefined {
+  const after = recent.filter((c) => c.version > version);
+  if (after.length !== counter - version || after.some((c) => !c.uris))
+    return undefined;
+  return {
+    files: [...new Set(after.flatMap((c) => c.uris!))],
+    structure: after.some((c) => c.structure),
+  };
+}
+
+/** The plan and the notes are ours; tests and checks write next to the code, which is watched. */
+const HARMLESS = new Set<string>([
+  T.UpdatePlan,
+  T.SaveTaskState,
+  T.UpdateProjectMemory,
+]);
+const WATCHED_ONLY = new Set<string>([T.RunTests, T.RunChecks]);
+
+/** A tool that is not read-only has run: results from before it may be out of date. */
+export async function toolChangedWorkspace(
+  ide: IDE,
+  tool: string,
+  args?: any,
+): Promise<void> {
+  if (HARMLESS.has(tool) || (watched && WATCHED_ONLY.has(tool))) return;
+  const file =
+    tool === T.CreateNewFile && typeof args?.filepath === "string"
+      ? await resolveRelativePathInDir(args.filepath, ide).catch(
+          () => undefined,
+        )
+      : undefined;
+  workspaceChanged(file ? [file] : undefined);
 }
 
 /** The editor watches the workspace, so changes made outside it are reported too. */
@@ -67,34 +125,9 @@ function refDirs(root: string): string {
   return `${newest}/${seen}`;
 }
 
-/** Where a work tree keeps its git data (`.git` can be a file: worktrees, submodules). */
-function gitDirs(root: string): { own: string; common: string } | undefined {
-  const dot = path.join(root, ".git");
-  try {
-    let own = dot;
-    if (fs.statSync(dot).isFile()) {
-      const m = /^gitdir: (.+)$/m.exec(fs.readFileSync(dot, "utf8"));
-      if (!m) return undefined;
-      own = path.resolve(root, m[1].trim());
-    }
-    let common = own;
-    try {
-      common = path.resolve(
-        own,
-        fs.readFileSync(path.join(own, "commondir"), "utf8").trim(),
-      );
-    } catch {
-      /* the main work tree */
-    }
-    return { own, common };
-  } catch {
-    return undefined;
-  }
-}
-
-function repoState(repo: GitRepo): { head: string; index: string } {
+function repoState(repo: GitRepo): Omit<RepoVersion, "root"> {
   const dirs = gitDirs(repo.root);
-  if (!dirs) return { head: "?", index: "?" };
+  if (!dirs) return { commit: "?", head: "?", index: "?" };
   let head = "";
   try {
     head = fs.readFileSync(path.join(dirs.own, "HEAD"), "utf8").trim();
@@ -117,11 +150,16 @@ function repoState(repo: GitRepo): { head: string; index: string } {
   ].join(",");
   return {
     head: `${head}|${stamp(path.join(dirs.own, "logs/HEAD"))}|${refs}`,
+    commit: headOf(repo.root).commit ?? `?${head}`,
     index: stamp(path.join(dirs.own, "index")),
   };
 }
 
-export async function evidenceVersion(ide: IDE): Promise<EvidenceVersion> {
+/** `since`: also say what changed after that state of the workspace, as far as that is known. */
+export async function evidenceVersion(
+  ide: IDE,
+  since?: number,
+): Promise<EvidenceVersion> {
   let repos: GitRepo[] = [];
   try {
     repos = (await listRepos(ide)).repos;
@@ -133,6 +171,8 @@ export async function evidenceVersion(ide: IDE): Promise<EvidenceVersion> {
     workspace: counter,
     gitHead: states.map((s) => `${s.root}@${s.head}`).join(";"),
     gitIndex: states.map((s) => s.index).join(";"),
+    repos: states,
     watched,
+    ...(since !== undefined ? { changed: changedSince(since) } : {}),
   };
 }

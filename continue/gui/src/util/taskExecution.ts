@@ -1,5 +1,6 @@
 import {
   ChatHistoryItem,
+  ChatMessage,
   ContextItem,
   ContextItemWithId,
   ToolCallState,
@@ -7,23 +8,33 @@ import {
 import { CUSTOM_TOOL_GROUP, FILES_WRITTEN } from "core/tools/custom/types";
 import { normalizeStatus } from "core/tools/memory/plan";
 import { BuiltInToolNames as T } from "core/tools/builtIn";
-import { renderContextItems } from "core/util/messageContent";
 import {
+  renderChatMessage,
+  renderContextItems,
+} from "core/util/messageContent";
+import {
+  CallContext,
+  EvidenceEntry,
   EvidenceRegistry,
   EvidenceVersion,
   normalizePathArg,
   operationKey,
   scopeOf,
+  stillHolds,
   summarizeResult,
   versionKey,
+  workspaceCounter,
 } from "core/util/evidence";
 import {
   detectLoop,
   FAILURE_LIMIT,
   failuresOf,
+  GIVE_UP_LIMIT,
+  idleTail,
   LoopFinding,
   OpTrace,
 } from "core/util/loopControl";
+import { excerpt, TaskTargets, taskTargets } from "core/util/relevance";
 import { RuntimeState } from "core/util/runtimeState";
 import {
   addCommits,
@@ -39,20 +50,26 @@ import {
   currentVerifications,
   HYPOTHESIS_STATES,
   HypothesisState,
+  invalidateOp,
   investigationsSinceReady,
   isUnfinished,
   LedgerStatus,
+  lookupProblem,
+  nextRef,
   nextStep,
   recordChange,
   recordInspection,
   recordOp,
   recordRepeat,
+  recordRetry,
   recordVerification,
   renderBrief,
+  renderTaskReport,
   setLedgerStatus,
   setUnknowns,
   stepProblem,
   syncPlan,
+  TASK_BRIEF_HEADER,
   TaskLedger,
   TaskSummary,
   testConvention,
@@ -63,6 +80,7 @@ import { inferRole } from "core/util/contextMap";
 import { v4 as uuidv4 } from "uuid";
 
 import { IIdeMessenger } from "../context/IdeMessenger";
+import { ALREADY_KNOWN, CondenseHelp } from "../redux/util/condense";
 import { lastUserIndex, userMessageText } from "./agentPlan";
 import { onRuntimeChange, peekRuntime, userTaskId } from "./agentRuntime";
 import { fileFingerprint } from "./staleFileGuard";
@@ -106,16 +124,35 @@ interface Session {
   picked?: string;
   /** What the edits since the last request left in the files, for the next one. */
   editNote?: string;
-  /** Conversation summaries seen so far. */
-  summaries: number;
   inFlight: Map<string, Promise<void>>;
+  /** What the request is about, for choosing the lines that matter. */
+  targets?: TaskTargets;
+  /** Tool calls whose results the last request really contained, in full. */
+  visible: Set<string>;
+  /** Results that came in since: they will be in the next one. */
+  since: Set<string>;
+  /** Which calls carry the result with an id: the one that ran, and those it was handed back to. */
+  holders: Map<string, Set<string>>;
+  /** Counter for ids where there is no task. */
+  refs: number;
+  /** State of the workspace the evidence was last checked against. */
+  checked?: EvidenceVersion;
+  /** Repository the Git tools are about, unless the model names another. */
+  repo?: string;
+  heads: Map<string, { head: string; ref: string }>;
+  /** Times an unchanged result was collected again on the model's word. */
+  refreshed: Map<string, number>;
+  /** Times a result was handed back in full, per call. */
+  restored: Map<string, number>;
+  /** Nothing new for so long that the turn has to end with what is known. */
+  stuck: boolean;
+  /** The status is decided; late news of the turn does not make the task active again. */
+  turnEnded?: boolean;
 }
 
 const MAX_SESSIONS = 5;
 const MAX_TRACE = 40;
 const SAVE_DELAY_MS = 500;
-/** From how many recorded operations on the brief goes with a request. */
-const BRIEF_FROM_OPS = 3;
 
 const sessions = new Map<string, Session>();
 const listeners = new Set<() => void>();
@@ -133,8 +170,15 @@ function sessionFor(id: string): Session {
       wantsFresh: false,
       retried: new Map(),
       takenOver: false,
-      summaries: 0,
       inFlight: new Map(),
+      visible: new Set(),
+      since: new Set(),
+      holders: new Map(),
+      refs: 0,
+      heads: new Map(),
+      refreshed: new Map(),
+      restored: new Map(),
+      stuck: false,
     };
   sessions.set(id, s);
   while (sessions.size > MAX_SESSIONS) {
@@ -257,7 +301,14 @@ function leaveCurrent(s: Session, now: number) {
   if (s.ledger) scheduleSave(s.ledger);
   s.trace = [];
   s.loop = undefined;
+  s.stuck = false;
   s.planSeen = undefined;
+}
+
+/** Another task comes with ids of its own: `E3` must not be two things. */
+function forgetEvidence(s: Session) {
+  s.registry.clear();
+  s.holders.clear();
 }
 
 /**
@@ -275,6 +326,7 @@ export async function taskRequestStarted(
   if (i < 0) return;
   const id = userTaskId(history[i], i);
   const s = sessionFor(sessionId);
+  s.turnEnded = false;
   if (s.messageId === id) return;
   const now = Date.now();
   const text = userMessageText(history[i]);
@@ -282,6 +334,10 @@ export async function taskRequestStarted(
   s.messageAt = now;
   s.wantsFresh = FRESH.test(text);
   s.loop = undefined;
+  s.stuck = false;
+  s.refreshed.clear();
+  s.restored.clear();
+  s.targets = taskTargets(text);
   // the user has spoken: what failed before may have been put right
   s.trace = s.trace.filter((o) => o.outcome !== "failed");
   s.retried.clear();
@@ -300,6 +356,7 @@ export async function taskRequestStarted(
         const ledger = await loadLedger(m, workspace, t.id);
         if (ledger?.sessions.at(-1) === sessionId) {
           s.ledger = ledger;
+          await checkLedger(m, ledger, now);
           break;
         }
       }
@@ -315,8 +372,10 @@ export async function taskRequestStarted(
         if (ledger) {
           leaveCurrent(s, now);
           s.ledger = ledger;
+          forgetEvidence(s);
           s.takenOver = true;
           s.resume = true;
+          await checkLedger(m, ledger, now);
         }
       }
       if (s.ledger) continueLedger(s.ledger, sessionId, text, now);
@@ -328,6 +387,7 @@ export async function taskRequestStarted(
     if (!s.ledger || choice.action === "new") {
       if (choice.action !== "ask") {
         leaveCurrent(s, now);
+        const lastRef = s.ledger?.lastRef ?? s.refs;
         s.ledger = createLedger({
           id: uuidv4(),
           workspace,
@@ -336,8 +396,16 @@ export async function taskRequestStarted(
           request: text,
           now,
         });
+        // the ids of the earlier task are in this conversation: they keep their meaning
+        s.ledger.lastRef = lastRef;
         s.takenOver = false;
       }
+    }
+    if (s.ledger) {
+      s.targets = taskTargets(
+        [s.ledger.request, ...s.ledger.followUps, text].join("\n"),
+      );
+      s.repo ??= s.ledger.repo;
     }
     changed(s);
   } catch (e) {
@@ -378,47 +446,27 @@ const BOOKKEEPING = new Set<string>([
   T.UpdateProjectMemory,
 ]);
 
-/** What the model can still see changes with a new request and when older messages are condensed. */
-function epochOf(s: Session, history: ChatHistoryItem[]): string {
-  const summaries = history.filter((h) => h.conversationSummary).length;
-  if (summaries !== s.summaries) {
-    s.summaries = summaries;
-    s.registry.forgetNovelty();
-    s.trace = [];
-    s.loop = undefined;
-  }
-  return `${s.messageId ?? ""}|${summaries}`;
-}
+const callContext = (
+  s: Session,
+  callId: string,
+  now: number,
+): Pick<CallContext, "epoch" | "callId" | "visible" | "now"> => ({
+  epoch: s.messageId ?? "",
+  callId,
+  visible: (id) => s.visible.has(id) || s.since.has(id),
+  now,
+});
 
-async function currentVersion(
+async function versionOf(
   m: IIdeMessenger,
-  tool: string,
-  args: any,
-): Promise<{ version?: string; watched: boolean }> {
-  const scope = scopeOf(tool, args);
-  if (!scope) return { watched: false };
-  if (scope === "file") {
-    const fp = await fileFingerprint(m.ide, args?.filepath);
-    return { version: fp && versionKey(scope, NO_VERSION, fp), watched: true };
-  }
+  since?: number,
+): Promise<EvidenceVersion | undefined> {
   try {
-    const res = await m.request("evidence/version", undefined);
-    if (res.status !== "success" || !res.content) return { watched: false };
-    return {
-      version: versionKey(scope, res.content),
-      watched: res.content.watched,
-    };
-  } catch {
-    return { watched: false };
-  }
-}
-/** Everything a call can depend on, to tell whether trying it again makes sense. */
-async function worldOf(m: IIdeMessenger): Promise<string | undefined> {
-  try {
-    const res = await m.request("evidence/version", undefined);
-    return res.status === "success" && res.content
-      ? versionKey("git-tree", res.content)
-      : undefined;
+    const res = await m.request(
+      "evidence/version",
+      since === undefined ? undefined : { since },
+    );
+    return res.status === "success" ? res.content : undefined;
   } catch {
     return undefined;
   }
@@ -431,6 +479,162 @@ const NO_VERSION: EvidenceVersion = {
   watched: true,
 };
 
+interface CallVersion {
+  /** Missing: the result must not be reused. */
+  key?: string;
+  watched: boolean;
+  /** For the version of the one repository a result turns out to be from. */
+  raw?: EvidenceVersion;
+}
+
+async function currentVersion(
+  m: IIdeMessenger,
+  tool: string,
+  args: any,
+  known?: { raw?: EvidenceVersion; repo?: string },
+): Promise<CallVersion> {
+  const scope = scopeOf(tool, args);
+  if (!scope) return { watched: false };
+  if (scope === "file") {
+    const fp = await fileFingerprint(m.ide, args?.filepath);
+    return { key: fp && versionKey(scope, NO_VERSION, fp), watched: true };
+  }
+  const raw = known?.raw ?? (await versionOf(m));
+  return raw
+    ? {
+        key: versionKey(scope, raw, undefined, known?.repo),
+        watched: raw.watched,
+        raw,
+      }
+    : { watched: false };
+}
+
+/** Everything a call can depend on, to tell whether trying it again makes sense. */
+async function worldOf(m: IIdeMessenger): Promise<string | undefined> {
+  const raw = await versionOf(m);
+  return raw && versionKey("git-tree", raw);
+}
+
+const shortPath = (uri: string) =>
+  normalizePathArg(uri).split("/").slice(-2).join("/");
+const listFiles = (files: string[]) =>
+  files.slice(0, 3).map(shortPath).join(", ") + (files.length > 3 ? ", …" : "");
+/** With more changed files than this a search is made again instead of being checked against them. */
+const MAX_CHECKED_FILES = 20;
+
+/**
+ * Compares what is known with the workspace as it is now: what a change does not touch goes on
+ * counting, the rest is dropped and marked in the task with the reason. Cheap when nothing changed:
+ * one message to the core, which looks at a handful of file stats.
+ */
+async function refresh(
+  m: IIdeMessenger,
+  s: Session,
+): Promise<EvidenceVersion | undefined> {
+  const before = s.checked;
+  const raw = await versionOf(m, before?.workspace);
+  if (!raw) return undefined;
+  s.checked = raw;
+  const moved = !before || before.workspace !== raw.workspace;
+  if (
+    !moved &&
+    before.gitHead === raw.gitHead &&
+    before.gitIndex === raw.gitIndex
+  )
+    return raw;
+
+  const files = raw.changed?.files;
+  const texts = new Map<string, string | undefined>();
+  const changedFiles = async () => {
+    for (const f of files ?? [])
+      if (!texts.has(f))
+        texts.set(f, await m.ide.readFile(f).catch(() => undefined));
+    return (files ?? []).map((path) => ({ path, text: texts.get(path) }));
+  };
+  const now = Date.now();
+  const prints = new Map<string, string | undefined>();
+  const drop = (e: EvidenceEntry, why: string) => {
+    s.registry.forget(e);
+    if (s.ledger) invalidateOp(s.ledger, e.key, why, now);
+  };
+  for (const e of s.registry.list()) {
+    const scope = e.version ? scopeOf(e.tool, e.args) : undefined;
+    if (!scope) continue;
+    if (scope === "file") {
+      const path = normalizePathArg(String(e.args.filepath ?? ""));
+      if (
+        !moved ||
+        (files && !files.some((f) => normalizePathArg(f).endsWith(path)))
+      )
+        continue;
+      if (!prints.has(path))
+        prints.set(path, (await currentVersion(m, e.tool, e.args)).key);
+      if (prints.get(path) !== e.version) drop(e, "the file changed");
+      continue;
+    }
+    const key = versionKey(scope, raw, undefined, e.repo);
+    if (key === e.version) continue;
+    if (scope !== "workspace") {
+      drop(
+        e,
+        scope === "git-tree" && files?.length
+          ? `${listFiles(files)} changed`
+          : scope === "git-tree"
+            ? "the work tree changed"
+            : "commits or branches changed",
+      );
+      continue;
+    }
+    // only what is known to be one step behind can be judged by the files of that step
+    const sameStep = workspaceCounter(e.version) === before?.workspace;
+    if (
+      sameStep &&
+      raw.changed &&
+      raw.changed.files.length <= MAX_CHECKED_FILES &&
+      stillHolds(e, {
+        files: e.tool === T.GrepSearch ? await changedFiles() : [],
+        structure: raw.changed.structure,
+      })
+    )
+      s.registry.rebase(e, key, raw.changed.files.map(shortPath));
+    else
+      drop(e, files?.length ? `${listFiles(files)} changed` : "files changed");
+  }
+  changed(s);
+  return raw;
+}
+
+/** Before a request: what it says about the task must not rest on results that are out of date. */
+export async function refreshEvidence(
+  m: IIdeMessenger,
+  sessionId: string,
+): Promise<void> {
+  const s = sessions.get(sessionId);
+  if (s && s.registry.list().length > 0) await refresh(m, s);
+}
+
+/** A task that comes from disk: which of its results still hold. */
+async function checkLedger(m: IIdeMessenger, t: TaskLedger, now: number) {
+  const raw = await versionOf(m);
+  const prints = new Map<string, string | undefined>();
+  for (const o of [...t.ops]) {
+    if (o.status !== "ok" || o.stale || !o.version) continue;
+    if (o.version.startsWith("f:")) {
+      if (!prints.has(o.target))
+        prints.set(
+          o.target,
+          (await currentVersion(m, T.ReadFile, { filepath: o.target })).key,
+        );
+      if (stored(prints.get(o.target)) !== o.version)
+        invalidateOp(t, o.key, "the file changed", now);
+    } else if (o.version.startsWith("c:") && raw) {
+      if (stored(versionKey("git-head", raw, undefined, o.repo)) !== o.version)
+        invalidateOp(t, o.key, "another commit is checked out", now);
+    } else if (o.version !== "o") o.unchecked = true;
+  }
+}
+const stored = (version: string | undefined) => version?.slice(0, 160);
+
 export type ToolDecision =
   /** Run it, with other arguments if only part of the answer is missing. */
   | { action: "run"; args?: Record<string, unknown>; note?: string }
@@ -442,7 +646,8 @@ export type ToolDecision =
 /** What `afterTool` needs to know about how the call was let through. */
 export interface ToolTicket {
   decision: ToolDecision;
-  version?: string;
+  version?: CallVersion;
+  startedAt: number;
   done: () => void;
 }
 
@@ -511,6 +716,7 @@ function saveFindings(s: Session, args: any, now: number): string | undefined {
     );
     if (refusal) refusals.push(refusal);
   }
+  const before = JSON.stringify(t.findings);
   const texts = (v: unknown) =>
     (Array.isArray(v) ? v : v ? [v] : []).map((x) => String(x));
   for (const text of texts(args?.findings))
@@ -518,8 +724,214 @@ function saveFindings(s: Session, args: any, now: number): string | undefined {
   for (const text of texts(args?.decisions))
     addFinding(t, { kind: "decision", text }, now);
   if (args?.unknowns !== undefined) setUnknowns(t, texts(args.unknowns), now);
+  // the same conclusion written down again is not a step forward
+  const said = args?.findings ?? args?.hypotheses ?? args?.decisions;
+  if (said && JSON.stringify(t.findings) === before)
+    push(
+      s,
+      {
+        key: "save_task_state:same",
+        outcome: "ran",
+        progress: false,
+        summary: "wrote down the same conclusion again",
+      },
+      now,
+    );
   changed(s);
   return refusals.length ? refusals.join("\n") : undefined;
+}
+
+/** The user's reason or the workspace's: why a known call is made again. */
+function noteRetry(s: Session, tool: string, args: any, why: string) {
+  if (s.ledger)
+    recordRetry(
+      s.ledger,
+      `${tool} ${targetOf(tool, args)}`.trim(),
+      why,
+      Date.now(),
+    );
+}
+
+const relevant = (s: Session, items: ContextItem[], max: number) =>
+  relevantLines(s, renderContextItems(items), max);
+function relevantLines(s: Session, text: string, max: number): string {
+  if (!s.targets) return text.slice(0, max);
+  // what the extension itself says around a result does not count
+  const own = /^(repo: |\(repository data: |\[E\d+: )/;
+  return excerpt(
+    text
+      .split("\n")
+      .filter((l) => !own.test(l))
+      .join("\n"),
+    s.targets,
+    max,
+  );
+}
+const EXCERPT_CHARS = 700;
+
+/** `get_task_state evidence="E4"`: the kept result, or the call once more for a stated reason. */
+async function evidenceById(
+  m: IIdeMessenger,
+  s: Session,
+  call: ToolCallState,
+  now: number,
+): Promise<ToolDecision> {
+  const args = call.parsedArgs ?? {};
+  const ref = String(args.evidence).trim().toUpperCase();
+  await refresh(m, s);
+  const entry = s.registry.byRef(ref);
+  if (!entry) {
+    const op = s.ledger?.ops.find((o) => o.ref === ref);
+    return {
+      action: "refuse",
+      message: op
+        ? `${ref} (${op.tool} ${op.target}) ${op.stale ? `is out of date: ${op.stale}` : "is not kept any more"}. Call ${op.tool} for it if you need it.`
+        : `There is no result ${ref}. The ids are in the task state at the end of the conversation.`,
+    };
+  }
+  const why = String(args.refresh ?? "").trim();
+  if (why && scopeOf(entry.tool, entry.args)) {
+    const times = s.refreshed.get(entry.key) ?? 0;
+    if (times < MAX_RETRIES) {
+      s.refreshed.set(entry.key, times + 1);
+      const res = await m.request("tools/call", {
+        toolCall: {
+          id: call.toolCallId,
+          type: "function",
+          function: {
+            name: entry.tool,
+            arguments: JSON.stringify(entry.args),
+          },
+        },
+      });
+      if (res.status !== "success" || res.content.errorMessage)
+        return {
+          action: "refuse",
+          message:
+            res.status === "success"
+              ? res.content.errorMessage!
+              : "The call could not be made again.",
+        };
+      noteRetry(s, entry.tool, entry.args, why);
+      const version = await currentVersion(m, entry.tool, entry.args, {
+        raw: s.checked,
+        repo: entry.repo,
+      });
+      const { novel, summary } = keep(
+        s,
+        call.toolCallId,
+        entry.tool,
+        entry.args,
+        version,
+        res.content.contextItems,
+        { now, ms: Date.now() - now, repo: entry.repo },
+      );
+      push(
+        s,
+        {
+          key: `refresh:${entry.key}`,
+          outcome: "ran",
+          progress: novel,
+          summary,
+        },
+        now,
+      );
+      changed(s);
+      return {
+        action: "answer",
+        output: withNote(
+          res.content.contextItems,
+          `[${s.registry.get(entry.tool, entry.args)?.ref ?? ref}: collected again (${why.slice(0, 120)}). ${novel ? "It is different from before." : "It is the same as before."}]`,
+        ),
+      };
+    }
+  }
+  const given = s.registry.give(entry, callContext(s, call.toolCallId, now));
+  return known(s, call, entry.tool, entry.key, given, now) ?? { action: "run" };
+}
+
+/** The answer for a call whose result is known, or undefined if it has to run. */
+function known(
+  s: Session,
+  call: ToolCallState,
+  tool: string,
+  key: string,
+  d: ReturnType<EvidenceRegistry["decide"]>,
+  now: number,
+): ToolDecision | undefined {
+  if (d.action !== "reuse" && d.action !== "visible") return undefined;
+  const since = d.survived?.length
+    ? `Changed since, without touching it: ${d.survived.join(", ")}.`
+    : "Nothing it depends on has changed since.";
+  if (d.action === "reuse") {
+    if (!d.partOf) hold(s, d.ref, call.toolCallId);
+    repeated(s, key, d.partOf ? "referred" : "reused", d.summary, now);
+    return {
+      action: "answer",
+      output: withNote(
+        d.items,
+        `[${d.ref}: collected earlier, so nothing was run. ${d.summary}. ${since}]`,
+      ),
+    };
+  }
+  repeated(s, key, d.times > 1 ? "blocked" : "referred", d.summary, now);
+  const lines = d.times > 1 ? "" : relevant(s, d.items, EXCERPT_CHARS);
+  return {
+    action: "answer",
+    output: [
+      {
+        name: ALREADY_KNOWN,
+        description: `${tool}: not run again`,
+        content:
+          d.times > 1
+            ? blockedText(s, tool, `${d.ref}, ${d.summary}`, d.times)
+            : `${d.ref}: this was collected already and is above in this conversation, so nothing was run. ${d.summary}. ${since}${lines ? `\nLines of it that matter for the task:\n${lines}` : ""}`,
+      },
+    ],
+  };
+}
+
+function hold(s: Session, ref: string, callId: string) {
+  s.since.add(callId);
+  s.holders.set(ref, (s.holders.get(ref) ?? new Set()).add(callId));
+}
+
+/** Puts a result into the registry under a new id. */
+function keep(
+  s: Session,
+  callId: string,
+  tool: string,
+  args: any,
+  version: CallVersion | undefined,
+  items: ContextItem[],
+  about: { now: number; ms: number; repo?: string; head?: string },
+) {
+  const scope = scopeOf(tool, args);
+  const key =
+    version?.raw && scope && scope !== "file" && about.repo
+      ? versionKey(scope, version.raw, undefined, about.repo)
+      : version?.key;
+  const ref = s.ledger ? nextRef(s.ledger) : `E${++s.refs}`;
+  hold(s, ref, callId);
+  const { novel, summary } = s.registry.record(tool, args, key, items, {
+    epoch: s.messageId ?? "",
+    now: about.now,
+    callId,
+    ref,
+    repo: about.repo,
+  });
+  return { novel, summary, ref, key };
+}
+
+/** With several repositories, a Git call that does not say which one it means gets it said. */
+function withRepo(s: Session, tool: string, args: any, repo?: string): any {
+  return /^git_/.test(tool) &&
+    repo &&
+    !args.repo &&
+    !args.path &&
+    (s.checked?.repos?.length ?? 0) > 1
+    ? { ...args, repo }
+    : args;
 }
 
 export async function beforeTool(
@@ -530,25 +942,37 @@ export async function beforeTool(
 ): Promise<ToolTicket> {
   const s = sessionFor(sessionId);
   const tool = call.toolCall.function.name;
-  const args = call.parsedArgs ?? {};
-  const now = Date.now();
-  const key = operationKey(tool, args);
+  const startedAt = Date.now();
+  let args = call.parsedArgs ?? {};
   const ticket = (
     decision: ToolDecision,
-    v?: string,
+    v?: CallVersion,
     done = () => {},
-  ): ToolTicket => ({ decision, version: v, done });
+  ): ToolTicket => ({ decision, version: v, startedAt: Date.now(), done });
 
   if (tool === T.SaveTaskState) {
-    const message = saveFindings(s, args, now);
+    const message = saveFindings(s, args, startedAt);
     return ticket(message ? { action: "refuse", message } : { action: "run" });
   }
-  if (tool === T.GetTaskState) await flushTasks();
+  if (tool === T.GetTaskState) {
+    if (args.evidence) return ticket(await evidenceById(m, s, call, startedAt));
+    await flushTasks();
+  }
   if (tool === T.UpdatePlan) return ticket(provenPlan(s, args));
   if (BOOKKEEPING.has(tool)) return ticket({ action: "run" });
 
   // the state before something with side effects is on disk before it happens
   if (call.tool && !call.tool.readonly) await flushTasks();
+
+  const scoped = !!scopeOf(tool, args);
+  const raw = scoped ? await refresh(m, s) : undefined;
+  const asked = args;
+  // it goes on with the one of this task, not with that of the file that is open
+  args = withRepo(s, tool, args, s.repo);
+  const key = operationKey(tool, args);
+  const now = Date.now();
+  const run: ToolDecision =
+    args === asked ? { action: "run" } : { action: "run", args };
 
   let failures = failuresOf(s.trace, key);
   const last = s.trace.filter((o) => o.key === key).at(-1);
@@ -560,6 +984,7 @@ export async function beforeTool(
       s.trace = s.trace.filter((o) => o.key !== key);
       s.loop = undefined;
       failures = 0;
+      noteRetry(s, tool, args, "it failed before; the workspace changed since");
     }
   }
   if (failures >= FAILURE_LIMIT) {
@@ -570,7 +995,7 @@ export async function beforeTool(
       message: `Not run: this exact call failed ${failures} times in the same way (${last?.error ?? "no details"}). Change the arguments or take another way.`,
     });
   }
-  if (!scopeOf(tool, args)) return ticket({ action: "run" });
+  if (!scoped) return ticket(run);
 
   // the same question asked twice in one step: the second waits for the first
   for (let first = s.inFlight.get(key); first; first = s.inFlight.get(key))
@@ -582,55 +1007,76 @@ export async function beforeTool(
     release();
   };
 
-  const { version: v, watched } = await currentVersion(m, tool, args);
-  let decision: ToolDecision = { action: "run" };
-  if (v !== undefined) {
-    const known = s.registry.decide(tool, args, v, {
-      epoch: epochOf(s, history),
-      strict: !!s.loop,
-      freshSince: s.wantsFresh ? s.messageAt : undefined,
-      watched,
-      now,
-    });
-    if (known.action === "reuse") {
-      decision = {
-        action: "answer",
-        output: withNote(
-          known.items,
-          `[Already known and unchanged, so nothing was run: ${known.summary}. This is the kept result; do not ask for it again.]`,
-        ),
-      };
-      repeated(s, key, "reused", known.summary, now);
-    } else if (known.action === "block") {
-      decision = {
-        action: "answer",
-        output: [
-          {
-            name: "Already known",
-            description: `${tool}: not run again`,
-            content: blockedText(s, tool, known.summary, known.times),
-          },
-        ],
-      };
-      repeated(s, key, "blocked", known.summary, now);
-    } else if (known.action === "narrow") {
-      const [a, b] = known.known;
-      decision = {
-        action: "run",
-        args: { ...args, startLine: known.startLine, endLine: known.endLine },
-        note: `[Lines ${a}-${b} of this file were already returned above and are unchanged; only lines ${known.startLine}-${known.endLine} were read.]`,
-      };
-      if (s.ledger) s.ledger.metrics.linesNotReread += b - a + 1;
-    }
-    if (decision.action === "answer" && /^read_file/.test(tool) && s.ledger) {
-      const m2 = /lines (\d+)-(\d+)/.exec(
-        "summary" in known ? known.summary : "",
-      );
-      if (m2)
-        s.ledger.metrics.linesNotReread += Number(m2[2]) - Number(m2[1]) + 1;
-    }
+  const v = await currentVersion(m, tool, args, {
+    raw,
+    repo: s.registry.get(tool, args)?.repo,
+  });
+  if (v.key === undefined) return ticket(run, v, done);
+
+  const context: CallContext = {
+    ...callContext(s, call.toolCallId, now),
+    freshSince: s.wantsFresh ? s.messageAt : undefined,
+    watched: v.watched,
+  };
+  const d = s.registry.decide(tool, args, v.key, context);
+  const answer = known(s, call, tool, key, d, now);
+  if (answer) {
+    const lines = /^read_file/.test(tool)
+      ? /lines (\d+)-(\d+)/.exec("summary" in d ? d.summary : "")
+      : null;
+    if (lines && s.ledger)
+      s.ledger.metrics.linesNotReread +=
+        Number(lines[2]) - Number(lines[1]) + 1;
+    return ticket(answer, v, done);
   }
-  return ticket(decision, v, done);
+  if (d.action === "narrow") {
+    const [a, b] = d.known;
+    if (s.ledger) s.ledger.metrics.linesNotReread += b - a + 1;
+    return ticket(
+      {
+        action: "run",
+        args: { ...args, startLine: d.startLine, endLine: d.endLine },
+        note: `[Lines ${a}-${b} of this file are above already (${d.ref}) and unchanged; only lines ${d.startLine}-${d.endLine} were read.]`,
+      },
+      v,
+      done,
+    );
+  }
+
+  // it has to run: is that still looking for something, or only looking on?
+  const same =
+    tool === T.GrepSearch && !s.wantsFresh
+      ? s.registry.sameTerms(args, v.key)
+      : [];
+  if (same.length >= 2) {
+    const entry = same.at(-1)!;
+    const given = known(
+      s,
+      call,
+      tool,
+      key,
+      s.registry.give(entry, context),
+      now,
+    );
+    if (given) return ticket(given, v, done);
+  }
+  const problem = s.ledger && !s.wantsFresh && lookupProblem(s.ledger);
+  if (problem) {
+    repeated(s, key, "blocked", `${tool} ${targetOf(tool, args)}`, now);
+    return ticket({ action: "refuse", message: problem }, v, done);
+  }
+
+  const before = s.ledger?.ops.find((o) => o.key === key);
+  const was = d.action === "run" ? d.was : undefined;
+  const why =
+    was?.because === "asked"
+      ? "the user asked for a fresh look"
+      : (before?.stale ??
+        (was ? "what it depends on changed" : undefined) ??
+        (before?.status === "failed" ? "it failed before" : undefined) ??
+        (before ? "the earlier result is not kept any more" : undefined));
+  if (why) noteRetry(s, tool, args, why);
+  return ticket(run, v, done);
 }
 
 function blockedText(
@@ -642,7 +1088,7 @@ function blockedText(
   const others = s.registry
     .list()
     .slice(-6)
-    .map((e) => `- ${e.tool}: ${e.summary}`);
+    .map((e) => `- ${e.ref} ${e.tool}: ${e.summary}`);
   return [
     `Not run: ${tool} was asked for this ${times + 1} times and nothing changed since. The result is above in this conversation: ${summary}.`,
     ...(others.length > 1 ? ["What you already have:", ...others] : []),
@@ -657,6 +1103,7 @@ function push(s: Session, op: OpTrace, now: number) {
   s.trace.splice(0, s.trace.length - MAX_TRACE);
   if (op.progress) {
     s.loop = undefined;
+    s.stuck = false;
     return;
   }
   const loop = detectLoop(s.trace);
@@ -670,23 +1117,45 @@ function push(s: Session, op: OpTrace, now: number) {
     );
   }
   s.loop = loop ?? s.loop;
+  if (idleTail(s.trace).length >= GIVE_UP_LIMIT) s.stuck = true;
 }
+
+/** Handing the same result back this often is not a matter of room any more. */
+const MAX_RESTORED = 2;
 
 function repeated(
   s: Session,
   key: string,
-  outcome: "reused" | "blocked",
+  /** handed back in full, pointed at, or refused */
+  how: "reused" | "referred" | "blocked",
   summary: string,
   now: number,
 ) {
-  if (s.ledger)
+  if (s.ledger) {
     recordRepeat(
       s.ledger,
       key,
-      outcome === "reused" ? "reused" : "prevented",
+      how === "blocked" ? "prevented" : "reused",
       now,
     );
-  push(s, { key, outcome, progress: false, summary }, now);
+    if (how === "reused") s.ledger.metrics.restored++;
+  }
+  if (how === "reused") {
+    // the model could not see it any more: asking for it is no sign of going in circles
+    const times = (s.restored.get(key) ?? 0) + 1;
+    s.restored.set(key, times);
+    if (times <= MAX_RESTORED) return changed(s);
+  }
+  push(
+    s,
+    {
+      key,
+      outcome: how === "blocked" ? "blocked" : "reused",
+      progress: false,
+      summary,
+    },
+    now,
+  );
   changed(s);
 }
 
@@ -746,7 +1215,14 @@ export function afterTool(
   }
   if (BOOKKEEPING.has(tool) || ticket.decision.action !== "run") return output;
 
-  const key = operationKey(tool, args);
+  const git =
+    /^git_/.test(tool) && error === undefined
+      ? gitIdentity(renderContextItems(output ?? []))
+      : undefined;
+  const effective = withRepo(s, tool, ticket.decision.args ?? args, git?.repo);
+  // a range that was only read in part is known by what was read
+  const key = operationKey(tool, ticket.decision.note ? args : effective);
+  const ms = now - ticket.startedAt;
   const t = s.ledger;
   if (error !== undefined) {
     // never kept as a result: the same call may be made again
@@ -769,6 +1245,7 @@ export function afterTool(
           status: "failed",
           summary: error.split("\n")[0],
           novel: false,
+          ms,
         },
         now,
       );
@@ -785,29 +1262,41 @@ export function afterTool(
     if (t) {
       t.metrics.toolCalls++;
       t.metrics.unique++;
+      t.metrics.toolMs += ms;
     }
     return output;
   }
 
-  const effective = ticket.decision.args ?? args;
   const content = renderContextItems(items);
-  // which repository was meant depended on the open file: not the same question next time
-  const reusable = !/· chosen by open file/.test(content);
   const complete = items;
-  if (tool === T.ReadSymbol && ticket.version) {
-    const short = s.registry.withoutShown(args, ticket.version, items, {
-      epoch: epochOf(s, history),
-    });
+  if (tool === T.ReadSymbol && ticket.version?.key) {
+    const short = s.registry.withoutShown(
+      args,
+      ticket.version.key,
+      items,
+      callContext(s, call.toolCallId, now),
+    );
     items = short.items;
     if (t) t.metrics.linesNotReread += short.left;
   }
-  const { novel, summary } = s.registry.record(
-    tool,
-    effective,
-    reusable ? ticket.version : undefined,
-    complete,
-    { epoch: epochOf(s, history), now },
-  );
+  // a Git tool whose repository cannot be told is not taken for an answer later
+  const version =
+    /^git_/.test(tool) && !git && (s.checked?.repos?.length ?? 0) > 1
+      ? undefined
+      : ticket.version;
+  const {
+    novel,
+    summary,
+    ref,
+    key: kept,
+  } = keep(s, call.toolCallId, tool, effective, version, complete, {
+    now,
+    ms,
+    repo: git?.repo,
+    head: git?.head,
+  });
+  const mixed = git && gitConsistency(s, git, ref, !!args.repo, now);
+  if (mixed) items = withNote(items, mixed);
   if (ticket.decision.note) items = withNote(items, ticket.decision.note);
 
   const verification = verificationIn(tool, args, content);
@@ -828,8 +1317,6 @@ export function afterTool(
     ];
   }
   if (t) {
-    const repo = /^repo: \S+ at (\/[^·\n]*?)(?: ·|$)/m.exec(content)?.[1];
-    if (repo && !t.repo) t.repo = repo.trim();
     recordOp(
       t,
       {
@@ -838,7 +1325,11 @@ export function afterTool(
         target: targetOf(tool, args),
         status: "ok",
         summary: summary || summarizeResult(tool, args, items),
-        version: ticket.version?.slice(0, 80),
+        ref,
+        version: stored(kept),
+        repo: git?.repo,
+        head: git?.head,
+        ms,
         novel: novel || !!verification,
         effect: !!call.tool && !call.tool.readonly,
       },
@@ -872,6 +1363,49 @@ export function afterTool(
   changed(s);
   if (call.tool && !call.tool.readonly) void flushTasks();
   return items;
+}
+
+/** Repository and commit a Git result says it is from (see `header` in core/git/gitOps.ts). */
+function gitIdentity(
+  content: string,
+): { repo: string; name: string; head?: string } | undefined {
+  const line = /^repo: (\S+) at (.+)$/m.exec(content);
+  if (!line) return undefined;
+  const [repo, ...rest] = line[2].split(" · ");
+  const head = rest
+    .map((r) => /^HEAD ([0-9a-f]{7,})/.exec(r)?.[1])
+    .find(Boolean);
+  return { repo: repo.trim(), name: line[1], head };
+}
+
+/**
+ * Two Git results may only be put together if they are about the same repository in the same state.
+ * Where they are not, the result says so before the model gets to use it.
+ */
+function gitConsistency(
+  s: Session,
+  git: NonNullable<ReturnType<typeof gitIdentity>>,
+  ref: string,
+  named: boolean,
+  now: number,
+): string | undefined {
+  const { repo, name, head } = git;
+  const seen = s.heads.get(repo);
+  const other = [...s.heads].at(-1);
+  let note: string | undefined;
+  if (seen && head && seen.head !== head)
+    note = `HEAD of ${name} is now ${head}; it was ${seen.head} when ${seen.ref} was collected. What ${seen.ref} says about HEAD is about the older commit.`;
+  else if (!seen && other)
+    note = `This is the repository ${name} (${repo}). ${other[1].ref} was about another one, ${other[0]} at ${other[1].head}: their commits and files must not be mixed.`;
+  if (head) {
+    s.heads.delete(repo); // keep the latest one last
+    s.heads.set(repo, { head, ref });
+  }
+  if (named || !s.repo) s.repo = repo;
+  const t = s.ledger;
+  if (t) t.repo = s.repo;
+  if (note && t) addEvent(t, "git", note, now);
+  return note && `[${note}]`;
 }
 
 const EDITING = new Set<string>([
@@ -912,11 +1446,13 @@ async function adoptTask(s: Session, id: string, now: number) {
   const { workspace } = await listTasks(messenger);
   const ledger = await loadLedger(messenger, workspace, id);
   if (!ledger || !isUnfinished(ledger)) return;
+  await checkLedger(messenger, ledger, now);
   if (s.ledger) {
     setLedgerStatus(s.ledger, "abandoned", now);
     scheduleSave(s.ledger);
   }
   s.ledger = ledger;
+  forgetEvidence(s);
   s.planSeen = undefined;
   s.takenOver = true;
   s.choice = undefined;
@@ -968,7 +1504,11 @@ function syncRuntime(rt: RuntimeState) {
     any = true;
   }
   const status = STATUS[rt.status];
-  if (status && setLedgerStatus(t, status, now)) {
+  if (
+    status &&
+    !(status === "active" && s.turnEnded) &&
+    setLedgerStatus(t, status, now)
+  ) {
     any = true;
     if (status === "interrupted")
       addEvent(t, "interrupted", "the run stopped before it finished", now);
@@ -990,7 +1530,16 @@ export function taskTurnEnded(
   const s = sessions.get(sessionId);
   const t = s?.ledger;
   if (!s || !t) return false;
+  s.turnEnded = true;
   const { done } = completion(t);
+  if (s.stuck && !done && reason === "idle" && !t.blocker) {
+    const idle = idleTail(s.trace);
+    t.blocker =
+      `${idle.length} calls in a row brought nothing new, the last ones: ${[
+        ...new Set(idle.slice(-3).map((o) => o.summary)),
+      ].join("; ")}`.slice(0, 300);
+    addEvent(t, "blocked", t.blocker, Date.now());
+  }
   const status: LedgerStatus =
     reason === "approval"
       ? "waiting"
@@ -1006,6 +1555,7 @@ export function taskTurnEnded(
 
 // ------------------------------------------------------------ for the request
 
+const RESUMED_CODE = "Code this unfinished task had already read";
 const RESUME_FILES = 4;
 const RESUME_LINES = 160;
 const RESUME_CHARS = 9000;
@@ -1048,7 +1598,6 @@ export async function resumeContext(
   }
   if (ranges.size === 0) return undefined;
 
-  const epoch = epochOf(s, history);
   const parts: string[] = [];
   let left = RESUME_CHARS;
   for (const [filepath, { from, to, version }] of ranges) {
@@ -1069,11 +1618,16 @@ export async function resumeContext(
       }
       if (content.length > left) continue; // the summary still names it
       left -= content.length;
-      s.registry.record(T.ReadFile, args, now.version, items, {
-        epoch,
+      const { ref } = keep(s, call.id, T.ReadFile, args, now, items, {
         now: Date.now(),
+        ms: 0,
       });
-      const same = version && now.version?.slice(0, 80) === version;
+      const same = version && stored(now.key) === version;
+      const op = t.ops.find(
+        (o) => o.status === "ok" && o.summary.includes(`${filepath} lines`),
+      );
+      if (op)
+        Object.assign(op, { ref, stale: undefined, version: stored(now.key) });
       parts.push(
         `${filepath}${same ? "" : " (changed since it was last read)"}:\n${content}`,
       );
@@ -1086,7 +1640,7 @@ export async function resumeContext(
     id: { providerTitle: "resumed-task", itemId: t.id },
     name: "Resumed task",
     description: "Code this task had already read",
-    content: `Code this unfinished task had already read, loaded from disk just now. It is current: go on from here and do not read these lines again.\n${parts.join("\n\n")}`,
+    content: `${RESUMED_CODE}, loaded from disk just now. It is current: go on from here and do not read these lines again.\n${parts.join("\n\n")}`,
   };
 }
 
@@ -1167,13 +1721,248 @@ export async function inspectEdits(
   changed(s);
 }
 
+/** From how many recorded operations on the state goes with every request. */
+const BRIEF_FROM_OPS = 2;
 /** Every so many operations without a recorded conclusion, one line asks for it. */
 const RECORD_NOTE_FROM_OPS = 6;
 const READY_NOTE_AFTER = 2;
 const READY_INSIST_AFTER = 5;
 
+// ------------------------------------------- what the model really gets to see
+
+/** Ids of results that the next request will not contain in full. */
+function hiddenRefs(
+  s: Session,
+  history: ChatHistoryItem[],
+  replaced: ReadonlyMap<string, string>,
+): string[] {
+  const from = history.findLastIndex((h) => h.conversationSummary) + 1;
+  const there = new Set(
+    history
+      .slice(from)
+      .flatMap((h) => (h.toolCallStates ?? []).map((c) => c.toolCallId))
+      .filter((id) => !replaced.has(id)),
+  );
+  return [...s.holders]
+    .filter(([ref, ids]) => {
+      if (!s.registry.byRef(ref)) return false;
+      for (const id of ids) if (there.has(id) || isResumed(id)) return false;
+      return true;
+    })
+    .map(([ref]) => ref);
+}
+const isResumed = (callId: string) => callId.startsWith("resume-");
+
+export interface RequestShape {
+  at: number;
+  messages: Record<string, number>;
+  tokens: number;
+  share: number;
+  /** Results that are in the request in full, shortened, and known but not there. */
+  full: string[];
+  short: string[];
+  missing: string[];
+  /** Steps of the model whose reasoning goes along. */
+  reasoning: number;
+  /** Calls without a result or results without a call; always empty in a sound request. */
+  unpaired: string[];
+  hasUserRequest: boolean;
+  hasTaskState: boolean;
+  trimmed: boolean;
+}
+const MAX_SHAPES = 60;
+const shapes = new Map<string, RequestShape[]>();
+
+/** For diagnosis: the structure of the last requests. Ids, roles and sizes, no text. */
+export const requestShapes = (sessionId: string) => shapes.get(sessionId) ?? [];
+
+/**
+ * Called with the request as it is sent, after everything that shortens or drops messages. From
+ * here on "above in this conversation" means what is really in it.
+ */
+export function requestCompiled(
+  sessionId: string,
+  messages: ChatMessage[],
+  replaced: ReadonlyMap<string, string>,
+  about: { trimmed: boolean; tokens: number; share: number },
+  history: ChatHistoryItem[],
+): void {
+  const s = sessions.get(sessionId);
+  if (!s) return;
+  const calls = new Set<string>();
+  const results = new Set<string>();
+  const roles: Record<string, number> = {};
+  let text = "";
+  for (const m of messages) {
+    roles[m.role] = (roles[m.role] ?? 0) + 1;
+    if (m.role === "tool") results.add(m.toolCallId);
+    if (m.role === "assistant")
+      for (const c of m.toolCalls ?? []) if (c.id) calls.add(c.id);
+    if (m.role === "user") text += `${renderChatMessage(m)}\n`;
+  }
+  const from = history.findLastIndex((h) => h.conversationSummary) + 1;
+  const states = history.slice(from).flatMap((h) => h.toolCallStates ?? []);
+  // tools described in the system message: their results are plain text, without ids
+  const inText = results.size === 0 && states.length > 0 && !about.trimmed;
+  s.visible = new Set(
+    (inText ? states.map((c) => c.toolCallId) : [...results]).filter(
+      (id) => !replaced.has(id),
+    ),
+  );
+  s.since.clear();
+  const resumedThere = text.includes(RESUMED_CODE);
+  const full: string[] = [];
+  const short: string[] = [];
+  const missing: string[] = [];
+  for (const [ref, ids] of s.holders) {
+    if (!s.registry.byRef(ref)) continue;
+    for (const id of ids) if (isResumed(id) && resumedThere) s.visible.add(id);
+    const list = [...ids];
+    if (list.some((id) => s.visible.has(id))) full.push(ref);
+    else if (list.some((id) => results.has(id))) short.push(ref);
+    else missing.push(ref);
+  }
+  const t = s.ledger;
+  const last = messages.at(-1);
+  const shape: RequestShape = {
+    at: Date.now(),
+    messages: roles,
+    tokens: about.tokens,
+    share: Math.round(about.share * 100) / 100,
+    full,
+    short,
+    missing,
+    reasoning: roles.thinking ?? 0,
+    unpaired: inText
+      ? []
+      : [
+          ...[...calls].filter((id) => !results.has(id)),
+          ...[...results].filter((id) => !calls.has(id)),
+        ],
+    hasUserRequest:
+      !t ||
+      messages.some((m) =>
+        renderChatMessage(m).includes(t.request.slice(0, 60)),
+      ),
+    hasTaskState: !!last && renderChatMessage(last).includes(TASK_BRIEF_HEADER),
+    trimmed: about.trimmed,
+  };
+  const list = shapes.get(sessionId) ?? [];
+  shapes.delete(sessionId);
+  shapes.set(sessionId, [...list, shape].slice(-MAX_SHAPES));
+  if (shapes.size > MAX_SESSIONS) shapes.delete(shapes.keys().next().value!);
+  if (t) {
+    t.metrics.requests++;
+    t.metrics.lastTokens = about.tokens;
+    t.metrics.maxTokens = Math.max(t.metrics.maxTokens, about.tokens);
+  }
+}
+
+export function taskModelTime(sessionId: string, ms: number) {
+  const t = sessions.get(sessionId)?.ledger;
+  if (t) t.metrics.modelMs += Math.round(ms);
+}
+
+export function taskCompacted(
+  sessionId: string,
+  kind: "condensed" | "compactions",
+  n = 1,
+) {
+  const t = sessions.get(sessionId)?.ledger;
+  if (t) t.metrics[kind] += n;
+}
+
+/** What shortening an old result needs to know about it (see redux/util/condense.ts). */
+export function condenseHelp(sessionId: string): CondenseHelp {
+  const s = sessionFor(sessionId);
+  const refOf = (callId: string) =>
+    [...s.holders].find(([, ids]) => ids.has(callId))?.[0];
+  return {
+    byId: !!s.ledger,
+    refOf,
+    info(callId, tool, args, output) {
+      const ref = refOf(callId);
+      const op = s.ledger?.ops.find((o) => o.ref === ref);
+      return {
+        ref: ref && s.registry.byRef(ref) ? ref : undefined,
+        summary:
+          op?.summary ??
+          (ref && s.registry.byRef(ref)?.summary) ??
+          summarizeResult(tool, args, [
+            { name: "", description: "", content: output },
+          ]),
+      };
+    },
+    excerpt: (text, max) => relevantLines(s, text, max),
+  };
+}
+
+const CARRIED_CHARS = 3000;
+
+/**
+ * What a summary of the older conversation has to carry besides the summariser's words: the user's
+ * request as it was, and what was found, by id and with the lines that matter.
+ */
+export function carriedEvidence(sessionId: string): {
+  request?: string;
+  evidence: string;
+} {
+  const s = sessions.get(sessionId);
+  if (!s) return { evidence: "" };
+  const parts: string[] = [];
+  let left = CARRIED_CHARS;
+  // what was read says more than how it was found
+  const all = s.registry.list().reverse();
+  const reads = all.filter((e) => /^read_/.test(e.tool));
+  for (const e of [...reads, ...all.filter((x) => !reads.includes(x))]) {
+    const lines = relevant(s, e.items, 700);
+    const text = `${e.ref} ${e.tool}: ${e.summary}${lines ? `\n${lines}` : ""}`;
+    if (text.length > left) continue;
+    left -= text.length;
+    parts.push(text);
+  }
+  return {
+    request: s.ledger?.request,
+    evidence: parts.length
+      ? `EVIDENCE COLLECTED SO FAR (current; get_task_state evidence="E…" returns one in full):\n${parts.join("\n\n")}`
+      : "",
+  };
+}
+
+/** Nothing new for so long that the turn has to end: what the last request of it says. */
+export function giveUpNote(sessionId: string): string | undefined {
+  const s = sessions.get(sessionId);
+  if (!s?.stuck) return undefined;
+  return "\n\nThe last calls brought nothing new, so no tools are available for this answer. Write for the user, from what is known: what was found out (with files and lines), what was changed, and the one specific thing that keeps the task from being finished. Do not announce further steps.";
+}
+
+export function taskReport(sessionId: string): string | undefined {
+  const s = sessions.get(sessionId);
+  if (!s?.ledger) return undefined;
+  const list = requestShapes(sessionId).slice(-12);
+  return [
+    renderTaskReport(s.ledger),
+    "",
+    "Last requests (results in full / shortened / missing)",
+    ...list.map(
+      (r, i) =>
+        `- ${i - list.length + 1}: ${r.tokens} tokens (${Math.round(r.share * 100)}%), ${r.full.join(" ") || "-"} / ${r.short.join(" ") || "-"} / ${r.missing.join(" ") || "-"}${r.reasoning ? `, reasoning of ${r.reasoning} steps` : ""}${r.trimmed ? ", trimmed" : ""}${r.hasUserRequest ? "" : ", WITHOUT the request"}${r.unpaired.length ? `, unpaired: ${r.unpaired.length}` : ""}`,
+    ),
+  ].join("\n");
+}
+
+// In the developer tools of the webview: __continueTask.report(), __continueTask.requests()
+(globalThis as any).__continueTask = {
+  report: () => taskReport([...sessions.keys()].at(-1) ?? ""),
+  requests: () => requestShapes([...sessions.keys()].at(-1) ?? ""),
+};
+
 /** What the model is told about its task at the end of a request, or "". */
-export function taskNote(sessionId: string): string {
+export function taskNote(
+  sessionId: string,
+  history: ChatHistoryItem[] = [],
+  replaced: ReadonlyMap<string, string> = new Map(),
+): string {
   const s = sessions.get(sessionId);
   if (!s) return "";
   if (s.choice?.length) {
@@ -1186,15 +1975,25 @@ export function taskNote(sessionId: string): string {
   }
   const t = s.ledger;
   if (!t) return "";
+  const hidden = hiddenRefs(s, history, replaced);
+  // after a single lookup its result, which is right above, says it all
   if (
     !s.takenOver &&
     !s.loop &&
     !s.editNote &&
     t.changes.every((c) => c.found?.onDisk !== false) &&
+    hidden.length === 0 &&
+    !t.ops.some((o) => o.stale) &&
     t.ops.length < BRIEF_FROM_OPS
   )
     return "";
-  const parts = [renderBrief(t, s.takenOver)];
+  // a later message ("continue", "also …") is not what the task is about
+  const i = lastUserIndex(history);
+  const elsewhere =
+    s.takenOver ||
+    (i >= 0 &&
+      !userMessageText(history[i]).trim().startsWith(t.request.slice(0, 60)));
+  const parts = [renderBrief(t, elsewhere, hidden)];
   if (s.editNote) parts.push(s.editNote);
   if (
     t.metrics.unique > 0 &&
@@ -1307,5 +2106,5 @@ export function knownResult(
   tool: string,
   args: any,
 ): string | undefined {
-  return sessions.get(sessionId)?.registry.has(tool, args)?.summary;
+  return sessions.get(sessionId)?.registry.get(tool, args)?.summary;
 }

@@ -48,6 +48,12 @@ export const EDIT_CODE_INSTRUCTIONS = `\
 
 const BRIEF_LAZY_INSTRUCTIONS = `For larger codeblocks (>20 lines), use brief language-appropriate placeholders for unmodified sections, e.g. '// ... existing code ...'`;
 
+/** Added to the system message of every mode that has the git_* tools. */
+export const GIT_TOOLS_INSTRUCTION = `\
+<git>
+For ordinary Git inspection (status, branches, history, commits, diffs, blame) call the git_* tools yourself. They find the repository, so no cd is needed. Do not run git in the terminal or ask the user to run git commands. Use a shell command for Git only if no git_* tool can do it, a git_* call failed, or the user asks for the command.
+</git>`;
+
 export const DEFAULT_CHAT_SYSTEM_MESSAGE = `\
 <important_rules>
   You are in chat mode.

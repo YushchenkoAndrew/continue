@@ -484,6 +484,10 @@ export function getTokenCountingBufferSafety(contextLength: number) {
 }
 
 const MIN_RESPONSE_TOKENS = 1000;
+/** Less of the user's request than this is not worth sending. */
+const MIN_REQUEST_TOKENS = 50;
+/** Role markers and the like around one message. */
+const MESSAGE_OVERHEAD_TOKENS = 10;
 
 function pruneRawPromptFromTop(
   modelName: string,
@@ -506,7 +510,7 @@ function pruneRawPromptFromTop(
  * - Always preserve the last user/tool message sequence (including any associated assistant message with tool calls)
  * - Always preserve the system message and tools
  * - Never allow orphaned tool responses without their corresponding tool calls
- * - Remove older messages first when pruning is necessary
+ * - Remove older messages first when pruning is necessary, but the user's last request last
  * - Maintain conversation coherence by flattening adjacent similar messages
  *
  * Process:
@@ -627,15 +631,36 @@ function compileChatMessages({
     };
   });
 
-  while (historyWithTokens.length > 0 && currentTotal > inputTokensAvailable) {
-    const message = historyWithTokens.shift()!;
-    currentTotal -= message.tokens;
+  const needed =
+    currentTotal + systemMsgTokens + toolTokens + lastMessagesTokens;
+
+  // What the user asked for last goes last: a model that sees the results of its calls but not the
+  // request they were made for starts over. If it is not in here, it is the last message itself.
+  const asked =
+    toolSequence[0]?.role === "user"
+      ? undefined
+      : historyWithTokens.filter((m) => m.role === "user").at(-1);
+  while (currentTotal > inputTokensAvailable) {
+    const at = historyWithTokens.findIndex((m) => m !== asked);
+    if (at < 0) break;
+    currentTotal -= historyWithTokens.splice(at, 1)[0].tokens;
     didPrune = true;
 
     // At this point make sure no latent tool response without corresponding call
-    while (historyWithTokens[0]?.role === "tool") {
-      const message = historyWithTokens.shift()!;
-      currentTotal -= message.tokens;
+    while (historyWithTokens[at]?.role === "tool")
+      currentTotal -= historyWithTokens.splice(at, 1)[0].tokens;
+  }
+  if (asked && currentTotal > inputTokensAvailable) {
+    // even alone it is too long. Its own words are at the end, attached context comes before them
+    didPrune = true;
+    currentTotal -= asked.tokens;
+    historyWithTokens.length = 0;
+    const room = inputTokensAvailable - MESSAGE_OVERHEAD_TOKENS;
+    if (typeof asked.content === "string" && room >= MIN_REQUEST_TOKENS) {
+      const content = pruneStringFromTop(modelName, room, asked.content);
+      const tokens = countChatMessageTokens(modelName, { ...asked, content });
+      historyWithTokens.push({ ...asked, content, tokens });
+      currentTotal += tokens;
     }
   }
 
@@ -656,6 +681,7 @@ function compileChatMessages({
     compiledChatMessages: reassembled,
     didPrune,
     contextPercentage,
+    tokens: { needed, available: availableTokens },
   };
 }
 

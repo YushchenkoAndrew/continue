@@ -82,6 +82,66 @@ beforeAll(() => {
 beforeEach(clearRepoCache);
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+describe("identity of a result", () => {
+  const headOfRepo = (dir: string) =>
+    git(dir, "rev-parse", "HEAD").trim().slice(0, 10);
+
+  it("every tool names the repository, its root and the commit that is checked out", async () => {
+    const w = ide([one]);
+    const line = `repo: focal-api at ${api} · HEAD ${headOfRepo(api)} (main)`;
+    for (const [name, out] of Object.entries({
+      log: gitLog(w, {}),
+      show: gitShow(w, { rev: "HEAD" }),
+      status: gitStatus(w, {}),
+      branches: gitBranches(w, {}),
+      history: gitFileHistory(w, { path: "src/a.ts" }),
+      blame: gitBlame(w, { path: "src/a.ts", start_line: 1 }),
+      changed: gitChangedFiles(w, {}),
+    }))
+      expect(await out, name).toContain(line);
+  });
+
+  it("log and show agree on HEAD: in a worktree, with packed refs, detached", async () => {
+    const dir = path.join(tmp, "identity");
+    makeRepo(dir, "first");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "second");
+    const linked = path.join(dir, "wt");
+    git(dir, "worktree", "add", "-q", linked, "-b", "side");
+    git(linked, "commit", "-q", "--allow-empty", "-m", "on the side");
+    git(dir, "pack-refs", "--all");
+    clearRepoCache();
+    for (const [root, subject] of [
+      [dir, "second"],
+      [linked, "on the side"],
+    ]) {
+      const head = headOfRepo(root);
+      const log = await gitLog(ide([root]), { limit: 1 });
+      const show = await gitShow(ide([root]), {});
+      expect(log).toContain(`HEAD ${head}`);
+      expect(show).toContain(`HEAD ${head}`);
+      expect(log).toContain(`${head} `);
+      expect(show).toMatch(new RegExp(`^commit ${head}`, "m"));
+      expect(show).toContain(`subject: ${subject}`);
+    }
+    git(dir, "checkout", "-q", "--detach", "HEAD~1");
+    expect(await gitLog(ide([dir]), {})).toContain(
+      `HEAD ${headOfRepo(dir)} (detached)`,
+    );
+  });
+
+  it("a filtered log says that it does not begin with HEAD", async () => {
+    const dir = path.join(tmp, "filtered");
+    makeRepo(dir, "touches a file");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "touches nothing");
+    clearRepoCache();
+    const log = await gitLog(ide([dir]), { path: "src/a.ts" });
+    expect(log).toContain("touches a file");
+    expect(log).toContain("the first commit here is not HEAD");
+    expect(log).toContain(`shows HEAD ${headOfRepo(dir)}`);
+    expect(await gitLog(ide([dir]), {})).not.toContain("is not HEAD");
+  });
+});
+
 describe("repository detection", () => {
   it("finds a repository nested in a workspace folder that is not one", async () => {
     const log = await gitLog(ide([one]), { limit: 20 });

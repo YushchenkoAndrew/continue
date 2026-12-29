@@ -28,7 +28,10 @@ export interface ContextFile {
 }
 
 const ROLE_BY_SUFFIX: [RegExp, FileRole][] = [
-  [/\.(spec|test)\.[a-z]+$|(^|\/)(__tests__|tests?)\//i, "test"],
+  [
+    /[.\-_](spec|test)\.[a-z]+$|(^|\/)test_[^/]+\.py$|(^|\/)(__tests__|tests?|e2e|spec)\//i,
+    "test",
+  ],
   [
     /[.\-_]controller\.[a-z]+$|Controller\.(java|kt|cs|php)$|_controller\.(py|rb)$/i,
     "controller",

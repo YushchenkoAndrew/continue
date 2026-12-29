@@ -5,7 +5,8 @@ import {
   InputModifiers,
   PromptLog,
 } from "core";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetTaskExecution } from "../../util/taskExecution";
 import { createMockStore, getEmptyRootState } from "../../util/test/mockStore";
 import { streamResponseThunk } from "./streamResponse";
 
@@ -110,6 +111,9 @@ beforeEach(() => {
   // Mock getBaseSystemMessage to return simple system message for readable tests
   mockGetBaseSystemMessage.mockReturnValue("You are a helpful assistant.");
 });
+
+// the tests share one session id
+beforeEach(resetTaskExecution);
 
 describe("streamResponseThunk", () => {
   it("should execute complete streaming flow with all dispatches", async () => {

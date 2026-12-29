@@ -503,18 +503,25 @@ export class VsCodeExtension {
     const watcher = vscode.workspace.createFileSystemWatcher("**/*");
     const touched = new Set<string>();
     let reporting: ReturnType<typeof setTimeout> | undefined;
-    const onTouched = (uri: vscode.Uri) => {
+    let structure = false;
+    const onTouched = (uri: vscode.Uri, cameOrWent = true) => {
       if (/[\\/](\.git|node_modules)[\\/]/.test(uri.path)) return;
       if (touched.size < 200) touched.add(uri.toString());
+      structure ||= cameOrWent;
       reporting ??= setTimeout(() => {
         reporting = undefined;
-        this.core.invoke("files/watched", { uris: [...touched] });
+        // more than were kept: anything may have changed
+        this.core.invoke("files/watched", {
+          uris: touched.size < 200 ? [...touched] : ["*"],
+          structure,
+        });
         touched.clear();
+        structure = false;
       }, 100);
     };
-    watcher.onDidCreate(onTouched);
-    watcher.onDidChange(onTouched);
-    watcher.onDidDelete(onTouched);
+    watcher.onDidCreate((uri) => onTouched(uri));
+    watcher.onDidChange((uri) => onTouched(uri, false));
+    watcher.onDidDelete((uri) => onTouched(uri));
     context.subscriptions.push(watcher);
     this.core.invoke("files/watched", {});
 

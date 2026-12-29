@@ -149,7 +149,12 @@ export async function openTaskDoc(
   const { id } = await workspaceIdentity(extras.ide);
   for (const step of loadTask(id, extras.ledgerId)?.steps ?? []) {
     if (step.state === "superseded") continue;
-    const status = step.state === "completed" ? "done" : step.state;
+    const status =
+      step.state === "completed"
+        ? "done"
+        : step.state === "needs_verification"
+          ? "in_progress"
+          : step.state;
     doc.plan.push({
       status: "",
       text: stepToLine({ text: step.text, status, note: step.note }),

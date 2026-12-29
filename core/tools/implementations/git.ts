@@ -3,6 +3,7 @@ import { ContextItem } from "../..";
 import { GitUserError } from "../../git/gitCore";
 import {
   gitBlame,
+  gitBranches,
   gitChangedFiles,
   gitDiff,
   gitFileHistory,
@@ -31,6 +32,7 @@ function wrap(name: string, op: Op): ToolImpl {
 }
 
 export const gitStatusImpl = wrap("Git status", gitStatus);
+export const gitBranchesImpl = wrap("Git branches", gitBranches);
 export const gitLogImpl = wrap("Git log", gitLog);
 export const gitShowImpl = wrap("Git show", gitShow);
 export const gitDiffImpl = wrap("Git diff", gitDiff);

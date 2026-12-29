@@ -11,11 +11,13 @@ import {
 } from "core/util/taskLedger";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { IdeMessengerContext } from "../context/IdeMessenger";
+import useCopy from "../hooks/useCopy";
 import { useAppSelector } from "../redux/hooks";
 import { getRelativeTime } from "../util/relativeTime";
 import {
   abandonTask,
   pickTask,
+  taskReport,
   taskView,
   unfinishedTasksOf,
 } from "../util/taskExecution";
@@ -58,8 +60,9 @@ function Row({
   );
 }
 
-function Details({ t }: { t: TaskLedger }) {
+function Details({ t, sessionId }: { t: TaskLedger; sessionId: string }) {
   const m = t.metrics;
+  const { copied, copyText } = useCopy(() => taskReport(sessionId) ?? "");
   const changed = [
     ...new Set(
       t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
@@ -96,6 +99,10 @@ function Details({ t }: { t: TaskLedger }) {
             <div key={f.kind + f.text}>
               {f.state ?? (f.kind === "unknown" ? "open question" : f.kind)}:{" "}
               {f.text}
+              {f.refs?.length ? ` (${f.refs.join(", ")})` : ""}
+              {f.stale ? (
+                <span className="text-warning"> check again: {f.stale}</span>
+              ) : null}
             </div>
           ))}
         </Row>
@@ -105,7 +112,9 @@ function Details({ t }: { t: TaskLedger }) {
           {t.ops.slice(-5).map((o) => (
             <div key={o.key} className="truncate" title={o.summary}>
               {o.status === "failed" ? "✗ " : ""}
+              {o.ref ? `${o.ref} ` : ""}
               {o.tool}: {o.summary}
+              {o.stale ? ` (out of date: ${o.stale})` : ""}
               {o.asked > 1 ? ` (asked ${o.asked}×)` : ""}
             </div>
           ))}
@@ -117,6 +126,13 @@ function Details({ t }: { t: TaskLedger }) {
           ? `, ${m.linesNotReread} lines not read again`
           : ""}
       </Row>
+      {m.requests > 0 && (
+        <Row label="Context">
+          {m.requests} requests, latest {m.lastTokens} tokens
+          {m.condensed > 0 ? `, ${m.condensed} old results shortened` : ""}
+          {m.compactions > 0 ? `, summarised ${m.compactions}×` : ""}
+        </Row>
+      )}
       {loop && (
         <Row label="Loops">
           {m.loops}, last: {loop.text}
@@ -126,6 +142,12 @@ function Details({ t }: { t: TaskLedger }) {
         last {getRelativeTime(t.lastProgressAt)} · {m.toolCalls} calls,{" "}
         {m.unique} different
       </Row>
+      <button
+        className="text-link mt-1 cursor-pointer border-none bg-transparent p-0 text-xs hover:underline"
+        onClick={copyText}
+      >
+        {copied ? "Copied" : "Copy report"}
+      </button>
     </div>
   );
 }
@@ -166,7 +188,7 @@ export function TaskActivity() {
           </span>
         )}
       </button>
-      {open && <Details t={t} />}
+      {open && <Details t={t} sessionId={sessionId} />}
     </div>
   );
 }

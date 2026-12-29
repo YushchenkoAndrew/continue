@@ -1,6 +1,7 @@
 import { JSONContent } from "@tiptap/core";
 import { AssistantChatMessage, InputModifiers, PromptLog } from "core";
 import { describe, expect, it, vi } from "vitest";
+import { resetTaskExecution } from "../../util/taskExecution";
 import { createMockStore } from "../../util/test/mockStore";
 import { streamResponseThunk } from "./streamResponse";
 
@@ -82,6 +83,7 @@ const mockModifiers: InputModifiers = {
 };
 
 beforeEach(() => {
+  resetTaskExecution(); // the tests share one session id
   vi.clearAllMocks();
   // Default mock for resolveEditorContent (can be overridden in individual tests)
   mockResolveEditorContent.mockResolvedValue({

@@ -5,6 +5,7 @@ import {
   ChatMessage,
   LLMFullCompletionOptions,
   ModelDescription,
+  RuleWithSource,
   Tool,
 } from "core";
 import { getBaseToolDefinitions, serializeTool } from "core/tools";
@@ -19,6 +20,7 @@ import {
 import {
   evidenceVersion,
   setWorkspaceWatched,
+  toolChangedWorkspace,
   workspaceChanged,
 } from "core/util/workspaceVersion";
 import { execFileSync } from "node:child_process";
@@ -28,6 +30,7 @@ import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { vi } from "vitest";
 
+import { forgetCondensed } from "../../redux/util/condense";
 import { updateHistoryItemAtIndex } from "../../redux/slices/sessionSlice";
 import { RootState } from "../../redux/store";
 import { handleApplyStateUpdate } from "../../redux/thunks/handleApplyStateUpdate";
@@ -40,6 +43,7 @@ import {
   resetTaskExecution,
   taskView,
 } from "../taskExecution";
+import { createWire } from "./wireModel";
 import { createMockStore, getEmptyRootState } from "./mockStore";
 
 /**
@@ -121,6 +125,7 @@ export function createReplay(tmp: string) {
     model: "qwen",
     capabilities: { tools: true },
     contextLength: 32768,
+    apiBase: "http://localhost:11434/v1/",
   };
 
   /** Ripgrep's output format, from a plain scan. */
@@ -159,7 +164,10 @@ export function createReplay(tmp: string) {
     },
     saveFile: async () => {},
     openFile: async () => {},
-    getCurrentFile: async () => undefined,
+    getCurrentFile: async () =>
+      world.openFile
+        ? { path: pathToFileURL(world.openFile).toString(), isUntitled: false }
+        : undefined,
     getSearchResults: async (q: string) => grep(q),
     getFileStats: async (us: string[]) =>
       Object.fromEntries(
@@ -179,6 +187,17 @@ export function createReplay(tmp: string) {
     testResult: "Tests: 1 failed, 1 total" as string | (() => string),
     fail: undefined as ((name: string) => string | undefined) | undefined,
     acceptEdits: true,
+    /** What the model thinks before the tool calls of a step. */
+    thinking: undefined as ((step: number) => string) | undefined,
+    /** Of the model, as in the config. */
+    contextLength: 32768,
+    /** The user's rules, part of the system message. */
+    rules: [] as RuleWithSource[],
+    /** Prompts of the compactions that ran, and what the summariser answers. */
+    compactions: [] as string[],
+    brief: "GOAL: finish the task. FINDINGS: some files were read.",
+    /** The file in the active editor. */
+    openFile: undefined as string | undefined,
     /** Tools of the user, next to the built-in ones. */
     customTools: [] as Tool[],
     /** Accepted edits stay in the editor, as with a file that could not be saved. */
@@ -202,23 +221,22 @@ export function createReplay(tmp: string) {
     state.ui.toolSettings = Object.fromEntries(
       tools.map((t) => [t.function.name, "allowedWithoutPermission"]),
     );
+    state.config.config.selectedModelByRole.chat = {
+      ...model,
+      contextLength: world.contextLength,
+    };
+    state.config.config.rules = world.rules;
+    const wire = createWire(() => world.contextLength);
     const store = createMockStore(state);
     const m = store.mockIdeMessenger;
     m.ide = ide;
     const requests: string[] = [];
     const handlers: Record<string, (d: any) => Promise<any>> = {
-      "llm/compileChat": async (d) => {
-        const last = d.messages.at(-1);
-        requests.push(
-          typeof last.content === "string"
-            ? last.content
-            : last.content.map((p: any) => p.text ?? "").join(""),
-        );
-        return {
-          compiledChatMessages: d.messages,
-          didPrune: false,
-          contextPercentage: 0.1,
-        };
+      "llm/compileChat": async (d) => wire.compile(d.messages, d.options),
+      // the summariser of a compaction: a brief as bad as a small model's
+      "llm/complete": async (d) => {
+        world.compactions.push(d.prompt);
+        return world.brief;
       },
       "tasks/list": async () => {
         const { id, repos } = await workspaceIdentity(ide);
@@ -226,11 +244,9 @@ export function createReplay(tmp: string) {
       },
       "tasks/load": async (d) => loadTask(d.workspace, d.id),
       "tasks/save": async (d) => saveTask(d.ledger),
-      "evidence/version": async () => {
-        const { evidenceVersion, setWorkspaceWatched } =
-          await import("core/util/workspaceVersion");
+      "evidence/version": async (d) => {
         setWorkspaceWatched(true);
-        return evidenceVersion(ide);
+        return evidenceVersion(ide, d?.since);
       },
       "tools/call": async ({ toolCall, ledgerId, policies }) => {
         const name = toolCall.function.name;
@@ -266,9 +282,7 @@ export function createReplay(tmp: string) {
             selectedModelByRole: { chat: { contextLength: 32768 } },
           },
         } as any);
-        if (!tool.readonly) {
-          workspaceChanged();
-        }
+        if (!tool.readonly) await toolChangedWorkspace(ide, name, args);
         return result;
       },
       "context/affected": async () => ({ affected: [], importers: 0 }),
@@ -307,7 +321,7 @@ export function createReplay(tmp: string) {
             toolCallId,
           });
         world.executed.push(["edit", { filepath }]);
-        workspaceChanged();
+        workspaceChanged([pathToFileURL(fsPath(filepath)).toString()]);
         const state = { streamId, toolCallId, filepath };
         setTimeout(() => {
           void store.dispatch(
@@ -384,7 +398,9 @@ export function createReplay(tmp: string) {
     }
     return {
       store,
+      /** The last message of every request, and the whole bodies, as the server got them. */
       requests,
+      bodies: wire.bodies,
       session: () => (store.getState() as RootState).session,
       ledger: () => taskView.ledger(sessionId)!,
       outputs: () =>
@@ -392,23 +408,32 @@ export function createReplay(tmp: string) {
           .flatMap((h) => h.toolCallStates ?? [])
           .map((t) => (t.output ?? []).map((o) => o.content).join("\n")),
       /** The user says something and the model takes these steps. */
-      async say(text: string, steps: Step[]) {
+      async say(
+        text: string,
+        /** What the model does, or how it decides from the request it is given. */
+        steps: Step[] | ((messages: ChatMessage[]) => Step),
+      ) {
         let i = 0;
-        await run(text, async function* () {
-          const step = steps[i++] ?? "Done.";
-          yield typeof step === "string"
-            ? [{ role: "assistant", content: step }]
-            : [
-                {
-                  role: "assistant",
-                  content: "",
+        await run(text, async function* (messages, options) {
+          const step =
+            (typeof steps === "function" ? steps(messages) : steps[i]) ??
+            "Done.";
+          i++;
+          yield* wire.send(
+            messages,
+            options,
+            typeof step === "string"
+              ? { content: step }
+              : {
+                  thinking: world.thinking?.(i - 1),
                   toolCalls: step.map(([name, args]) => ({
                     id: `${sessionId}-c${n++}`,
-                    type: "function" as const,
-                    function: { name, arguments: JSON.stringify(args) },
+                    name,
+                    args,
                   })),
                 },
-              ];
+          );
+          requests.push(String(wire.bodies.at(-1)!.messages.at(-1)!.content));
         });
         return i;
       },
@@ -421,13 +446,20 @@ export function createReplay(tmp: string) {
     resetTaskExecution();
     forgetRuntime(sessionId);
     resetFileKnowledge();
+    forgetCondensed(sessionId);
   }
 
   function reset() {
     world.executed = [];
     world.fail = undefined;
     world.acceptEdits = true;
+    world.thinking = undefined;
     world.customTools = [];
+    world.openFile = undefined;
+    world.contextLength = 32768;
+    world.rules = [];
+    world.compactions = [];
+    world.brief = "GOAL: finish the task. FINDINGS: some files were read.";
     world.saveEdits = true;
     world.unsaved.clear();
     world.testResult = "Tests: 1 failed, 1 total";

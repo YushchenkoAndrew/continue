@@ -22,18 +22,37 @@ import { SystemMessageToolsFramework } from "core/tools/systemMessageTools/types
 import { findLast, findLastIndex } from "core/util/findLast";
 import {
   normalizeToMessageParts,
+  renderChatMessage,
   renderContextItems,
   renderContextItemsWithStatus,
 } from "core/util/messageContent";
 import { toolCallStateToContextItems } from "../../pages/gui/ToolCallDiv/utils";
 
 // Helper function to render context items and append status information
-// Helper function to render context items and append status information
 
 interface MessageWithContextItems {
   ctxItems: ContextItemWithId[];
   message: ChatMessage;
 }
+/**
+ * How much of the reasoning before a tool call goes along with the later steps of the same turn, in
+ * characters from its end, where the conclusions are. Always cut the same way, so the start of the
+ * request does not change from step to step.
+ */
+export const REASONING_CHARS = 1200;
+/** How the record begins that takes the place of an older conversation (see taskExecution). */
+export const RECORD_START =
+  "The older part of this conversation was replaced by this record, which the extension keeps.";
+/** Of steps whose results were taken out as well: the conclusion. */
+export const OLD_REASONING_CHARS = 240;
+
+function shortReasoning(text: string, max: number): string {
+  const t = text.trim();
+  if (t.length <= max) return t;
+  const cut = t.slice(-max);
+  return `…${cut.slice(cut.search(/\s/) + 1)}`;
+}
+
 export function constructMessages(
   history: ChatHistoryItem[],
   baseSystemMessage: string | undefined,
@@ -42,6 +61,10 @@ export function constructMessages(
   useSystemToolsFramework?: SystemMessageToolsFramework,
   /** Tool-call id -> text sent instead of that call's output (superseded reads). */
   stubbedToolOutputs?: ReadonlyMap<string, string>,
+  /** The model's reasoning is ours to shorten: a local server, which needs no signed blocks. */
+  localReasoning = false,
+  /** Reasoning before this place in the history is kept much shorter. */
+  recentFrom = 0,
 ): {
   messages: ChatMessage[];
   appliedRules: RuleMetadata[];
@@ -62,10 +85,17 @@ export function constructMessages(
   }
 
   const historyCopy = [...filteredHistory];
+  const skipped = history.length - historyCopy.length;
+  const reasoningChars = (at: number) =>
+    at + skipped < recentFrom ? OLD_REASONING_CHARS : REASONING_CHARS;
 
   const msgs: MessageWithContextItems[] = [];
   let appliedRuleIndex = -1;
   let index = -1;
+  const turnStart = findLastIndex(
+    historyCopy,
+    (h) => h.message.role === "user",
+  );
   for (const item of historyCopy) {
     index++;
     if (
@@ -100,6 +130,21 @@ export function constructMessages(
         },
       });
     } else if (item.message.role === "thinking") {
+      if (localReasoning) {
+        // of earlier turns only the answer counts, as in the chat templates of reasoning models
+        if (index > turnStart)
+          msgs.push({
+            ctxItems: [],
+            message: {
+              ...item.message,
+              content: shortReasoning(
+                renderChatMessage(item.message),
+                reasoningChars(index),
+              ),
+            },
+          });
+        continue;
+      }
       msgs.push({
         ctxItems: item.contextItems,
         message: item.message,
@@ -134,6 +179,14 @@ export function constructMessages(
         continue;
       }
 
+      if (localReasoning && item.reasoning?.text && index > turnStart)
+        msgs.push({
+          ctxItems: [],
+          message: {
+            role: "thinking",
+            content: shortReasoning(item.reasoning.text, reasoningChars(index)),
+          },
+        });
       msgs.push({
         ctxItems: item.contextItems,
         message: item.message,
@@ -223,7 +276,10 @@ export function constructMessages(
 
   // Append conversation summary to system message if it exists
   let finalSystemMessage = systemMessage;
-  if (summaryContent) {
+  // The record of a task goes where the conversation was: the system message stays the same, so
+  // the server does not have to process it and the tools again.
+  const recorded = summaryContent.startsWith(RECORD_START);
+  if (summaryContent && !recorded) {
     finalSystemMessage = systemMessage
       ? `${systemMessage}\n\nPrevious conversation summary:\n\n ${summaryContent}`
       : `Previous conversation summary:\n\n ${summaryContent}`;
@@ -243,7 +299,23 @@ export function constructMessages(
   // templates (e.g. Gemma) require a user turn first.
   if (summaryContent) {
     const firstIdx = msgs.findIndex((m) => m.message.role !== "system");
-    if (firstIdx !== -1 && msgs[firstIdx].message.role !== "user") {
+    const first = msgs[firstIdx]?.message;
+    if (recorded) {
+      const next = first?.role === "user" ? first : undefined;
+      msgs.splice(firstIdx < 0 ? msgs.length : firstIdx, next ? 1 : 0, {
+        ctxItems: next ? msgs[firstIdx].ctxItems : [],
+        message: {
+          role: "user",
+          content:
+            typeof next?.content === "string" || !next
+              ? `${summaryContent}\n\n${next ? `THE USER SAYS NOW:\n${next.content}` : "Continue the task."}`
+              : [
+                  { type: "text", text: `${summaryContent}\n\n` },
+                  ...next.content,
+                ],
+        },
+      });
+    } else if (firstIdx !== -1 && msgs[firstIdx].message.role !== "user") {
       msgs.splice(firstIdx, 0, {
         ctxItems: [],
         message: {

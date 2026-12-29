@@ -96,7 +96,7 @@ export abstract class BaseLLM implements ILLM {
   // Provider capabilities (overridable by subclasses)
   protected supportsReasoningField: boolean = false;
   protected supportsReasoningDetailsField: boolean = false;
-  protected supportsReasoningContentField: boolean = false;
+  protected supportsReasoningContentField: boolean | "if-present" = false;
 
   get providerName(): string {
     return (this.constructor as typeof BaseLLM).providerName;

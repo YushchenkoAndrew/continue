@@ -118,6 +118,14 @@ export const IGNORE_PATH_PATTERNS: Partial<Record<LanguageName, RegExp[]>> = {
   [LanguageName.JAVASCRIPT]: [/.*node_modules/],
 };
 
+/**
+ * The Lua scanner does not clear the memory it is given, so a correct file can fail to parse
+ * depending on what was parsed before. Reading one string literal sets everything it keeps.
+ */
+const SCANNER_RESET: Partial<Record<LanguageName, string>> = {
+  [LanguageName.LUA]: 'local a = "x"\n',
+};
+
 export async function getParserForFile(filepath: string) {
   try {
     await Parser.init();
@@ -129,6 +137,8 @@ export async function getParserForFile(filepath: string) {
     }
 
     parser.setLanguage(language);
+    const reset = SCANNER_RESET[getFullLanguageName(filepath)!];
+    if (reset) parser.parse(reset).delete();
 
     return parser;
   } catch (e) {

@@ -2150,6 +2150,8 @@ export interface CompiledMessagesResult {
   compiledChatMessages: ChatMessage[];
   didPrune: boolean;
   contextPercentage: number;
+  /** What the whole request takes, before anything was left out, and what there is room for. */
+  tokens?: { needed: number; available: number };
 }
 
 export interface AddToChatPayload {

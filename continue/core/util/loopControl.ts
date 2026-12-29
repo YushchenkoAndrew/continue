@@ -26,6 +26,8 @@ export interface LoopFinding {
 
 const MAX_PERIOD = 4;
 export const NO_PROGRESS_LIMIT = 4;
+/** So many calls in a row without anything new: the turn ends with what is known. */
+export const GIVE_UP_LIMIT = 9;
 export const FAILURE_LIMIT = 2;
 
 const distinct = (ops: OpTrace[]) => [
@@ -71,6 +73,20 @@ export function detectLoop(ops: OpTrace[]): LoopFinding | undefined {
     };
   }
   return undefined;
+}
+
+/**
+ * The words a search is about, whatever their order and however the pattern puts them together:
+ * `output answer`, `answer.*output` and `(answer|output)` ask about the same thing.
+ */
+export function searchTerms(pattern: string): string {
+  const words = pattern
+    .replace(/\\[bBsSwWdD]/g, " ")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w.length > 1 || /\d/.test(w));
+  return [...new Set(words)].sort().join(" ");
 }
 
 /** Failures that say nothing about the call itself: the same call may well work next time. */

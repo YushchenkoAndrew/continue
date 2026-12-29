@@ -17,7 +17,8 @@ Steps
 3. Group related commits into tasks (same feature or fix, same files, close in time).
 4. Check evidence per group: git_show (patch=true only for the 1-3 commits that matter, with path= to keep it small) or git_diff. If a diff disagrees with a message, report what the diff shows.
 5. Uncommitted work: git_diff for the working tree and git_diff with staged=true. Report staged and unstaged separately.
-6. Tests: report only test files that appear in the diffs. Do not run tests. Never say tests passed unless a result is shown in the data you read.
+6. If the user asks how the agent worked, or for "detailed": get_task_state with activity=true once, and quote its numbers in a section "Agent activity".
+7. Tests: report only test files that appear in the diffs. Do not run tests. Never say tests passed unless a result is shown in the data you read.
 
 Rules
 - Every item cites evidence: 10-character commit hashes and file paths.

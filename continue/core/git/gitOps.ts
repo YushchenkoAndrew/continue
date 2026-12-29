@@ -28,6 +28,7 @@ import {
   safeText,
   short,
 } from "./gitCore";
+import { headOf } from "./head";
 import * as path from "node:path";
 
 /**
@@ -85,7 +86,29 @@ function header(repo: ResolvedRepo): string {
     ? ` · other repositories in the workspace: ${repo.others.join(", ")} (pass repo=<name>)`
     : "";
   const wt = repo.isLinkedWorktree ? " · linked worktree" : "";
-  return `repo: ${repo.name} at ${clean(repo.root, 300)}${wt}${why}${more}\n${UNTRUSTED_NOTE}`;
+  // on every result, so that results of different repositories or commits cannot be mistaken
+  const { commit, branch } = headOf(repo.root);
+  const head = commit
+    ? ` · HEAD ${short(commit)}${branch ? ` (${clean(branch, 100)})` : " (detached)"}`
+    : "";
+  return `repo: ${repo.name} at ${clean(repo.root, 300)}${head}${wt}${why}${more}\n${UNTRUSTED_NOTE}`;
+}
+
+/** A filtered log does not begin with HEAD, which looks like a contradiction to `git_show HEAD`. */
+function notHeadNote(
+  repo: ResolvedRepo,
+  entries: LogEntry[],
+  q: LogQuery,
+): string {
+  const { commit } = headOf(repo.root);
+  if (!commit || !entries.length || q.skip > 0 || entries[0].hash === commit)
+    return "";
+  const listed = entries.some((e) => e.hash === commit);
+  return `(the first commit here is not HEAD: ${
+    listed
+      ? "the list is sorted by date"
+      : "HEAD is not among the commits that match"
+  }; git_show without rev shows HEAD ${short(commit)})\n`;
 }
 
 const optBool = (v: unknown, def: boolean): boolean =>
@@ -317,7 +340,7 @@ export async function gitLog(ide: WorkspaceIde, args: Args): Promise<string> {
     : q.ref
       ? clean(q.ref, 100)
       : await currentBranch(repo);
-  return `${header(repo)}\ncommits of ${which}${q.path ? ` touching ${clean(q.path, 200)}` : ""}, newest first\n${renderCommits(entries, q, more)}`;
+  return `${header(repo)}\ncommits of ${which}${q.path ? ` touching ${clean(q.path, 200)}` : ""}, newest first\n${notHeadNote(repo, entries, q)}${renderCommits(entries, q, more)}`;
 }
 
 export async function gitFileHistory(

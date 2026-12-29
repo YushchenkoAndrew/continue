@@ -2,8 +2,14 @@ import { createAsyncThunk } from "@reduxjs/toolkit";
 import { agentStateBlock } from "core/util/runtimeState";
 import { foldRuntime } from "../../util/agentRuntime";
 import {
+  carriedEvidence,
+  recordedConversation,
+} from "../../util/taskExecution";
+import {
+  briefProblem,
   buildCompactionPrompt,
   finalizeSummary,
+  KEEP_RECENT_ASSISTANT_STEPS,
   pickCompactionIndex,
 } from "../../util/autoCompaction";
 import {
@@ -15,55 +21,87 @@ import { ThunkApiType } from "../store";
 
 // One compaction per history length: prevents compaction loops when the kept
 // steps themselves are already large.
-const compactedAt = new Map<string, number>();
+const compactedAt = new Map<string, string>();
 
-/** Returns true when a summary was attached and the caller should rebuild the prompt. */
-export const autoCompact = createAsyncThunk<boolean, void, ThunkApiType>(
-  "chat/autoCompact",
-  async (_, { dispatch, getState, extra }) => {
-    const state = getState();
-    const model = selectSelectedChatModel(state);
-    const history = state.session.history;
-    const sessionId = state.session.id;
-    if (!model) return false;
-    if (compactedAt.get(sessionId) === history.length) return false;
+/**
+ * Replaces the older conversation. Where there is a task, by what is recorded of it: that takes no
+ * model and cannot be wrong about what was done. Only without one does the model write a brief.
+ * Either is checked first; if it does not hold up, the conversation stays as it is.
+ *
+ * Returns true when the caller should rebuild the prompt.
+ */
+export const autoCompact = createAsyncThunk<
+  boolean,
+  { recorded?: boolean; keepSteps?: number } | void,
+  ThunkApiType
+>("chat/autoCompact", async (options, { dispatch, getState, extra }) => {
+  const { recorded = false, keepSteps = KEEP_RECENT_ASSISTANT_STEPS } =
+    options || {};
+  const state = getState();
+  const model = selectSelectedChatModel(state);
+  const history = state.session.history;
+  const sessionId = state.session.id;
+  if (!model) return false;
+  const attempt = `${history.length}/${keepSteps}`;
+  if (compactedAt.get(sessionId) === attempt) return false;
 
-    const idx = pickCompactionIndex(history);
-    if (idx === undefined) return false;
-    compactedAt.set(sessionId, history.length);
+  const idx = pickCompactionIndex(history, keepSteps);
+  if (idx === undefined) return false;
+  compactedAt.set(sessionId, attempt);
+  const replaceWith = (conversationSummary: string) =>
+    dispatch(
+      updateHistoryItemAtIndex({
+        index: idx,
+        updates: { conversationSummary },
+      }),
+    );
 
-    dispatch(setCompactionLoading({ index: idx, loading: true }));
-    try {
-      const prompt = buildCompactionPrompt(
+  const record = recorded
+    ? recordedConversation(sessionId, history, idx)
+    : undefined;
+  if (record) {
+    if (record.problem) {
+      console.warn(`The conversation was not compacted: ${record.problem}`);
+      return false;
+    }
+    replaceWith(record.text);
+    return true;
+  }
+
+  dispatch(setCompactionLoading({ index: idx, loading: true }));
+  try {
+    const prompt = buildCompactionPrompt(
+      history,
+      idx,
+      model.contextLength ?? 8192,
+    );
+    const res = await extra.ideMessenger.request("llm/complete", {
+      prompt,
+      title: model.title,
+      completionOptions: { temperature: 0.2, maxTokens: 900 },
+    });
+    if (res.status !== "success" || !res.content?.trim()) return false;
+    const problem = recorded
+      ? briefProblem(res.content, history, idx)
+      : undefined;
+    if (problem) {
+      console.warn(`The conversation was not compacted: ${problem}`);
+      return false;
+    }
+    replaceWith(
+      finalizeSummary(
+        res.content,
         history,
         idx,
-        model.contextLength ?? 8192,
-      );
-      const res = await extra.ideMessenger.request("llm/complete", {
-        prompt,
-        title: model.title,
-        completionOptions: { temperature: 0.2, maxTokens: 900 },
-      });
-      if (res.status !== "success" || !res.content?.trim()) return false;
-      dispatch(
-        updateHistoryItemAtIndex({
-          index: idx,
-          updates: {
-            conversationSummary: finalizeSummary(
-              res.content,
-              history,
-              idx,
-              agentStateBlock(foldRuntime(sessionId, history)),
-            ),
-          },
-        }),
-      );
-      return true;
-    } catch (e) {
-      console.warn("Auto-compaction failed", e);
-      return false;
-    } finally {
-      dispatch(setCompactionLoading({ index: idx, loading: false }));
-    }
-  },
-);
+        agentStateBlock(foldRuntime(sessionId, history)),
+        carriedEvidence(sessionId),
+      ),
+    );
+    return true;
+  } catch (e) {
+    console.warn("Auto-compaction failed", e);
+    return false;
+  } finally {
+    dispatch(setCompactionLoading({ index: idx, loading: false }));
+  }
+});

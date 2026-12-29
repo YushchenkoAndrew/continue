@@ -53,7 +53,7 @@ function appendReasoningFieldsIfSupported(
   providerFlags?: {
     includeReasoningField?: boolean;
     includeReasoningDetailsField?: boolean;
-    includeReasoningContentField?: boolean;
+    includeReasoningContentField?: boolean | "if-present";
   },
 ) {
   const includeReasoning = !!providerFlags?.includeReasoningField;
@@ -67,7 +67,13 @@ function appendReasoningFieldsIfSupported(
   // DeepSeek Reasoner requires reasoning_content on every assistant message,
   // even when no thinking message precedes it (e.g. resumed sessions).
   // Default to empty string to avoid 400 "Missing reasoning_content field".
-  if (includeReasoningContent) {
+  // Local servers (llama.cpp and others) hand it to the chat template, which is how reasoning
+  // models see their own thoughts between the tool calls of one turn; there only if there is some.
+  if (
+    includeReasoningContent &&
+    (hasThinkingContent ||
+      providerFlags?.includeReasoningContentField !== "if-present")
+  ) {
     msg.reasoning_content = hasThinkingContent
       ? stripImages(prevMessage.content)
       : "";
@@ -133,7 +139,7 @@ export function toChatMessage(
   providerFlags?: {
     includeReasoningField?: boolean;
     includeReasoningDetailsField?: boolean;
-    includeReasoningContentField?: boolean;
+    includeReasoningContentField?: boolean | "if-present";
   },
 ): ChatCompletionMessageParam | null {
   if (message.role === "tool") {
@@ -233,7 +239,7 @@ export function toChatBody(
   providerFlags?: {
     includeReasoningField?: boolean;
     includeReasoningDetailsField?: boolean;
-    includeReasoningContentField?: boolean;
+    includeReasoningContentField?: boolean | "if-present";
   },
 ): ChatCompletionCreateParams {
   const params: ChatCompletionCreateParams = {
@@ -413,6 +419,22 @@ export function fromChatCompletionChunk(
       reasoning_details: delta?.reasoning_details as any[],
     };
     return message;
+  }
+
+  // the last chunk: how many tokens the server counted, and how many of them it had already
+  if (chunk.usage?.prompt_tokens) {
+    const cached = chunk.usage.prompt_tokens_details?.cached_tokens;
+    return {
+      role: "assistant",
+      content: "",
+      usage: {
+        promptTokens: chunk.usage.prompt_tokens,
+        completionTokens: chunk.usage.completion_tokens ?? 0,
+        ...(cached !== undefined
+          ? { promptTokensDetails: { cachedTokens: cached } }
+          : {}),
+      },
+    };
   }
 
   return undefined;

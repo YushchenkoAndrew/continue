@@ -10,6 +10,7 @@ import { TextResourceContents } from "@modelcontextprotocol/sdk/types.js";
 import Parser from "web-tree-sitter";
 import { CodebaseIndexer } from "./indexing/CodebaseIndexer";
 import { LLMConfigurationStatuses } from "./llm/constants";
+import type { ContextBudgetConfig } from "./util/contextBudget";
 
 declare global {
   interface Window {
@@ -973,7 +974,12 @@ export interface IDE {
 
   getPinnedFiles(): Promise<string[]>;
 
-  getSearchResults(query: string, maxResults?: number): Promise<string>;
+  /** `lineNumbers`: matches as `12:text`, lines around them as `13-text`, where it is supported. */
+  getSearchResults(
+    query: string,
+    maxResults?: number,
+    lineNumbers?: boolean,
+  ): Promise<string>;
 
   getFileResults(pattern: string, maxResults?: number): Promise<string[]>;
 
@@ -1209,6 +1215,10 @@ export interface ToolExtras {
   codeBaseIndexer?: CodebaseIndexer;
   /** who the changes made by this call belong to in the task history */
   task?: import("./edit/journal/types").TaskRef;
+  /** the task ledger this call belongs to (see util/taskLedger.ts) */
+  ledgerId?: string;
+  /** the user's tool settings, for tools that call other tools (see tools/custom) */
+  toolPolicies?: Record<string, ToolPolicy>;
 }
 
 export interface McpToolMeta {
@@ -2021,6 +2031,8 @@ export interface ContinueConfig {
   ui?: ContinueUIConfig;
   experimental?: ExperimentalConfig;
   council?: CouncilConfig;
+  customTools?: { directories?: string[] };
+  contextBudget?: ContextBudgetConfig;
   analytics?: AnalyticsConfig;
   docs?: SiteIndexingConfig[];
   tools: Tool[];
@@ -2044,6 +2056,8 @@ export interface BrowserSerializedContinueConfig {
   ui?: ContinueUIConfig;
   experimental?: ExperimentalConfig;
   council?: CouncilConfig;
+  customTools?: { directories?: string[] };
+  contextBudget?: ContextBudgetConfig;
   analytics?: AnalyticsConfig;
   docs?: SiteIndexingConfig[];
   tools: Omit<Tool, "preprocessArgs", "evaluateToolCallPolicy">[];
@@ -2144,6 +2158,8 @@ export interface CompiledMessagesResult {
   compiledChatMessages: ChatMessage[];
   didPrune: boolean;
   contextPercentage: number;
+  /** What the whole request takes, before anything was left out, and what there is room for. */
+  tokens?: { needed: number; available: number };
 }
 
 export interface AddToChatPayload {

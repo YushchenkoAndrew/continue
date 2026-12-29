@@ -172,8 +172,13 @@ describe("git tools on a real repository", () => {
     );
   });
 
-  it("show: metadata and files, patch only on request, secrets/binary/lock files not expanded", async () => {
-    const noPatch = await gitShow(ide([repo]), { rev: "HEAD~2" });
+  it("show: metadata and files, the patch of a small change or on request, secrets/binary/lock files not expanded", async () => {
+    const small = await gitShow(ide([repo]), { rev: "HEAD~2" });
+    expect(small).toContain("+export const d");
+    const noPatch = await gitShow(ide([repo]), {
+      rev: "HEAD~2",
+      patch: false,
+    });
     expect(noPatch).toContain("feat: add d");
     expect(noPatch).toContain("patch not included");
     expect(noPatch).not.toContain("@@");
@@ -325,7 +330,7 @@ describe("git tools in unusual situations", () => {
     const dir = fs.mkdtempSync(path.join(tmp, "plain-"));
     clearRepoCache();
     await expect(gitStatus(ide([dir]), {})).rejects.toThrow(
-      /not inside a Git repository/,
+      /No Git repository found/,
     );
   });
 
@@ -358,7 +363,7 @@ describe("git tools in unusual situations", () => {
     expect(out).toContain("branch: wt-branch");
   });
 
-  it("several workspace roots: first repository by default, others selectable by name", async () => {
+  it("several workspace roots: never guessed, selectable by name", async () => {
     const other = path.join(tmp, "other");
     fs.mkdirSync(other);
     git(other, "init", "-q", "-b", "trunk");
@@ -367,7 +372,10 @@ describe("git tools in unusual situations", () => {
     git(other, "commit", "-q", "-m", "other repo commit");
     clearRepoCache();
     const t = ide([repo, other]);
-    const first = await gitLog(t, { limit: 1 });
+    await expect(gitLog(t, { limit: 1 })).rejects.toThrow(
+      /several Git repositories.*proj, other/,
+    );
+    const first = await gitLog(t, { limit: 1, repo: "proj" });
     expect(first).toContain("other repositories in the workspace: other");
     const second = await gitLog(t, { repo: "other" });
     expect(second).toContain("other repo commit");

@@ -111,7 +111,7 @@ export function ModeSelect() {
                 style={{
                   zIndex: 200001,
                 }}
-                content="All tools disabled"
+                content="Read-only Git tools only"
               >
                 <InformationCircleIcon
                   data-tooltip-id="chat-tip"

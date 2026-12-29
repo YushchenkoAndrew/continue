@@ -6,7 +6,7 @@ import {
   recordOp,
   setUnknowns,
 } from "core/util/taskLedger";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MockIdeMessenger } from "../context/MockIdeMessenger";
 import { createMockStore, getEmptyRootState } from "../util/test/mockStore";
 import { renderWithProviders } from "../util/test/render";
@@ -73,6 +73,16 @@ describe("TaskActivity", () => {
     expect(box.textContent).toContain("not saved: a.ts");
     expect(box.textContent).toContain("open question: who calls it?");
     expect(box.textContent).toContain("nothing was run since the last change");
+
+    const written: string[] = [];
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      clipboard: { writeText: async (x: string) => void written.push(x) },
+    });
+    await act(async () => fireEvent.click(screen.getByText("Copy report")));
+    vi.unstubAllGlobals();
+    expect(written[0]).toContain("Goal: Fix the rounding in totals");
+    expect(written[0]).toContain("Calls (executed/asked, time)");
   });
 });
 

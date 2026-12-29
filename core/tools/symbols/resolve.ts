@@ -1,3 +1,4 @@
+import { callbackMatch } from "./callbacks";
 import {
   depthOf,
   ImportBinding,
@@ -68,6 +69,20 @@ function siblingsOf(index: SymbolIndex, n: SymbolNode): SymbolNode[] {
   return n.parent ? n.parent.children : index.roots;
 }
 
+/**
+ * Adjacent declarations of one name that are one thing to a reader. Callbacks never are: two
+ * neighbouring blocks with the same text are two blocks.
+ */
+function isOverloadOf(a: SymbolNode, b: SymbolNode): boolean {
+  return (
+    a.name === b.name &&
+    !a.callback &&
+    !b.callback &&
+    CALLABLE.has(a.kind) &&
+    CALLABLE.has(b.kind)
+  );
+}
+
 /** Overload signatures and their implementation, getter/setter pairs: adjacent, same name. */
 function groupOverloads(
   index: SymbolIndex,
@@ -82,13 +97,7 @@ function groupOverloads(
   for (const n of sorted) {
     const last = groups[groups.length - 1];
     const prev = last?.declarations[last.declarations.length - 1];
-    if (
-      prev &&
-      prev.parent === n.parent &&
-      prev.name === n.name &&
-      CALLABLE.has(prev.kind) &&
-      CALLABLE.has(n.kind)
-    ) {
+    if (prev && prev.parent === n.parent && isOverloadOf(prev, n)) {
       const sibs = siblingsOf(index, n);
       // nothing else declared between the two: they are one logical symbol
       if (sibs.indexOf(n) - sibs.indexOf(prev) === 1) {
@@ -120,7 +129,7 @@ function editDistance(a: string, b: string): number {
   return prev[b.length];
 }
 
-/** Names that exist in the index and look like what was asked for (never invented). */
+/** Names that exist in the index and look like what was asked for, with their lines. */
 export function suggestionsFor(
   index: SymbolIndex,
   query: string,
@@ -130,6 +139,8 @@ export function suggestionsFor(
   const leaf = (segs[segs.length - 1] ?? query).toLowerCase();
   if (!leaf) return [];
   const scored: { q: string; score: number }[] = [];
+  const lines = (n: SymbolNode) =>
+    `${n.qualifiedName} (lines ${n.range.startLine + 1}-${n.range.endLine + 1})`;
   for (const n of index.all) {
     const name = n.name.toLowerCase();
     let score = -1;
@@ -137,11 +148,46 @@ export function suggestionsFor(
     else if (name.includes(leaf) || (name.length >= 3 && leaf.includes(name)))
       score = 1;
     else if (leaf.length >= 4 && editDistance(name, leaf) <= 2) score = 2;
-    if (score >= 0) scored.push({ q: n.qualifiedName, score });
+    if (score >= 0) scored.push({ q: lines(n), score });
   }
   return [
     ...new Set(scored.sort((a, b) => a.score - b.score).map((s) => s.q)),
   ].slice(0, limit);
+}
+
+/** Names that are not identifiers: another spelling of a declaration, or what a callback is for. */
+function resolveOtherName(
+  index: SymbolIndex,
+  query: string,
+): Resolution | undefined {
+  const q = query.trim();
+  const asMatches = (nodes: SymbolNode[]) =>
+    nodes.map((node) => ({ node, declarations: [node] }));
+  const answer = (nodes: SymbolNode[], note?: string): Resolution =>
+    nodes.length === 1
+      ? { status: "found", match: asMatches(nodes)[0], note }
+      : { status: "ambiguous", matches: asMatches(nodes) };
+
+  const named = index.all.filter(
+    (n) => n.name === q || n.qualifiedName === q || n.aliases?.includes(q),
+  );
+  if (named.length > 0) return answer(named);
+
+  const byText = index.all.filter((n) => callbackMatch(n, q) === 2);
+  if (byText.length > 0) return answer(byText);
+
+  // only what is called ("suite"): the outermost block of that kind contains the others
+  const byCallee = index.all.filter((n) => callbackMatch(n, q) === 1);
+  if (byCallee.length === 0) return undefined;
+  const depth = Math.min(...byCallee.map(depthOf));
+  const outer = byCallee.filter((n) => depthOf(n) === depth);
+  const inside = byCallee.length - outer.length;
+  return answer(
+    outer,
+    inside > 0
+      ? `${inside} more ${q} block(s) inside it; name one by its text to read only that`
+      : undefined,
+  );
 }
 
 export function resolveSymbol(
@@ -173,6 +219,9 @@ export function resolveSymbol(
     if (groups.length === 1) return { status: "found", match: groups[0], note };
     return { status: "ambiguous", matches: groups };
   }
+
+  const other = resolveOtherName(index, query);
+  if (other) return other;
 
   const importedFrom = imports?.find((i) => i.local === segs[0] && !i.reexport);
   return {
@@ -208,12 +257,7 @@ export function outlineRows(index: SymbolIndex): OutlineRow[] {
     while (i < nodes.length) {
       const first = nodes[i];
       const decls = [first];
-      while (
-        i + 1 < nodes.length &&
-        nodes[i + 1].name === first.name &&
-        CALLABLE.has(first.kind) &&
-        CALLABLE.has(nodes[i + 1].kind)
-      ) {
+      while (i + 1 < nodes.length && isOverloadOf(first, nodes[i + 1])) {
         decls.push(nodes[++i]);
       }
       rows.push({ node: first, depth, declarations: decls });

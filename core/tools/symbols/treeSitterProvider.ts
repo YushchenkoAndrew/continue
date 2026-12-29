@@ -4,6 +4,13 @@ import {
   getParserForFile,
   LanguageName,
 } from "../../util/treeSitter";
+import {
+  callbacksIn,
+  callbackSymbolName,
+  immediatelyInvoked,
+  isNestedDeclaration,
+  unwrapExpression,
+} from "./callbacks";
 import { leadingCommentStart } from "./comments";
 import {
   emptyIndex,
@@ -27,7 +34,9 @@ import {
  * `partial` ("generic extraction") because their member structure is not modelled.
  *
  * Declarations local to function bodies are not indexed (same policy as the language-server
- * provider): the index describes what other code can refer to.
+ * provider): the index describes what other code can refer to. Callbacks passed to a call at
+ * statement level are declarations too, and one that contains further callbacks is a scope of its
+ * own (a suite, a group of routes), so what it declares is indexed below it.
  */
 
 type Node = Parser.SyntaxNode;
@@ -42,6 +51,8 @@ interface Ctx {
   imports: ImportBinding[];
   /** Declaration-shaped nodes no rule handled: the extraction does not understand them. */
   unhandled: { type: string; line: number }[];
+  /** How many callbacks the walk is inside of. */
+  callbackDepth: number;
 }
 
 // A node whose type says "declaration" but that no rule extracted is evidence the rules do not
@@ -183,6 +194,48 @@ function* withLeading(
   }
 }
 
+const MAX_CALLBACK_DEPTH = 8;
+
+/** Adds the callbacks of a statement; `walk` lists the declarations of a callback's body. */
+function addCallbacks(
+  ctx: Ctx,
+  statement: Node,
+  out: SymbolNode[],
+  walk: (body: Node, children: SymbolNode[]) => void,
+): void {
+  if (ctx.callbackDepth >= MAX_CALLBACK_DEPTH) return;
+  for (const c of callbacksIn(statement)) {
+    const info = { callee: c.callee, label: c.label };
+    if (ctx.callbackDepth > 0 && !c.ownName && !isNestedDeclaration(info))
+      continue;
+    const n = make(
+      ctx,
+      c.call,
+      c.ownName?.text ?? callbackSymbolName(info),
+      "function",
+      {
+        nameNode: c.ownName ?? c.call.namedChild(0),
+        outerStart: statement,
+        outerEnd: c.call,
+        signatureUntil: c.body,
+        detail: "callback",
+      },
+    );
+    n.callback = info;
+    n.functionRange = rangeOf(c.fn);
+    if (c.ownName) n.aliases = [callbackSymbolName(info)];
+    if (c.body) {
+      const children: SymbolNode[] = [];
+      ctx.callbackDepth++;
+      walk(c.body, children);
+      ctx.callbackDepth--;
+      // without callbacks of its own it is an ordinary function: its locals are not declarations
+      if (children.some((x) => x.callback)) n.children = children;
+    }
+    out.push(n);
+  }
+}
+
 // ---------- TypeScript / TSX / JavaScript ----------
 
 const TS_FUNCTION_VALUES = new Set([
@@ -270,12 +323,61 @@ function tsStatement(ctx: Ctx, node: Node, out: SymbolNode[]): void {
         (inner.type === "internal_module" || inner.type === "module")
       ) {
         tsDeclaration(ctx, inner, node, out, false);
+        return;
       }
+      const expr = unwrapExpression(node);
+      if (expr.type === "assignment_expression") {
+        tsAssignment(ctx, node, expr, out);
+        return;
+      }
+      // the body of an immediately invoked function is where such a file declares things
+      const invoked = immediatelyInvoked(node);
+      const body = invoked && field(invoked, "body");
+      if (body && ctx.callbackDepth === 0) {
+        tsStatements(ctx, body, out);
+        return;
+      }
+      addCallbacks(ctx, node, out, (b, children) =>
+        tsStatements(ctx, b, children),
+      );
       return;
     }
     default:
       tsDeclaration(ctx, node, node, out, false);
   }
+}
+
+/** `exports.create = function () {}`, `Foo.prototype.bar = () => …`: a function with a name. */
+function tsAssignment(
+  ctx: Ctx,
+  statement: Node,
+  expr: Node,
+  out: SymbolNode[],
+): void {
+  const left = field(expr, "left");
+  const right = field(expr, "right");
+  if (!left || !right) return;
+  const isClass = TS_CLASS_TYPES.has(right.type);
+  if (!isClass && !TS_FUNCTION_VALUES.has(right.type)) return;
+  const nameNode = field(left, "property") ?? left;
+  if (!/identifier$/.test(nameNode.type)) return; // a[b] = …
+  const body = field(right, "body");
+  const n = make(
+    ctx,
+    statement,
+    nameNode.text,
+    isClass ? "class" : "function",
+    {
+      nameNode,
+      signatureUntil: body,
+      detail: isClass ? undefined : "function value",
+    },
+  );
+  n.functionRange = rangeOf(right);
+  const full = left.text.replace(/\s+/g, "");
+  if (full !== nameNode.text) n.aliases = [full];
+  if (isClass) tsClassBody(ctx, body, n);
+  out.push(n);
 }
 
 function tsDeclaration(
@@ -776,7 +878,11 @@ function pyStatement(
     }
     case "expression_statement": {
       const a = node.namedChild(0);
-      if (!a || a.type !== "assignment") return;
+      if (!a || a.type !== "assignment") {
+        // `register("x", lambda event: …)`: a lambda has no statements, so nothing is below it
+        addCallbacks(ctx, node, out, () => {});
+        return;
+      }
       const left = field(a, "left");
       if (!left) return;
       const targets = left.type === "identifier" ? [left] : bindingNames(left);
@@ -985,6 +1091,14 @@ function goSymbols(ctx: Ctx, root: Node): SymbolNode[] {
         );
         const whole = specs.length === 1;
         for (const s of specs) {
+          // `var _ = Describe("…", func() { … })`: a call made for its effect, at package level
+          for (const v of field(s, "value")?.namedChildren ?? []) {
+            const walk = (b: Node, children: SymbolNode[]) => {
+              for (const st of b.namedChildren)
+                addCallbacks(ctx, st, children, walk);
+            };
+            if (field(s, "name")?.text === "_") addCallbacks(ctx, v, out, walk);
+          }
           for (const nameNode of s.namedChildren.filter(
             (c) => c.type === "identifier",
           )) {
@@ -1357,6 +1471,8 @@ const GENERIC_KINDS: Record<string, SymbolKindName> = {
   module: "module",
   function_definition: "function",
   function_declaration: "function",
+  function_definition_statement: "function", // Lua
+  local_function_definition_statement: "function",
   method_declaration: "method",
   method_definition: "method",
   method: "method",
@@ -1407,6 +1523,10 @@ function genericWalk(
       out.push(n);
     } else if (GENERIC_WALK.test(c.type)) {
       genericWalk(ctx, c, out, depth + 1);
+    } else {
+      addCallbacks(ctx, c, out, (b, children) =>
+        genericWalk(ctx, b, children, depth + 1),
+      );
     }
   }
 }
@@ -1439,7 +1559,13 @@ function parseProblems(root: Node): string[] {
 }
 
 export type AstOutcome =
-  { ok: true; index: SymbolIndex } | { ok: false; reason: string };
+  | { ok: true; index: SymbolIndex }
+  | {
+      ok: false;
+      reason: string;
+      /** The file type is supported, extraction itself failed. */
+      failed?: boolean;
+    };
 
 export function astSupports(uri: string): boolean {
   return getFullLanguageName(uri) !== undefined;
@@ -1464,7 +1590,11 @@ export async function extractWithTreeSitter(
   const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
   const parser = await getParserForFile(uri);
   if (!parser)
-    return { ok: false, reason: `the ${language} grammar could not be loaded` };
+    return {
+      ok: false,
+      failed: true,
+      reason: `the ${language} grammar could not be loaded`,
+    };
 
   let tree: Parser.Tree | undefined;
   try {
@@ -1475,6 +1605,7 @@ export async function extractWithTreeSitter(
       language,
       imports: [],
       unhandled: [],
+      callbackDepth: 0,
     };
     const roots: SymbolNode[] = [];
     let generic = false;
@@ -1558,6 +1689,7 @@ export async function extractWithTreeSitter(
   } catch (e) {
     return {
       ok: false,
+      failed: true,
       reason: `parser failed: ${e instanceof Error ? e.message : String(e)}`,
     };
   } finally {

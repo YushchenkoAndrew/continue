@@ -25,13 +25,24 @@ export type LedgerStatus =
   | "abandoned";
 
 export type LedgerStepState =
-  "pending" | "in_progress" | "completed" | "blocked" | "superseded";
+  | "pending"
+  | "in_progress"
+  | "completed"
+  /** It was completed, and something happened since that puts it in doubt. */
+  | "needs_verification"
+  | "blocked"
+  | "superseded";
 
 export interface LedgerStep {
   text: string;
   state: LedgerStepState;
   /** What shows that it was done: summaries of operations, never the model's word. */
   evidence: string[];
+  /** Ids of the results behind that (`E4`). */
+  refs?: string[];
+  /** What it takes to count as done, for steps where that can be told. */
+  needs?: "edit" | "run" | "lookup";
+  /** Why it is blocked or in doubt. */
   note?: string;
 }
 
@@ -77,10 +88,16 @@ export interface Finding {
   /** hypotheses only */
   state?: HypothesisState;
   evidence?: string;
+  /** Results it rests on. Without any it is only what the model said. */
+  refs?: string[];
+  /** What it rests on changed since: why it may not hold any more. */
+  stale?: string;
 }
 
 export interface LedgerOp {
   key: string;
+  /** Id of the result: `E4`. */
+  ref?: string;
   tool: string;
   target: string;
   status: "ok" | "failed";
@@ -91,7 +108,18 @@ export interface LedgerOp {
   effect?: boolean;
   /** How often it was asked for, repeats that did not run included. */
   asked: number;
+  /** How often it was really executed. */
+  runs?: number;
+  /** When the last execution ended, and how long it took. */
   at: number;
+  ms?: number;
+  /** Repository and commit it is about, for Git results. */
+  repo?: string;
+  head?: string;
+  /** What it depends on changed since: why it does not hold any more. */
+  stale?: string;
+  /** From before a restart, and nothing tells whether it still holds. */
+  unchecked?: boolean;
 }
 
 export interface LedgerChange {
@@ -128,7 +156,17 @@ export interface Verification {
 
 export interface LedgerEvent {
   at: number;
-  kind: "loop" | "resumed" | "blocked" | "interrupted";
+  kind:
+    | "loop"
+    | "resumed"
+    | "blocked"
+    | "interrupted"
+    /** a known call was made again, and why */
+    | "retry"
+    /** a step that counted as done is open again */
+    | "reopened"
+    /** Git results of different repositories or commits */
+    | "git";
   text: string;
 }
 
@@ -147,6 +185,23 @@ export interface LedgerMetrics {
   /** Tool calls up to and including the first applied edit, and the run that verified it. */
   callsToEdit?: number;
   callsToVerify?: number;
+  /** Calls of the tools that ended in an error. */
+  failed: number;
+  /** Results that stopped being current. */
+  invalidated: number;
+  /** Known calls made again for a reason. */
+  retries: number;
+  /** Results handed back because the model could not see them any more. */
+  restored: number;
+  /** Requests to the model, and the compactions and shortened results on the way. */
+  requests: number;
+  compactions: number;
+  condensed: number;
+  /** Largest and latest request, in tokens as the extension counts them. */
+  maxTokens: number;
+  lastTokens: number;
+  toolMs: number;
+  modelMs: number;
 }
 
 export interface TaskLedger {
@@ -175,6 +230,10 @@ export interface TaskLedger {
   changes: LedgerChange[];
   verifications: Verification[];
   blocker?: string;
+  /** Number of the last evidence id given out. */
+  lastRef: number;
+  /** Lookups granted beyond the usual ones, for questions that were named. */
+  extraLookups: number;
   failures: string[];
   events: LedgerEvent[];
   metrics: LedgerMetrics;
@@ -212,6 +271,12 @@ const clip = (s: string, max: number) =>
 const line = (s: string, max = MAX.text) =>
   clip(redactSecretText(s).replace(/\s+/g, " ").trim(), max);
 const isTestFile = (p: string) => inferRole(p) === "test";
+/** A test, as opposed to what tests are built from: a new one can be modelled on it. */
+const isSpec = (p: string) =>
+  isTestFile(p) &&
+  !/(^|[/._-])(fixtures?|seeds?|mocks?|support|helpers?|utils?|factor(y|ies)|setup)([/._-]|$)/i.test(
+    p,
+  );
 
 // ---------------------------------------------------------------- the request
 
@@ -246,7 +311,11 @@ function deliverableOf(request: string): string {
   const asking =
     parts.find((s) => TEST_TASK.test(s)) ??
     parts.find((s) => IMPLEMENT_VERB.test(s) && !ANALYSIS_LEAD.test(s));
-  return line(asking ?? parts[0] ?? request, 220);
+  const said = (asking ?? parts[0] ?? request).replace(
+    /^(?:then|and|also|please|now)[, ]+/i,
+    "",
+  );
+  return line(said.charAt(0).toUpperCase() + said.slice(1), 220);
 }
 
 function defaultCriteria(request: string): Criterion[] {
@@ -305,6 +374,8 @@ export function createLedger(params: {
     ops: [],
     changes: [],
     verifications: [],
+    lastRef: 0,
+    extraLookups: 0,
     failures: [],
     events: [],
     metrics: {
@@ -316,8 +387,24 @@ export function createLedger(params: {
       loops: 0,
       noProgress: 0,
       maxNoProgress: 0,
+      failed: 0,
+      invalidated: 0,
+      retries: 0,
+      restored: 0,
+      requests: 0,
+      compactions: 0,
+      condensed: 0,
+      maxTokens: 0,
+      lastTokens: 0,
+      toolMs: 0,
+      modelMs: 0,
     },
   };
+}
+
+/** An id for a result, never given out twice in a task. */
+export function nextRef(t: TaskLedger): string {
+  return `E${++t.lastRef}`;
 }
 
 function touch(t: TaskLedger, now: number) {
@@ -466,12 +553,15 @@ export function progressed(t: TaskLedger, now: number) {
 
 export function recordOp(
   t: TaskLedger,
-  op: Omit<LedgerOp, "asked" | "at">,
+  op: Omit<LedgerOp, "asked" | "at" | "runs">,
   now: number,
 ) {
   t.metrics.toolCalls++;
+  if (op.status === "failed") t.metrics.failed++;
+  t.metrics.toolMs += op.ms ?? 0;
   const i = t.ops.findIndex((o) => o.key === op.key);
   const asked = i >= 0 ? t.ops[i].asked + 1 : 1;
+  const runs = i >= 0 ? (t.ops[i].runs ?? 1) + 1 : 1;
   if (i >= 0) t.ops.splice(i, 1);
   else t.metrics.unique++;
   t.ops.push({
@@ -479,6 +569,7 @@ export function recordOp(
     target: line(op.target, 120),
     summary: line(op.summary, 200),
     asked,
+    runs,
     at: now,
   });
   t.ops.splice(0, t.ops.length - MAX.ops);
@@ -493,6 +584,58 @@ function noteIdle(t: TaskLedger) {
     t.metrics.maxNoProgress,
     t.metrics.noProgress,
   );
+}
+
+/**
+ * A result does not hold any more. What rests on it is marked: findings, and completed steps that
+ * were about looking something up, unless it was the task itself that changed the file.
+ */
+export function invalidateOp(
+  t: TaskLedger,
+  key: string,
+  why: string,
+  now: number,
+) {
+  const op = t.ops.find((o) => o.key === key && !o.stale);
+  if (!op) return;
+  op.stale = line(why, 120);
+  t.metrics.invalidated++;
+  const { ref } = op;
+  if (ref) {
+    for (const f of t.findings)
+      if (f.refs?.includes(ref)) f.stale = `${ref}: ${op.stale}`;
+    const ours = t.changes.some(
+      (c) =>
+        (c.state === "applied" || c.state === "pending") &&
+        c.files.some((f) => samePath(f, op.target)),
+    );
+    if (!ours)
+      for (const s of t.steps)
+        if (s.needs === "lookup" && s.refs?.includes(ref))
+          reopen(t, s, `${ref} is out of date: ${op.stale}`, now);
+  }
+  touch(t, now);
+}
+
+const samePath = (a: string, b: string) =>
+  a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+
+function reopen(t: TaskLedger, s: LedgerStep, why: string, now: number) {
+  if (s.state !== "completed") return;
+  s.state = "needs_verification";
+  s.note = line(why, 160);
+  addEvent(t, "reopened", `${s.text}: ${why}`, now);
+}
+
+/** A known call is made again; the reason is kept, so a repetition can be told from a need. */
+export function recordRetry(
+  t: TaskLedger,
+  what: string,
+  why: string,
+  now: number,
+) {
+  t.metrics.retries++;
+  addEvent(t, "retry", `${what}: ${why}`, now);
 }
 
 /** A repeat that was answered from what is known, or refused. */
@@ -528,6 +671,9 @@ export function recordChange(
     t.metrics.firstEditAt ??= now - t.createdAt;
     t.metrics.callsToEdit ??= t.metrics.toolCalls;
     progressed(t, now);
+    for (const s of t.steps)
+      if (s.needs === "run")
+        reopen(t, s, `${change.files.join(", ")} changed since`, now);
   } else if (change.state === "failed") {
     addFailure(t, `${change.tool} on ${change.files.join(", ")} failed`);
   }
@@ -556,6 +702,18 @@ export function recordVerification(
   });
   t.verifications.splice(0, t.verifications.length - MAX.verifications);
   progressed(t, now);
+  const wantsPass = t.criteria.some((c) => c.kind === "tests-pass");
+  for (const s of t.steps) {
+    if (s.needs !== "run" && s.needs !== "edit") continue;
+    // a test that shows the bug may fail; it is in doubt only where it has to pass
+    if (!v.passed && (wantsPass || !isTestTask(t.request)))
+      reopen(t, s, `${v.label} failed: ${v.summary}`, now);
+    else if (s.state === "needs_verification") {
+      s.state = "completed";
+      s.note = undefined;
+      s.evidence = [clip(`${line(v.label, 80)}: ${v.summary}`, 120)];
+    }
+  }
   if (t.implementation && criteriaState(t).every((c) => c.met)) {
     t.metrics.verifiedAt ??= now - t.createdAt;
     t.metrics.callsToVerify ??= t.metrics.toolCalls;
@@ -671,6 +829,19 @@ const CHANGES =
 const LOOKS =
   /^(read|find|inspect|look|search|check|understand|locate|review|trace|analy[sz]e|identify|determine|investigate|explore|study)$/;
 
+/** What has to happen for a step to be done, from its first word. */
+function needOf(text: string): LedgerStep["needs"] {
+  const lead =
+    /^\W*(?:\d+[.)]\s*)?([a-z]+)/.exec(text.toLowerCase())?.[1] ?? "";
+  if (CHANGES.test(lead)) return "edit";
+  if (
+    /^(run|rerun|execute)$/.test(lead) &&
+    /\b(tests?|specs?|suites?|checks?|lint|build|type-?check)/i.test(text)
+  )
+    return "run";
+  return LOOKS.test(lead) ? "lookup" : undefined;
+}
+
 /**
  * Why a plan step cannot count as done yet, judged by what was executed: a step that changes
  * something needs an edit, one that runs something needs a run, one that looks something up needs a
@@ -678,10 +849,9 @@ const LOOKS =
  * decision counts here; whether the task is completed is decided from the applied ones.
  */
 export function stepProblem(t: TaskLedger, text: string): string | undefined {
-  const lead =
-    /^\W*(?:\d+[.)]\s*)?([a-z]+)/.exec(text.toLowerCase())?.[1] ?? "";
+  const need = needOf(text);
   const ok = t.ops.filter((o) => o.status === "ok");
-  if (CHANGES.test(lead)) {
+  if (need === "edit") {
     const changed =
       t.changes.some((c) => c.state === "applied" || c.state === "pending") ||
       // commands and other tools can change files, too; running tests is not a change
@@ -693,14 +863,11 @@ export function stepProblem(t: TaskLedger, text: string): string | undefined {
       );
     return changed ? undefined : "no edit was applied";
   }
-  if (
-    /^(run|rerun|execute)$/.test(lead) &&
-    /\b(tests?|specs?|suites?|checks?|lint|build|type-?check)/i.test(text)
-  )
+  if (need === "run")
     return currentVerifications(t).length > 0
       ? undefined
       : "nothing was run since the last change";
-  if (LOOKS.test(lead) && ok.length === 0 && t.changes.length === 0)
+  if (need === "lookup" && ok.length === 0 && t.changes.length === 0)
     return "nothing was looked up";
   return undefined;
 }
@@ -763,6 +930,15 @@ export function addCommits(
 
 /** The questions that are open now; answered ones are left out by the caller. */
 export function setUnknowns(t: TaskLedger, texts: string[], now: number) {
+  // a question that was not asked before is worth a few more lookups
+  const fresh = texts.some(
+    (x) =>
+      line(x).length > 8 &&
+      !t.findings.some(
+        (f) => f.kind === "unknown" && similarity(f.text, line(x)) >= 0.6,
+      ),
+  );
+  if (fresh) t.extraLookups += LOOKUPS_PER_QUESTION;
   t.findings = [
     ...t.findings.filter((f) => f.kind !== "unknown"),
     ...texts
@@ -868,11 +1044,20 @@ export function addFinding(
 ): string | undefined {
   const text = line(finding.text);
   if (!text) return undefined;
+  const refs = refsFor(t, `${finding.text} ${finding.evidence ?? ""}`);
   const same = t.findings.find(
     (f) => f.kind === finding.kind && similarity(f.text, text) >= 0.6,
   );
   if (finding.kind === "hypothesis") {
-    const state = finding.state ?? "unconfirmed";
+    let state = finding.state ?? "unconfirmed";
+    // saying it again, or more firmly, does not make it so
+    if (
+      (state === "confirmed" || state === "supported") &&
+      !finding.evidence &&
+      !same?.evidence &&
+      refs.length === 0
+    )
+      state = "unconfirmed";
     if (
       same?.state === "disproved" &&
       state !== "disproved" &&
@@ -889,14 +1074,37 @@ export function addFinding(
       text,
       state,
       evidence: finding.evidence ? line(finding.evidence, 200) : same?.evidence,
+      refs: refs.length ? refs : same?.refs,
     });
   } else if (!same) {
-    t.findings.push({ kind: finding.kind, text });
+    t.findings.push({ kind: finding.kind, text, refs });
     progressed(t, now);
+  } else if (refs.length > 0) {
+    same.refs = refs;
+    same.stale = undefined;
   }
   t.findings.splice(0, t.findings.length - MAX.findings);
   touch(t, now);
   return undefined;
+}
+
+/**
+ * The results a statement rests on: the ids it names, else the reads of the files it names. Only
+ * results that are there and still hold.
+ */
+function refsFor(t: TaskLedger, text: string): string[] {
+  const current = t.ops.filter((o) => o.ref && o.status === "ok" && !o.stale);
+  const named = new Set(text.match(/\bE\d+\b/g) ?? []);
+  const byId = current.filter((o) => named.has(o.ref!));
+  const found = byId.length
+    ? byId
+    : current.filter(
+        (o) =>
+          /\.\w+$/.test(o.target) &&
+          text.includes(o.target.split("/").pop()!) &&
+          /^(read_|file_outline)/.test(o.tool),
+      );
+  return found.slice(-4).map((o) => o.ref!);
 }
 
 /** Brings the steps in line with the plan. A step that became done takes its evidence along. */
@@ -915,12 +1123,22 @@ export function syncPlan(t: TaskLedger, plan: PlanStep[], now: number) {
   const next: LedgerStep[] = plan.map((p) => {
     const known = before.get(p.text);
     before.delete(p.text);
-    const state = states[p.status];
-    const evidence =
+    const state =
+      p.status === "done" && known?.state === "needs_verification"
+        ? known.state
+        : states[p.status];
+    const now =
       state === "completed" && known?.state !== "completed"
         ? evidenceNow(t)
-        : (known?.evidence ?? []);
-    return { text: p.text, state, evidence, note: p.note };
+        : undefined;
+    return {
+      text: p.text,
+      state,
+      evidence: now?.map((e) => e.text) ?? known?.evidence ?? [],
+      refs: now?.flatMap((e) => e.ref ?? []) ?? known?.refs,
+      needs: needOf(p.text),
+      note: state === "needs_verification" ? known?.note : p.note,
+    };
   });
   // steps the new plan no longer has are kept as history, once there was something to them
   for (const old of before.values()) {
@@ -941,23 +1159,28 @@ export function syncPlan(t: TaskLedger, plan: PlanStep[], now: number) {
 }
 
 /** What was achieved last, as the evidence of a step that is reported done now. */
-function evidenceNow(t: TaskLedger): string[] {
+function evidenceNow(t: TaskLedger): { text: string; ref?: string }[] {
   const used = new Set(t.steps.flatMap((s) => s.evidence));
   const items = [
     ...t.changes
       .filter((c) => c.state === "applied")
-      .map((c) => ({ at: c.at, text: `${c.tool} ${c.files.join(", ")}` })),
+      .map((c) => ({
+        at: c.at,
+        text: `${c.tool} ${c.files.join(", ")}`,
+        ref: undefined as string | undefined,
+      })),
     ...t.verifications.map((v) => ({
       at: v.at,
       text: `${v.label}: ${v.passed ? "passed" : "failed"}`,
+      ref: undefined,
     })),
     ...t.ops
       .filter((o) => o.status === "ok")
-      .map((o) => ({ at: o.at, text: o.summary })),
+      .map((o) => ({ at: o.at, text: o.summary, ref: o.ref })),
   ]
     .sort((a, b) => b.at - a.at)
-    .map((x) => clip(x.text, 120));
-  const fresh = items.filter((x) => !used.has(x));
+    .map((x) => ({ text: clip(x.text, 120), ref: x.ref }));
+  const fresh = items.filter((x) => !used.has(x.text));
   return (fresh.length ? fresh : items).slice(0, MAX.evidence);
 }
 
@@ -979,10 +1202,10 @@ const readFiles = (t: TaskLedger) =>
 export function readyToImplement(t: TaskLedger): boolean {
   if (!t.implementation) return false;
   const read = [...new Set(readFiles(t))];
-  const tests = read.filter(isTestFile);
+  const tests = read.filter(isSpec);
   const code = read.filter((f) => !isTestFile(f));
   if (isTestTask(t.request) || isTestTask(t.deliverable))
-    return tests.length >= 1 && (code.length >= 1 || tests.length >= 2);
+    return tests.length >= 1 && read.length >= 2;
   return code.length >= 1 && t.ops.filter((o) => o.novel).length >= 3;
 }
 
@@ -1011,13 +1234,31 @@ export function investigationsSinceReady(t: TaskLedger): number {
   return 0;
 }
 
+/** Looking on this long after there was enough to start needs a question that is still open. */
+const LOOKUPS_AFTER_READY = { test: 8, other: 14 };
+const LOOKUPS_PER_QUESTION = 4;
+
+/** Why nothing more should be looked up before the change is made, or undefined. */
+export function lookupProblem(t: TaskLedger): string | undefined {
+  const allowed =
+    LOOKUPS_AFTER_READY[
+      isTestTask(t.request) || isTestTask(t.deliverable) ? "test" : "other"
+    ] + t.extraLookups;
+  const n = investigationsSinceReady(t);
+  if (n < allowed) return undefined;
+  return `Not run: ${n} lookups were made since there was enough to start, and nothing was changed yet. ${nextStep(t)} If one specific thing is missing, name it with save_task_state unknowns=["…"] and go on looking for that; if something stops you, tell the user what.`;
+}
+
 export function nextStep(t: TaskLedger): string {
   if (t.blocker) return `Blocked: ${t.blocker}. Tell the user what is needed.`;
+  const doubtful = t.steps.find((s) => s.state === "needs_verification");
+  if (doubtful && t.changes.some((c) => c.state === "applied"))
+    return `"${clip(doubtful.text, 90)}" is not settled: ${doubtful.note}. Fix that and run it again.`;
   const step = t.steps.find(
     (s) => s.state === "in_progress" || s.state === "pending",
   );
   const read = [...new Set(readFiles(t))];
-  const testFile = read.filter(isTestFile).at(-1);
+  const testFile = read.filter(isSpec).at(-1);
   const changed = [
     ...new Set(
       t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
@@ -1061,7 +1302,12 @@ export function completion(t: TaskLedger): { done: boolean; open: string[] } {
   if (t.implementation) {
     for (const c of criteriaState(t)) if (!c.met) open.push(c.text);
     for (const s of t.steps)
-      if (s.state === "pending" || s.state === "in_progress") open.push(s.text);
+      if (
+        s.state === "pending" ||
+        s.state === "in_progress" ||
+        s.state === "needs_verification"
+      )
+        open.push(s.text);
   }
   const { unsaved, gone } = notOnDisk(t);
   if (unsaved.length > 0) open.push(`save ${unsaved.join(", ")}`);
@@ -1078,27 +1324,52 @@ export const TASK_BRIEF_HEADER =
   "TASK STATE (kept by the extension from what was executed)";
 
 function knownLines(t: TaskLedger, max: number): string[] {
-  const ok = t.ops.filter((o) => o.status === "ok");
-  // several reads of one file are one line
-  const reads = new Map<string, string[]>();
-  const rest: string[] = [];
+  const ok = t.ops.filter((o) => o.status === "ok" && !o.stale);
+  const id = (o: LedgerOp) => (o.ref ? `${o.ref} ` : "");
+  // several reads of one file are one line, at the place of the last one
+  const lines = new Map<string, string>();
+  const ranges = new Map<string, string[]>();
   for (const o of ok) {
-    const m = /^(\S+) (lines \d+-\d+)/.exec(o.summary);
-    if (m && /^read_file/.test(o.tool))
-      reads.set(m[1], [...(reads.get(m[1]) ?? []), m[2].replace("lines ", "")]);
-    else rest.push(`${o.tool}: ${o.summary}`);
+    const m = /^(\S+) lines (\d+-\d+)/.exec(o.summary);
+    if (m && /^read_file/.test(o.tool)) {
+      const all = [...(ranges.get(m[1]) ?? []), m[2]];
+      ranges.set(m[1], all);
+      lines.delete(m[1]);
+      lines.set(
+        m[1],
+        `${id(o)}read ${m[1]} lines ${[...new Set(all)].slice(-5).join(", ")}`,
+      );
+    } else
+      lines.set(
+        o.key,
+        `${id(o)}${o.unchecked ? "(not checked since the restart) " : ""}${o.tool}: ${o.summary}`,
+      );
   }
-  const files = [...reads].map(
-    ([f, r]) => `read ${f} lines ${[...new Set(r)].slice(-5).join(", ")}`,
-  );
-  return [...files, ...rest].slice(-max).map((l) => `- ${clip(l, 170)}`);
+  return [...lines.values()].slice(-max).map((l) => `- ${clip(l, 170)}`);
+}
+
+/** How far a statement can be relied on, in the words the model gets to see. */
+function standing(f: Finding): string {
+  if (f.stale) return `check again, ${f.stale}`;
+  const by = f.refs?.length
+    ? `from ${f.refs.join(", ")}`
+    : f.evidence
+      ? "with a stated reason"
+      : "nothing shows it yet";
+  return f.kind === "hypothesis" ? `${f.state}, ${by}` : by;
 }
 
 /**
  * What the model needs for its next decision. `full` is for the first request after a task was
- * taken up again; otherwise it is short, because it goes with every step.
+ * taken up again, or when the user's words are not in the conversation any more; otherwise it is
+ * short, because it goes with every step.
  */
-export function renderBrief(t: TaskLedger, full = false): string {
+export function renderBrief(
+  t: TaskLedger,
+  full = false,
+  /** Results that are not (or not in full) in the conversation any more. */
+  hidden: string[] = [],
+): string {
   const out: string[] = [TASK_BRIEF_HEADER];
   if (full) {
     out.push(`Task: ${clip(t.request, 700)}`);
@@ -1116,8 +1387,14 @@ export function renderBrief(t: TaskLedger, full = false): string {
     out.push("Plan (update it with update_plan, do not recreate it):");
     for (const [i, s] of steps.entries())
       out.push(
-        `${i + 1}. [${s.state}] ${clip(s.text, 110)}${s.evidence[0] ? ` (${clip(s.evidence[0], 80)})` : ""}`,
+        `${i + 1}. [${s.state}] ${clip(s.text, 110)}${s.note ? ` (${clip(s.note, 100)})` : s.evidence[0] ? ` (${clip(s.evidence[0], 80)})` : ""}`,
       );
+  } else if (steps.length > 0) {
+    const done = steps.filter((s) => s.state === "completed");
+    const doubt = steps.filter((s) => s.state === "needs_verification");
+    out.push(
+      `Steps: ${done.length} of ${steps.length} done${doubt.length ? `; in doubt again: ${doubt.map((s) => `${clip(s.text, 70)} (${clip(s.note ?? "", 80)})`).join("; ")}` : ""}`,
+    );
   }
   const by = (state: LedgerChange["state"]) => [
     ...new Set(
@@ -1161,6 +1438,18 @@ export function renderBrief(t: TaskLedger, full = false): string {
         : "Already found out (do not look these up again):",
       ...known,
     );
+  const unseen = hidden.filter((r) =>
+    t.ops.some((o) => o.ref === r && o.status === "ok" && !o.stale),
+  );
+  if (unseen.length > 0)
+    out.push(
+      `Not in full in this conversation any more: ${unseen.slice(-12).join(", ")}. get_task_state evidence="${unseen.at(-1)}" gives one back without running it.`,
+    );
+  const old = t.ops.filter((o) => o.stale).slice(-3);
+  if (old.length > 0)
+    out.push(
+      `Out of date: ${old.map((o) => `${o.ref ?? o.tool} ${clip(o.target || o.tool, 60)} (${clip(o.stale!, 60)})`).join("; ")}`,
+    );
   if (t.commits.length > 0) {
     const read = readFiles(t);
     out.push(
@@ -1195,7 +1484,11 @@ export function renderBrief(t: TaskLedger, full = false): string {
       "Findings:",
       ...findings
         .slice(full ? -12 : -5)
-        .map((f) => `- ${f.state ? `[${f.state}] ` : ""}${clip(f.text, 180)}`),
+        .map((f) =>
+          f.kind === "decision" || f.kind === "convention"
+            ? `- [${f.kind}] ${clip(f.text, 180)}`
+            : `- [${standing(f)}] ${clip(f.text, 180)}`,
+        ),
     );
   const ruledOut = [
     ...t.findings
@@ -1242,11 +1535,57 @@ const calls = (n: number | undefined) =>
 export function renderMetrics(t: TaskLedger): string[] {
   const m = t.metrics;
   return [
-    `Tool calls: ${m.toolCalls} (${m.unique} different)`,
+    `Tool calls: ${m.toolCalls} (${m.unique} different, ${m.failed} failed)`,
     `Repeats answered from known results: ${m.reused}; repeats refused: ${m.prevented}; file lines not read again: ${m.linesNotReread}`,
+    `Results that became out of date: ${m.invalidated}; known calls made again for a reason: ${m.retries}; handed back after leaving the conversation: ${m.restored}`,
+    `Requests to the model: ${m.requests}, largest ${m.maxTokens} tokens, latest ${m.lastTokens}; results shortened: ${m.condensed}; compactions: ${m.compactions}`,
+    `Time: tools ${seconds(m.toolMs)}, model ${seconds(m.modelMs)}`,
     `Loops detected: ${m.loops}; longest run without progress: ${m.maxNoProgress} calls`,
     `First edit after: ${seconds(m.firstEditAt)}${calls(m.callsToEdit)}; verified after: ${seconds(m.verifiedAt)}${calls(m.callsToVerify)}`,
   ];
+}
+
+/** All that is known about how a task went, for a person: no source, no output, no prompts. */
+export function renderTaskReport(t: TaskLedger): string {
+  const clock = (at: number) => new Date(at).toISOString().slice(11, 19);
+  const { open } = completion(t);
+  return [
+    `Task ${t.id} · ${t.status}`,
+    `Goal: ${t.deliverable}`,
+    ...criteriaState(t).map(
+      (c) =>
+        `[${c.met ? "x" : " "}] ${c.text}${c.evidence ? ` (${c.evidence})` : ""}`,
+    ),
+    ...(open.length ? [`Open: ${open.join("; ")}`] : []),
+    ...(t.blocker ? [`Blocker: ${t.blocker}`] : []),
+    "",
+    "Steps",
+    ...(t.steps.length ? t.steps : [{ state: "-", text: "no plan" }]).map((s) =>
+      [
+        `- [${s.state}] ${s.text}`,
+        "refs" in s && s.refs?.length ? ` · ${s.refs.join(", ")}` : "",
+        "note" in s && s.note ? ` · ${s.note}` : "",
+      ].join(""),
+    ),
+    "",
+    "Findings",
+    ...(t.findings.length
+      ? t.findings.map((f) => `- ${f.kind} [${standing(f)}] ${f.text}`)
+      : ["- none recorded"]),
+    "",
+    "Calls (executed/asked, time)",
+    ...t.ops.map(
+      (o) =>
+        `- ${o.ref ?? "-"} ${o.tool} ${clip(o.target, 80)}: ${o.runs ?? 1}/${o.asked}${o.ms !== undefined ? `, ${o.ms} ms` : ""}${o.status === "failed" ? ", failed" : ""}${o.head ? `, at ${o.head}` : ""}${o.stale ? `, out of date: ${o.stale}` : ""}`,
+    ),
+    "",
+    "Events",
+    ...(t.events.length
+      ? t.events.map((e) => `- ${clock(e.at)} ${e.kind}: ${e.text}`)
+      : ["- none"]),
+    "",
+    ...renderMetrics(t),
+  ].join("\n");
 }
 
 // ------------------------------------------------------------------- loading
@@ -1358,6 +1697,8 @@ export function readLedger(raw: unknown): TaskLedger | undefined {
     ops: list("ops"),
     changes: list("changes"),
     verifications: list("verifications"),
+    lastRef: t.lastRef ?? 0,
+    extraLookups: t.extraLookups ?? 0,
     failures: list("failures"),
     events: list("events"),
     metrics: { ...base.metrics, ...(t.metrics ?? {}) },

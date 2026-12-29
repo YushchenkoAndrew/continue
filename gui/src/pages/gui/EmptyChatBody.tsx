@@ -1,5 +1,6 @@
 import { ConversationStarterCards } from "../../components/ConversationStarters";
 import { OnboardingCard } from "../../components/OnboardingCard";
+import { UnfinishedTasks } from "../../components/TaskActivity";
 
 export interface EmptyChatBodyProps {
   showOnboardingCard?: boolean;
@@ -24,6 +25,7 @@ export function EmptyChatBody({ showOnboardingCard }: EmptyChatBodyProps) {
           Ask about your code, or start from a suggestion.
         </p>
       </div>
+      <UnfinishedTasks />
       <ConversationStarterCards />
     </div>
   );

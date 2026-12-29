@@ -81,7 +81,7 @@ export const saveTaskStateTool: Tool = {
   function: {
     name: BuiltInToolNames.SaveTaskState,
     description:
-      "Save progress of the current task so a new chat can resume. Each field you pass replaces its previous value.",
+      "Record what you found out about the current task: files, commands and results are kept automatically, conclusions are not. Each field you pass replaces its previous value.",
     parameters: {
       type: "object",
       properties: {
@@ -93,7 +93,43 @@ export const saveTaskStateTool: Tool = {
           items: { type: "string" },
           description: "Affected files",
         },
-        decisions: { type: "array", items: { type: "string" } },
+        decisions: {
+          type: "array",
+          items: { type: "string" },
+          description: "What was decided, and why",
+        },
+        dead_ends: {
+          type: "array",
+          items: { type: "string" },
+          description: "What was tried and did not work, and why",
+        },
+        unknowns: {
+          type: "array",
+          items: { type: "string" },
+          description: "Questions still open; [] when none",
+        },
+        hypotheses: {
+          type: "array",
+          description: "Explanations you consider, with what the evidence says",
+          items: {
+            type: "object",
+            required: ["text", "state"],
+            properties: {
+              text: { type: "string" },
+              state: {
+                type: "string",
+                enum: [
+                  "unconfirmed",
+                  "supported",
+                  "confirmed",
+                  "disproved",
+                  "superseded",
+                ],
+              },
+              evidence: { type: "string" },
+            },
+          },
+        },
         remaining: {
           type: "array",
           items: { type: "string" },
@@ -114,8 +150,45 @@ export const getTaskStateTool: Tool = {
   readonly: true,
   function: {
     name: BuiltInToolNames.GetTaskState,
-    description: "Read the saved progress of the previous task.",
-    parameters: { type: "object", properties: {} },
+    description:
+      "Read the recorded state of the current task (or of task=<id>) and list the unfinished tasks of this workspace, whatever conversation they are from.",
+    parameters: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Id of an unfinished task" },
+        evidence: {
+          type: "string",
+          description:
+            "Id of an earlier result (E4): returns it without running anything",
+        },
+        part: {
+          type: "number",
+          description: "With evidence: this part of a long result, from 1",
+        },
+        find: {
+          type: "string",
+          description: "With evidence: only the lines around this text",
+        },
+        review: {
+          type: "string",
+          description:
+            "What is known about a file that was read: FR3 or its path",
+        },
+        facts: {
+          type: "string",
+          description: "Findings with these words or ids, older ones included",
+        },
+        refresh: {
+          type: "string",
+          description:
+            "With evidence: why it has to be collected again. Only then the call is really made again",
+        },
+        activity: {
+          type: "boolean",
+          description: "Include counts of tool calls and repeats",
+        },
+      },
+    },
   },
   defaultToolPolicy: "allowedWithoutPermission",
 };

@@ -498,6 +498,33 @@ export class VsCodeExtension {
       });
     });
 
+    // Changes made by other programs (git, a formatter, a generator): the agent must not take what
+    // it read before them for current. One watcher, reported in batches.
+    const watcher = vscode.workspace.createFileSystemWatcher("**/*");
+    const touched = new Set<string>();
+    let reporting: ReturnType<typeof setTimeout> | undefined;
+    let structure = false;
+    const onTouched = (uri: vscode.Uri, cameOrWent = true) => {
+      if (/[\\/](\.git|node_modules)[\\/]/.test(uri.path)) return;
+      if (touched.size < 200) touched.add(uri.toString());
+      structure ||= cameOrWent;
+      reporting ??= setTimeout(() => {
+        reporting = undefined;
+        // more than were kept: anything may have changed
+        this.core.invoke("files/watched", {
+          uris: touched.size < 200 ? [...touched] : ["*"],
+          structure,
+        });
+        touched.clear();
+        structure = false;
+      }, 100);
+    };
+    watcher.onDidCreate((uri) => onTouched(uri));
+    watcher.onDidChange((uri) => onTouched(uri, false));
+    watcher.onDidDelete((uri) => onTouched(uri));
+    context.subscriptions.push(watcher);
+    this.core.invoke("files/watched", {});
+
     vscode.workspace.onDidDeleteFiles(async (event) => {
       this.core.invoke("files/deleted", {
         uris: event.files.map((uri) => uri.toString()),

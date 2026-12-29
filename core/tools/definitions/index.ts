@@ -46,6 +46,7 @@ export { fetchUrlTool, webSearchTool } from "./webResearch";
 export { findTestsTool, runChecksTool, runTestsTool } from "./verification";
 export {
   gitBlameTool,
+  gitBranchesTool,
   gitChangedFilesTool,
   gitDiffTool,
   gitFileHistoryTool,

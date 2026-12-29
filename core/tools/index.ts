@@ -1,5 +1,6 @@
 import { ConfigDependentToolParams, Tool } from "..";
 import * as toolDefinitions from "./definitions";
+import { gitTools } from "./definitions/git";
 
 // I'm writing these as functions because we've messed up 3 TIMES by pushing to const, causing duplicate tool definitions on subsequent config loads.
 export const getBaseToolDefinitions = () => [
@@ -42,15 +43,8 @@ export const getBaseToolDefinitions = () => [
   toolDefinitions.getTaskStateTool,
   toolDefinitions.updatePlanTool,
   toolDefinitions.askUserTool,
-  // read-only Git (only sent to the model when the conversation is about Git)
-  toolDefinitions.gitStatusTool,
-  toolDefinitions.gitLogTool,
-  toolDefinitions.gitShowTool,
-  toolDefinitions.gitDiffTool,
-  toolDefinitions.gitFileHistoryTool,
-  toolDefinitions.gitBlameTool,
-  toolDefinitions.gitChangedFilesTool,
-  toolDefinitions.gitSearchCommitsTool,
+  // read-only Git, offered in every mode
+  ...gitTools,
   // misc
   toolDefinitions.runTerminalCommandTool,
   toolDefinitions.createRuleBlock,

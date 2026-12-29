@@ -37,7 +37,7 @@ export const runTestsTool: Tool = {
   group: BUILT_IN_GROUP_NAME,
   function: {
     name: BuiltInToolNames.RunTests,
-    description: `Run the project's tests (prefer specific files). Returns a condensed result and a logId for details. ${ONLY_WHEN_ASKED}`,
+    description: `Run the project's tests (prefer specific files). Returns a condensed result and a logId for details. Use only when the user asked for it, or for test files you changed in this task.`,
     parameters: {
       type: "object",
       properties: {

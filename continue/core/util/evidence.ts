@@ -1,5 +1,6 @@
 import { ContextItem } from "..";
 import { BuiltInToolNames as T } from "../tools/builtIn";
+import { searchTerms } from "./loopControl";
 
 /**
  * What the read-only tools already returned in a session, and whether it still holds.
@@ -15,18 +16,35 @@ export type VersionScope =
   | "file"
   /** the files of the workspace on disk */
   | "workspace"
+  /** the commit that is checked out */
+  | "git-head"
   /** commits and refs */
   | "git-history"
+  /** one commit, named by its hash: that never changes */
+  | "git-object"
   /** commits, refs, index and working tree */
   | "git-tree";
+
+export interface RepoVersion {
+  root: string;
+  /** HEAD */
+  commit: string;
+  /** HEAD and all refs */
+  head: string;
+  index: string;
+}
 
 /** The current versions, as the core reports them (see workspaceVersion.ts). */
 export interface EvidenceVersion {
   workspace: number;
   gitHead: string;
   gitIndex: string;
+  /** The same per repository, so that a commit in one does not touch results of another. */
+  repos?: RepoVersion[];
   /** Changes made outside the editor are noticed too; otherwise results only count for a while. */
   watched: boolean;
+  /** What changed since the state that was asked about; missing when that is not known. */
+  changed?: { files: string[]; structure: boolean };
 }
 
 const FILE_TOOLS = new Set<string>([
@@ -58,17 +76,40 @@ const GIT_HISTORY = new Set<string>([
   T.GitFileHistory,
   T.GitSearchCommits,
 ]);
+const COMMIT_LISTS = new Set<string>([
+  T.GitLog,
+  T.GitFileHistory,
+  T.GitSearchCommits,
+]);
+const HASH = /^[0-9a-f]{7,64}$/i;
+/** `HEAD`, `HEAD~2`, or not said, which means HEAD. */
+const ofHead = (rev: unknown) =>
+  !rev || /^(HEAD|@)([~^]\d*)*$/.test(String(rev));
 const GIT_TREE = new Set<string>([T.GitStatus, T.ViewDiff]);
 
 /** What a call's result depends on, or undefined when results must never be reused. */
 export function scopeOf(tool: string, args: any): VersionScope | undefined {
   if (FILE_TOOLS.has(tool)) return "file";
   if (WORKSPACE_TOOLS.has(tool)) return "workspace";
-  if (GIT_HISTORY.has(tool)) return "git-history";
+  if (tool === T.GitShow && HASH.test(String(args?.rev ?? "")))
+    return "git-object";
+  if (GIT_HISTORY.has(tool))
+    return tool !== T.GitBranches &&
+      args?.all_branches !== true &&
+      args?.all_branches !== "true" &&
+      ofHead(args?.rev) &&
+      ofHead(args?.ref)
+      ? "git-head"
+      : "git-history";
   if (GIT_TREE.has(tool)) return "git-tree";
   if (tool === T.GitDiff || tool === T.GitChangedFiles)
     return args?.from && args?.to ? "git-history" : "git-tree";
-  if (tool === T.GitBlame) return args?.rev ? "git-history" : "git-tree";
+  if (tool === T.GitBlame)
+    return !args?.rev
+      ? "git-tree"
+      : ofHead(args.rev)
+        ? "git-head"
+        : "git-history";
   return undefined;
 }
 
@@ -79,17 +120,70 @@ export function versionKey(
   scope: VersionScope,
   v: EvidenceVersion,
   fileFp?: string,
+  /** Root of the repository the result is from, once that is known. */
+  repo?: string,
 ): string {
+  const one = v.repos?.find((r) => r.root === repo);
+  if (one)
+    v = {
+      ...v,
+      gitHead: `${one.root}@${one.head}`,
+      gitIndex: one.index,
+      repos: [one],
+    };
   switch (scope) {
     case "file":
       return `f:${fileFp ?? "?"}`;
     case "workspace":
-      return `w:${v.workspace}|${v.gitHead}`;
+      // a branch that is checked out changes files, which is noticed as such
+      return `w:${v.workspace}${v.watched ? "" : `|${v.gitHead}`}`;
+    case "git-object":
+      return "o";
+    case "git-head":
+      return `c:${v.repos?.map((r) => `${r.root}@${r.commit}`).join(";") ?? v.gitHead}`;
     case "git-history":
       return `h:${v.gitHead}`;
     case "git-tree":
       return `t:${v.workspace}|${v.gitHead}|${v.gitIndex}`;
   }
+}
+
+/** The state of the workspace a version stands for, if it stands for one. */
+export function workspaceCounter(version: string): number | undefined {
+  const n = /^w:(\d+)$/.exec(version)?.[1];
+  return n ? Number(n) : undefined;
+}
+
+export interface ChangedFile {
+  path: string;
+  /** What it contains now; missing when it is gone or cannot be read. */
+  text?: string;
+}
+
+/**
+ * Whether a search or a listing still holds although files changed: a search does unless one of
+ * them was among its results or has a match now, a listing does while no file came or went. What
+ * goes by meaning (references, the project map, …) is not guessed at.
+ */
+export function stillHolds(
+  entry: Pick<EvidenceEntry, "tool" | "args" | "items">,
+  changed: { files: ChangedFile[]; structure: boolean },
+): boolean {
+  if (entry.tool === T.LSTool || entry.tool === T.FileGlobSearch)
+    return !changed.structure;
+  if (entry.tool !== T.GrepSearch) return false;
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(String(entry.args.query ?? ""), "im");
+  } catch {
+    return false;
+  }
+  const found = [...searchedFiles(text(entry.items)).keys()];
+  return changed.files.every(
+    (f) =>
+      !found.some((p) => f.path.endsWith(`/${p}`)) &&
+      (f.text === undefined || !pattern.test(f.text)),
+  );
 }
 
 // --------------------------------------------------------------- fingerprints
@@ -307,9 +401,19 @@ export interface EvidenceEntry {
   items: ContextItem[];
   summary: string;
   at: number;
-  /** Context epoch the result was last put in front of the model in. */
+  /** `E7`: how the model and the ledger refer to it. */
+  ref: string;
+  args: Record<string, unknown>;
+  /** Repository the result says it is from. */
+  repo?: string;
+  /** For `git_show`: the commit that was shown. */
+  commit?: string;
+  /** Files that changed since without touching it. */
+  survived?: string[];
+  /** Tool call whose result holds it in the conversation, latest last. */
+  callId?: string;
+  /** Request (user message) it was last asked for again in, and how often. */
   epoch: string;
-  /** Times it was asked for again in this epoch. */
   repeats: number;
 }
 
@@ -321,33 +425,55 @@ interface FileLines {
   total?: number;
   lines: Map<number, string>;
   epoch: string;
+  ref: string;
   /** When its lines were last read from the file. */
   at: number;
-  /** Lines the model has been given in `epoch`. */
-  shown: Set<number>;
+  /** Tool call whose result holds the line in the conversation. */
+  shown: Map<number, string>;
   repeats: number;
 }
 
 export type EvidenceDecision =
-  /** Nothing known answers this: run it. */
-  | { action: "run" }
-  /** Known and unchanged: hand the kept result back without running anything. */
-  | { action: "reuse"; items: ContextItem[]; summary: string }
-  /** Known, unchanged and already handed back: do not repeat it again. */
-  | { action: "block"; summary: string; times: number }
+  /** Nothing known answers this: run it. `was` is what is known but does not hold any more. */
+  | {
+      action: "run";
+      was?: { ref: string; summary: string; because: "changed" | "asked" };
+    }
+  /** Known, unchanged, but no longer in front of the model: hand the kept result back. */
+  | {
+      action: "reuse";
+      items: ContextItem[];
+      summary: string;
+      ref: string;
+      survived?: string[];
+      /** Only the part of it that was asked for. */
+      partOf?: boolean;
+    }
+  /** Known, unchanged and still in the conversation: point at it. */
+  | {
+      action: "visible";
+      items: ContextItem[];
+      summary: string;
+      ref: string;
+      times: number;
+      survived?: string[];
+    }
   /** Part of the range is known: only read the rest. */
   | {
       action: "narrow";
       startLine: number;
       endLine: number;
       known: [number, number];
+      ref: string;
     };
 
 export interface CallContext {
-  /** Changes when earlier results stop being visible to the model (new request, compaction). */
+  /** The user message being worked on: repeats are counted per message. */
   epoch: string;
-  /** A loop was detected: repeats are refused at once instead of being answered again. */
-  strict?: boolean;
+  /** The call the answer is for; its result will hold what is handed back. */
+  callId?: string;
+  /** Whether the result of a call is part of what the model gets to see. */
+  visible?: (callId: string) => boolean;
   /** The user asked to look again: results from before this moment do not count. */
   freshSince?: number;
   watched: boolean;
@@ -359,6 +485,23 @@ const MAX_CHARS = 1_500_000;
 const MAX_FILES = 40;
 const MAX_FACTS = 40_000;
 const MIN_POINTER_LINES = 40;
+/** A search for words, not a pattern. */
+const PLAIN = /^[\w ./:-]{3,}$/;
+
+/** It is about the present state and not older than what the user wants. */
+const holds = (e: EvidenceEntry, version: string, ctx: CallContext): boolean =>
+  e.version === version &&
+  e.at >= (ctx.freshSince ?? 0) &&
+  (ctx.watched ||
+    version.startsWith("f:") ||
+    version === "o" ||
+    ctx.now - e.at < UNWATCHED_TTL_MS);
+
+const seen = (
+  callId: string | undefined,
+  ctx: Pick<CallContext, "visible">,
+): boolean =>
+  callId !== undefined && (ctx.visible ? ctx.visible(callId) : true);
 
 export class EvidenceRegistry {
   private entries = new Map<string, EvidenceEntry>();
@@ -367,12 +510,26 @@ export class EvidenceRegistry {
   private chars = 0;
 
   /** A successful result for this question exists, whatever its version. */
-  has(tool: string, args: any): EvidenceEntry | undefined {
+  list(): EvidenceEntry[] {
+    return [...this.entries.values()];
+  }
+
+  byRef(ref: string): EvidenceEntry | undefined {
+    const want = ref.trim().toUpperCase();
+    for (const e of this.entries.values()) if (e.ref === want) return e;
+    return undefined;
+  }
+
+  get(tool: string, args: any): EvidenceEntry | undefined {
     return this.entries.get(operationKey(tool, args));
   }
 
-  list(): EvidenceEntry[] {
-    return [...this.entries.values()];
+  /** The files a result does not depend on changed: it holds for the new version, too. */
+  rebase(entry: EvidenceEntry, version: string, changed: string[]) {
+    entry.version = version;
+    entry.survived = [
+      ...new Set([...(entry.survived ?? []), ...changed]),
+    ].slice(-4);
   }
 
   decide(
@@ -382,29 +539,196 @@ export class EvidenceRegistry {
     ctx: CallContext,
   ): EvidenceDecision {
     let entry = this.entries.get(operationKey(tool, args));
+    if (!entry && tool === T.GitShow && !ctx.freshSince) {
+      const same = this.sameCommit(args);
+      if (same) return this.handOut(same, ctx);
+    }
+    let was: Extract<EvidenceDecision, { action: "run" }>["was"];
     if (entry && entry.at < (ctx.freshSince ?? 0)) {
+      was = { ref: entry.ref, summary: entry.summary, because: "asked" };
       this.drop(entry.key);
       entry = undefined;
     }
-    const usable =
-      entry &&
-      entry.version === version &&
-      (ctx.watched ||
-        version.startsWith("f:") ||
-        ctx.now - entry.at < UNWATCHED_TTL_MS);
-    if (entry && usable) {
-      if (entry.epoch !== ctx.epoch) {
-        entry.epoch = ctx.epoch;
-        entry.repeats = 0;
-      }
-      entry.repeats++;
-      return entry.repeats === 1 && !ctx.strict
-        ? { action: "reuse", items: entry.items, summary: entry.summary }
-        : { action: "block", summary: entry.summary, times: entry.repeats };
+    if (entry && holds(entry, version, ctx)) return this.handOut(entry, ctx);
+    if (entry && entry.version !== version) {
+      was = { ref: entry.ref, summary: entry.summary, because: "changed" };
+      this.drop(entry.key);
     }
-    if (entry && entry.version !== version) this.drop(entry.key);
-    if (LINE_READS.has(tool)) return this.decideRange(args, version, ctx);
-    return { action: "run" };
+    if (LINE_READS.has(tool)) {
+      const d = this.decideRange(args, version, ctx);
+      return d.action === "run" ? { ...d, was: d.was ?? was } : d;
+    }
+    if (tool === T.GrepSearch && !was) {
+      const derived = this.fromWiderSearch(args, version, ctx);
+      if (derived) return derived;
+    }
+    const list = !was && this.wholeList(tool, args, version, ctx);
+    if (list) return this.handOut(list, ctx);
+    return { action: "run", was };
+  }
+
+  private handOut(
+    entry: EvidenceEntry,
+    ctx: Pick<CallContext, "epoch" | "callId" | "visible">,
+  ): EvidenceDecision {
+    if (entry.epoch !== ctx.epoch) {
+      entry.epoch = ctx.epoch;
+      entry.repeats = 0;
+    }
+    entry.repeats++;
+    const { items, summary, ref, survived } = entry;
+    if (seen(entry.callId, ctx))
+      return {
+        action: "visible",
+        items,
+        summary,
+        ref,
+        survived,
+        times: entry.repeats,
+      };
+    entry.callId = ctx.callId;
+    const range = LINE_READS.has(entry.tool) && readRange(items);
+    const file =
+      range &&
+      this.files.get(normalizePathArg(String(entry.args.filepath ?? "")));
+    if (range && file && ctx.callId)
+      for (let l = range.first; l <= range.last; l++)
+        file.shown.set(l, ctx.callId);
+    return { action: "reuse", items, summary, ref, survived };
+  }
+
+  /** Hands a kept result out by its id. */
+  give(
+    entry: EvidenceEntry,
+    ctx: Pick<CallContext, "epoch" | "callId" | "visible">,
+  ): EvidenceDecision {
+    return this.handOut(entry, ctx);
+  }
+
+  /** `git_show HEAD` and `git_show <the hash of HEAD>` show the same commit. */
+  private sameCommit(args: any): EvidenceEntry | undefined {
+    const rev = String(args?.rev ?? "").toLowerCase();
+    if (!HASH.test(rev)) return undefined;
+    const rest = (a: any) =>
+      JSON.stringify({ ...normalizeArgs(T.GitShow, a), rev: undefined });
+    return this.list().find(
+      (e) => e.commit?.startsWith(rev) && rest(e.args) === rest(args),
+    );
+  }
+
+  /** A list of commits that was complete is the answer whatever number of them is asked for. */
+  private wholeList(
+    tool: string,
+    args: any,
+    version: string,
+    ctx: CallContext,
+  ): EvidenceEntry | undefined {
+    if (!COMMIT_LISTS.has(tool)) return undefined;
+    const rest = (a: any) =>
+      JSON.stringify({ ...normalizeArgs(tool, a), limit: undefined });
+    return this.list().find(
+      (e) =>
+        e.tool === tool &&
+        holds(e, version, ctx) &&
+        rest(e.args) === rest(args) &&
+        /; end of results$/m.test(text(e.items)),
+    );
+  }
+
+  /** Earlier searches that can answer this one or are about the same words. */
+  related(tool: string, args: any): EvidenceEntry[] {
+    const exact = this.entries.get(operationKey(tool, args));
+    if (tool !== T.GrepSearch) return exact ? [exact] : [];
+    const query = String(normalizeArgs(tool, args).query ?? "");
+    const terms = searchTerms(query);
+    return this.list().filter((e) => {
+      if (e.tool !== tool) return false;
+      const other = String(normalizeArgs(tool, e.args).query ?? "");
+      return (
+        e === exact || query.includes(other) || searchTerms(other) === terms
+      );
+    });
+  }
+
+  /** Searches for the same words in another order or form that were made and still hold. */
+  sameTerms(args: any, version: string): EvidenceEntry[] {
+    const terms = (a: any) =>
+      searchTerms(String(normalizeArgs(T.GrepSearch, a).query ?? ""));
+    const want = terms(args);
+    return this.list().filter(
+      (e) =>
+        e.tool === T.GrepSearch &&
+        e.version === version &&
+        !!want &&
+        terms(e.args) === want,
+    );
+  }
+
+  /**
+   * What `output answer` finds is among what `output` found: the lines are picked out of that
+   * result. Only for plain words, and only if the earlier result was complete.
+   */
+  private fromWiderSearch(
+    args: any,
+    version: string,
+    ctx: CallContext,
+  ): EvidenceDecision | undefined {
+    const query = String(normalizeArgs(T.GrepSearch, args).query ?? "");
+    if (!PLAIN.test(query)) return undefined;
+    const rest = (a: any) => {
+      const { query: _, ...others } = normalizeArgs(T.GrepSearch, a);
+      return JSON.stringify(others);
+    };
+    for (const e of this.entries.values()) {
+      if (e.tool !== T.GrepSearch || !holds(e, version, ctx)) continue;
+      const wider = String(normalizeArgs(T.GrepSearch, e.args).query ?? "");
+      if (
+        !PLAIN.test(wider) ||
+        !query.includes(wider) ||
+        rest(e.args) !== rest(args) ||
+        e.items.length !== 1 // a second item says that it was cut
+      )
+        continue;
+      const out: string[] = [];
+      let file = "";
+      let files = 0;
+      let block: string[] = [];
+      const flush = () => {
+        if (block.some((l) => l.toLowerCase().includes(query))) {
+          if (file) {
+            out.push(file);
+            files++;
+            file = "";
+          }
+          out.push(...block);
+        }
+        block = [];
+      };
+      for (const l of e.items[0].content.split("\n")) {
+        if (/^\.\/\S/.test(l)) {
+          flush();
+          file = l;
+        } else if (l === "--") flush();
+        else block.push(l);
+      }
+      flush();
+      return {
+        action: "reuse",
+        partOf: true,
+        ref: e.ref,
+        summary:
+          files > 0
+            ? `"${query}": in ${files} of the files that "${wider}" was found in`
+            : `"${query}": no matches, seen from the complete result for "${wider}"`,
+        items: [
+          {
+            ...e.items[0],
+            content: out.join("\n") || "The search returned no results.",
+          },
+        ],
+      };
+    }
+    return undefined;
   }
 
   private decideRange(
@@ -416,7 +740,14 @@ export class EvidenceRegistry {
     if (!file) return { action: "run" };
     if (file.version !== version || file.at < (ctx.freshSince ?? 0)) {
       this.files.delete(normalizePathArg(String(args.filepath)));
-      return { action: "run" };
+      return {
+        action: "run",
+        was: {
+          ref: file.ref,
+          summary: file.path,
+          because: file.version !== version ? "changed" : "asked",
+        },
+      };
     }
     const from = Math.max(1, Number(args?.startLine) || 1);
     const askedEnd = Number(args?.endLine) || undefined;
@@ -425,25 +756,30 @@ export class EvidenceRegistry {
 
     if (file.epoch !== ctx.epoch) {
       file.epoch = ctx.epoch;
-      file.shown = new Set();
       file.repeats = 0;
     }
+    const visible = (l: number) => seen(file.shown.get(l), ctx);
     const missing: number[] = [];
     for (let l = from; l <= end; l++) if (!file.lines.has(l)) missing.push(l);
 
     if (missing.length === 0) {
       let hidden = 0;
-      for (let l = from; l <= end; l++) if (!file.shown.has(l)) hidden++;
+      for (let l = from; l <= end; l++) if (!visible(l)) hidden++;
       const summary = `${file.path} lines ${from}-${end}${file.total ? ` of ${file.total}` : ""}`;
-      if (hidden === 0) {
-        file.repeats++;
-        if (file.repeats > 1 || ctx.strict)
-          return { action: "block", summary, times: file.repeats };
-      }
+      const { ref } = file;
+      if (hidden === 0)
+        return {
+          action: "visible",
+          items: this.assemble(file, from, end),
+          summary,
+          ref,
+          times: ++file.repeats,
+        };
       return {
         action: "reuse",
-        items: this.assemble(file, from, end),
+        items: this.assemble(file, from, end, ctx.callId),
         summary,
+        ref,
       };
     }
 
@@ -454,15 +790,15 @@ export class EvidenceRegistry {
     const knownFrom = first === from ? last + 1 : from;
     const knownTo = first === from ? end : first - 1;
     const known = end - from + 1 - missing.length;
-    let visible = contiguous && (first === from || last === end) && known >= 15;
-    for (let l = knownFrom; visible && l <= knownTo; l++)
-      visible = file.shown.has(l);
-    if (!visible) return { action: "run" };
+    let shown = contiguous && (first === from || last === end) && known >= 15;
+    for (let l = knownFrom; shown && l <= knownTo; l++) shown = visible(l);
+    if (!shown) return { action: "run" };
     return {
       action: "narrow",
       startLine: first,
       endLine: last,
       known: [knownFrom, knownTo],
+      ref: file.ref,
     };
   }
 
@@ -474,22 +810,17 @@ export class EvidenceRegistry {
     args: any,
     version: string,
     items: ContextItem[],
-    ctx: Pick<CallContext, "epoch">,
+    ctx: Pick<CallContext, "visible">,
   ): { items: ContextItem[]; left: number } {
     const file = this.files.get(normalizePathArg(String(args?.filepath ?? "")));
     const range = readRange(items);
-    if (
-      !file ||
-      !range ||
-      file.version !== version ||
-      file.epoch !== ctx.epoch ||
-      items.length !== 1
-    )
+    if (!file || !range || file.version !== version || items.length !== 1)
       return { items, left: 0 };
+    const visible = (l: number) => seen(file.shown.get(l), ctx);
     let from = range.first;
-    while (from <= range.last && file.shown.has(from)) from++;
+    while (from <= range.last && visible(from)) from++;
     let to = range.last;
-    while (to >= from && file.shown.has(to)) to--;
+    while (to >= from && visible(to)) to--;
     const hidden = (a: number, b: number) =>
       b - a + 1 >= MIN_POINTER_LINES ? ([a, b] as const) : undefined;
     // the first line stays: it says what the block is
@@ -513,11 +844,16 @@ export class EvidenceRegistry {
   }
 
   /** The kept lines in exactly the form read_file returns them. */
-  private assemble(file: FileLines, from: number, to: number): ContextItem[] {
+  private assemble(
+    file: FileLines,
+    from: number,
+    to: number,
+    callId?: string,
+  ): ContextItem[] {
     const width = String(to).length;
     const body: string[] = [];
     for (let l = from; l <= to; l++) {
-      file.shown.add(l);
+      if (callId) file.shown.set(l, callId);
       body.push(
         `${String(l).padStart(width, " ")}| ${file.lines.get(l) ?? ""}`,
       );
@@ -538,7 +874,10 @@ export class EvidenceRegistry {
     args: any,
     version: string | undefined,
     items: ContextItem[],
-    ctx: Pick<CallContext, "epoch" | "now">,
+    ctx: Pick<CallContext, "epoch" | "now" | "callId"> & {
+      ref: string;
+      repo?: string;
+    },
   ): { novel: boolean; summary: string } {
     const summary = summarizeResult(tool, args, items);
     const facts = factsOf(tool, items, version ?? "");
@@ -547,18 +886,26 @@ export class EvidenceRegistry {
     const novel = fresh > 0 || facts.size === 0;
     if (this.facts.size + facts.size > MAX_FACTS) this.facts.clear();
     for (const f of facts) this.facts.add(f);
-    if (version === undefined) return { novel, summary };
-
-    const key = operationKey(tool, args);
+    // without a version it cannot answer the same call again, but it can be looked up by its id
+    const key =
+      version === undefined ? `kept:${ctx.ref}` : operationKey(tool, args);
     this.drop(key);
     const size = items.reduce((n, i) => n + i.content.length, 0);
     this.entries.set(key, {
       key,
       tool,
-      version,
+      version: version ?? "",
       items,
       summary,
+      commit:
+        tool === T.GitShow
+          ? /^commit ([0-9a-f]{7,64})/m.exec(text(items))?.[1]
+          : undefined,
       at: ctx.now,
+      ref: ctx.ref,
+      args: args ?? {},
+      repo: ctx.repo,
+      callId: ctx.callId,
       epoch: ctx.epoch,
       repeats: 0,
     });
@@ -568,7 +915,8 @@ export class EvidenceRegistry {
       if (oldest === undefined || oldest === key) break;
       this.drop(oldest);
     }
-    if (FILE_TOOLS.has(tool)) this.recordLines(args, version, items, ctx);
+    if (FILE_TOOLS.has(tool) && version !== undefined)
+      this.recordLines(args, version, items, ctx);
     return { novel, summary };
   }
 
@@ -576,7 +924,12 @@ export class EvidenceRegistry {
     args: any,
     version: string,
     items: ContextItem[],
-    { epoch, now }: Pick<CallContext, "epoch" | "now">,
+    {
+      epoch,
+      now,
+      callId,
+      ref,
+    }: Pick<CallContext, "epoch" | "now" | "callId"> & { ref: string },
   ) {
     const range = readRange(items);
     if (!range || typeof args?.filepath !== "string") return;
@@ -591,14 +944,13 @@ export class EvidenceRegistry {
         lines: new Map(),
         at: now,
         epoch,
-        shown: new Set(),
+        ref,
+        shown: new Map(),
         repeats: 0,
       };
     }
-    if (file.epoch !== epoch) {
-      file.epoch = epoch;
-      file.shown = new Set();
-    }
+    file.epoch = epoch;
+    file.ref = ref;
     file.at = now;
     file.repeats = 0; // it returned something, so asking for this file was not idle
     file.total = range.total ?? file.total;
@@ -608,7 +960,7 @@ export class EvidenceRegistry {
       const n = Number(m[1]);
       if (n < range.first || n > range.last) continue;
       file.lines.set(n, m[2]);
-      file.shown.add(n);
+      if (callId) file.shown.set(n, callId);
     }
     this.files.delete(p);
     this.files.set(p, file);
@@ -619,9 +971,11 @@ export class EvidenceRegistry {
     }
   }
 
-  /** Older messages were condensed: seeing something again is news to the model. */
-  forgetNovelty() {
-    this.facts.clear();
+  /** It does not hold any more. */
+  forget(entry: EvidenceEntry) {
+    this.drop(entry.key);
+    if (FILE_TOOLS.has(entry.tool))
+      this.files.delete(normalizePathArg(String(entry.args.filepath ?? "")));
   }
 
   private drop(key: string) {

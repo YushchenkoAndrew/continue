@@ -1,6 +1,7 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { ContextItem, McpUiState } from "core";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "core/tools/builtIn";
+import { CUSTOM_TOOL_GROUP } from "core/tools/custom/types";
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { perf, summarizeTrace } from "core/util/perfTrace";
 import {
@@ -13,7 +14,17 @@ import {
   trailingIdentical,
 } from "core/util/repetitionDetector";
 
+import { normalizePathArg, scopeOf } from "core/util/evidence";
+import { lastUserIndex } from "../../util/agentPlan";
 import { peekRuntime, runtimeToolEvent } from "../../util/agentRuntime";
+import {
+  afterTool,
+  beforeTool,
+  boundMessage,
+  changedTestFiles,
+  ledgerIdOf,
+} from "../../util/taskExecution";
+import { taskRefOfToolCall } from "../../util/taskRef";
 import { contextCovers, uncertainRepeatRefusal } from "core/util/runtimeState";
 import { callClientTool } from "../../util/clientTools/callClientTool";
 import {
@@ -39,17 +50,24 @@ import { findToolCallById, logToolUsage } from "../util";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
 import { isStreamWrapperActive } from "./streamThunkWrapper";
 
-/** Refuses the 3rd identical consecutive tool call: its result cannot differ. */
+/**
+ * Refuses the 3rd identical consecutive call of a tool whose results are not tracked by version.
+ * For the others taskExecution decides, which knows whether anything changed in between.
+ */
 function identicalCallRefusal(
   history: RootState["session"]["history"],
   toolCallId: string,
   name: string,
   args: unknown,
 ): string | undefined {
+  if (scopeOf(name, args)) return undefined;
   const prior: string[] = [];
-  for (const item of history) {
+  // since the user's last message: "run it again" is a reason to run it again
+  for (const item of history.slice(lastUserIndex(history) + 1)) {
     for (const tc of item.toolCallStates ?? []) {
       if (tc.toolCallId === toolCallId) continue;
+      // failures are counted by taskExecution, which knows temporary ones and what changed since
+      if (tc.status === "errored") continue;
       prior.push(toolCallSignature(tc.toolCall.function.name, tc.parsedArgs));
     }
   }
@@ -59,8 +77,12 @@ function identicalCallRefusal(
   return undefined;
 }
 
-/** Verification tools run only when the user's latest message asks for them. */
+/**
+ * Verification tools run only when the user's latest message asks for them, or, for tests, on test
+ * files this task changed: those are part of what was asked for.
+ */
 function verificationRefusal(
+  sessionId: string,
   history: RootState["session"]["history"],
   name: string,
   args: any,
@@ -78,11 +100,19 @@ function verificationRefusal(
     .reverse()
     .find((h) => h.message.role === "user");
   const text = lastUser ? renderChatMessage(lastUser.message) : "";
-  return userRequestedVerification(text, kind)
+  if (userRequestedVerification(text, kind)) return undefined;
+  if (kind !== "tests") return NOT_REQUESTED_MESSAGE;
+  const own = changedTestFiles(sessionId);
+  if (own.length === 0) return NOT_REQUESTED_MESSAGE;
+  const files = ([] as unknown[])
+    .concat(args?.files ?? [])
+    .map((f) => normalizePathArg(String(f)));
+  const isOwn = (f: string) =>
+    own.some((o) => o === f || o.endsWith(`/${f}`) || f.endsWith(`/${o}`));
+  return files.length > 0 && files.every(isOwn)
     ? undefined
-    : NOT_REQUESTED_MESSAGE;
+    : `Not run: the user has not asked to run the tests. You may run the test files you changed: run_tests files=${JSON.stringify(own.slice(0, 5))}.`;
 }
-import { taskRefOfToolCall } from "../../util/taskRef";
 
 export const callToolById = createAsyncThunk<
   void,
@@ -148,6 +178,7 @@ export const callToolById = createAsyncThunk<
   const refusal =
     overlap ??
     verificationRefusal(
+      state.session.id,
       state.session.history,
       toolCallState.toolCall.function.name,
       toolCallState.parsedArgs,
@@ -210,60 +241,108 @@ export const callToolById = createAsyncThunk<
           )
         : undefined;
     })();
+  // Known already, only partly known, or failing the same way every time: see taskExecution
+  const ticket = refusal
+    ? undefined
+    : await beforeTool(
+        extra.ideMessenger,
+        state.session.id,
+        getState().session.history,
+        toolCallState,
+      );
+  const notRun =
+    refusal ??
+    (ticket?.decision.action === "refuse"
+      ? ticket.decision.message
+      : undefined);
   const execStart = performance.now();
   perf.stage(traceSession, "toolGuard", execStart - guardStart);
   perf.span(traceSession, "toolGuard", guardStart, execStart);
-  if (refusal) {
-    error = new ContinueError(ContinueErrorReason.Unspecified, refusal);
-    streamResponse = true;
-  } else if (
-    CLIENT_TOOLS_IMPLS.find(
-      (toolName) => toolName === toolCallState.toolCall.function.name,
-    )
-  ) {
-    // Tool is called on client side
-    const {
-      output: clientToolOutput,
-      respondImmediately,
-      error: clientToolError,
-    } = await callClientTool(toolCallState, {
-      dispatch,
-      ideMessenger: extra.ideMessenger,
-      getState,
-    });
-    output = clientToolOutput;
-    error = clientToolError;
-    streamResponse = respondImmediately;
-    perf.stage(traceSession, "apply", performance.now() - execStart);
-  } else {
-    // Tool is called on core side
-    const result = await extra.ideMessenger.request("tools/call", {
-      toolCall: toolCallState.toolCall,
-      task: taskRefOfToolCall(
-        state.session.id,
-        state.session.history,
-        toolCallId,
-      ),
-    });
-    if (result.status === "error") {
-      throw new Error(result.error);
+  try {
+    if (notRun) {
+      error = new ContinueError(ContinueErrorReason.Unspecified, notRun);
+      streamResponse = true;
+    } else if (ticket?.decision.action === "answer") {
+      output = ticket.decision.output;
+      streamResponse = true;
+    } else if (
+      CLIENT_TOOLS_IMPLS.find(
+        (toolName) => toolName === toolCallState.toolCall.function.name,
+      )
+    ) {
+      // Tool is called on client side
+      const {
+        output: clientToolOutput,
+        respondImmediately,
+        error: clientToolError,
+      } = await callClientTool(toolCallState, {
+        dispatch,
+        ideMessenger: extra.ideMessenger,
+        getState,
+      });
+      output = clientToolOutput;
+      error = clientToolError;
+      streamResponse = respondImmediately;
+      perf.stage(traceSession, "apply", performance.now() - execStart);
     } else {
-      if (typeof result.content.durationMs === "number") {
-        perf.stage(traceSession, "toolCore", result.content.durationMs);
+      // Tool is called on core side
+      const narrowed =
+        ticket?.decision.action === "run" ? ticket.decision.args : undefined;
+      const result = await extra.ideMessenger.request("tools/call", {
+        toolCall: narrowed
+          ? {
+              ...toolCallState.toolCall,
+              function: {
+                ...toolCallState.toolCall.function,
+                arguments: JSON.stringify(narrowed),
+              },
+            }
+          : toolCallState.toolCall,
+        ledgerId: ledgerIdOf(state.session.id),
+        // it may use built-in tools: only as far as the user allows them
+        policies:
+          toolCallState.tool?.group === CUSTOM_TOOL_GROUP
+            ? state.ui.toolSettings
+            : undefined,
+        task: taskRefOfToolCall(
+          state.session.id,
+          state.session.history,
+          toolCallId,
+        ),
+      });
+      if (result.status === "error") {
+        throw new Error(result.error);
+      } else {
+        if (typeof result.content.durationMs === "number") {
+          perf.stage(traceSession, "toolCore", result.content.durationMs);
+        }
+        output = result.content.contextItems;
+        mcpUiState = result.content.mcpUiState;
+        error = result.content.errorMessage
+          ? new ContinueError(
+              result.content.errorReason || ContinueErrorReason.Unspecified,
+              result.content.errorMessage,
+            )
+          : undefined;
       }
-      output = result.content.contextItems;
-      mcpUiState = result.content.mcpUiState;
-      error = result.content.errorMessage
-        ? new ContinueError(
-            result.content.errorReason || ContinueErrorReason.Unspecified,
-            result.content.errorMessage,
-          )
-        : undefined;
+      streamResponse = true;
     }
-    streamResponse = true;
+  } catch (e) {
+    ticket?.done(); // nobody may wait for a call that will not finish
+    throw e;
+  }
+  if (ticket && !notRun) {
+    output = afterTool(
+      state.session.id,
+      getState().session.history,
+      toolCallState,
+      ticket,
+      output,
+      error?.message,
+    );
   }
 
-  if (!refusal) {
+  if (!notRun && ticket?.decision.action !== "answer") {
     const execEnd = performance.now();
     const ms = execEnd - execStart;
     perf.stage(traceSession, "tool", ms);
@@ -272,7 +351,7 @@ export const callToolById = createAsyncThunk<
   }
   if (error) perf.count(traceSession, "toolErrors");
 
-  if (error && !refusal) {
+  if (error && !notRun) {
     // A failure of the edit itself (not one of our refusals): remember it, see failedEditGuard.
     await recordFailedEdit(
       extra.ideMessenger.ide,
@@ -292,7 +371,7 @@ export const callToolById = createAsyncThunk<
             icon: "problems",
             name: "Tool Call Error",
             description: "Tool Call Failed",
-            content: `${toolCallState.toolCall.function.name} failed with the message: ${error.message}\n\nPlease try something else or request further instructions.`,
+            content: `${toolCallState.toolCall.function.name} failed with the message: ${boundMessage(state.session.id, error.message)}\n\nPlease try something else or request further instructions.`,
             hidden: false,
           },
         ],

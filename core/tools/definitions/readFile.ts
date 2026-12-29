@@ -16,7 +16,7 @@ export const readFileTool: Tool = {
   function: {
     name: BuiltInToolNames.ReadFile,
     description:
-      'Read a file with line numbers ("N| text"). Large files return a bounded window; continue with startLine. Use file_outline/read_symbol for big files.',
+      'Read a file with line numbers ("N| text"). A file too long to return whole comes as an outline with line ranges; then read the part you need with startLine and endLine.',
     parameters: {
       type: "object",
       required: ["filepath"],

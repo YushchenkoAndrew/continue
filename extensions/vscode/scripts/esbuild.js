@@ -3,6 +3,9 @@ const fs = require("fs");
 const { writeBuildTimestamp } = require("./utils");
 
 const esbuild = require("esbuild");
+const {
+  buildToolSandbox,
+} = require("../../../core/scripts/buildToolSandbox.cjs");
 
 const flags = process.argv.slice(2);
 
@@ -53,6 +56,8 @@ const esbuildConfig = {
 void (async () => {
   // Create .buildTimestamp.js before starting the first build
   writeBuildTimestamp();
+  // The worker custom tools run in is a file of its own, next to extension.js
+  await buildToolSandbox("out");
   // Bundles the extension into one file
   if (flags.includes("--watch")) {
     const ctx = await esbuild.context(esbuildConfig);

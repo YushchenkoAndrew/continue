@@ -1,5 +1,10 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
-import { IDE, LLMFullCompletionOptions, ModelDescription } from "core";
+import {
+  IDE,
+  LLMFullCompletionOptions,
+  ModelDescription,
+  RuleMetadata,
+} from "core";
 import { memoryPaths } from "core/tools/memory/memoryStore";
 import { getRuleId } from "core/llm/rules/getSystemMessageWithRules";
 import { ToCoreProtocol } from "core/protocol";
@@ -15,14 +20,24 @@ import {
   runtimeStepStarted,
   runtimeTurnEnded,
 } from "../../util/agentRuntime";
-import { shouldCompact } from "../../util/autoCompaction";
+import {
+  COMPACTION_THRESHOLD,
+  CONDENSE_TO,
+  shouldCompact,
+} from "../../util/autoCompaction";
 import {
   changedEarlier,
+  condenseHelp,
   endOfTurnProblem,
+  giveUpNote,
   hasEditsToInspect,
   inspectEdits,
   ledgerIdOf,
+  refreshEvidence,
+  requestCompiled,
   resumeContext,
+  taskCompacted,
+  taskModelTime,
   taskNote,
   taskRequestStarted,
   taskTurnEnded,
@@ -58,6 +73,7 @@ import {
 } from "../util/executionGuard";
 
 import { modelSupportsNativeTools } from "core/llm/toolSupport";
+import { isLocalServer } from "core/llm/unloadModel";
 import { applyToolOverrides } from "core/tools/applyToolOverrides";
 import { addSystemMessageToolsToSystemMessage } from "core/tools/systemMessageTools/buildToolsSystemMessage";
 import { interceptSystemToolCalls } from "core/tools/systemMessageTools/interceptSystemToolCalls";
@@ -69,6 +85,7 @@ import {
 } from "../selectors/selectToolCalls";
 import { getBaseSystemMessage } from "../util/getBaseSystemMessage";
 import { autoCompact } from "./autoCompact";
+import { condense, condensedOutputs } from "../util/condense";
 import { selectStubbedToolOutputs } from "../util/supersededReads";
 import { appendTailNote } from "../util/tailNote";
 import { lastUserMessageId, selectCouncilNote } from "./council";
@@ -270,6 +287,8 @@ export const streamNormalInput = createAsyncThunk<
     }
     // Agent Runtime State: a step is starting (also folds the tool results of the last step)
     runtimeStepStarted(state.session.id, state.session.history);
+    // results that do not hold any more must not be shown as current
+    await refreshEvidence(extra.ideMessenger, state.session.id);
     // the edits of the last step as they are in the files now; can wait a moment for a save
     if (hasEditsToInspect(state.session.id)) {
       dispatch(setActive());
@@ -311,6 +330,10 @@ export const streamNormalInput = createAsyncThunk<
       ? new SystemMessageToolCodeblocksFramework()
       : undefined;
 
+    // Nothing new for many calls: the turn ends with an answer from what is known
+    const givingUp = giveUpNote(state.session.id);
+    if (givingUp) activeTools = [];
+
     // Construct completion options
     let completionOptions: LLMFullCompletionOptions = {};
     if (useNativeTools && activeTools.length > 0) {
@@ -348,20 +371,36 @@ export const streamNormalInput = createAsyncThunk<
         : "") +
       (state.session.mode === "agent" ? selectCouncilNote(state) : "");
 
-    const tailNote =
-      (state.session.mode === "agent"
-        ? executionNotes(state.session.history)
-        : "") +
-      // after an interrupted or failed task: what is known about it, once (see runtimeState)
-      (state.session.mode === "agent" && peekRecoveryNote(state.session.id)
-        ? `\n\n${peekRecoveryNote(state.session.id)}`
-        : "") +
-      (outsideNote ? `\n\n${outsideNote}` : "") +
-      (state.session.mode !== "chat" && taskNote(state.session.id)
-        ? `\n\n${taskNote(state.session.id)}`
-        : "") +
-      (loopRetry > 0 ? LOOP_RETRY_NOTE : "") +
-      (executionNote ?? "");
+    const replacedOutputs = () => {
+      const { id, history } = getState().session;
+      return new Map([
+        ...condensedOutputs(id),
+        ...selectStubbedToolOutputs(
+          id,
+          history,
+          selectedChatModel.contextLength ?? 8192,
+        ),
+      ]);
+    };
+    const tailNote = (replaced: ReadonlyMap<string, string>) => {
+      const { id, history } = getState().session;
+      const note =
+        state.session.mode === "chat" ? "" : taskNote(id, history, replaced);
+      return (
+        (state.session.mode === "agent"
+          ? executionNotes(state.session.history)
+          : "") +
+        // after an interrupted or failed task: what is known about it, once (see runtimeState)
+        (state.session.mode === "agent" && peekRecoveryNote(state.session.id)
+          ? `\n\n${peekRecoveryNote(state.session.id)}`
+          : "") +
+        (outsideNote ? `\n\n${outsideNote}` : "") +
+        (note ? `\n\n${note}` : "") +
+        (loopRetry > 0 ? LOOP_RETRY_NOTE : "") +
+        (executionNote ?? "") +
+        (givingUp ?? "")
+      );
+    };
 
     const systemMessage = systemToolsFramework
       ? addSystemMessageToolsToSystemMessage(
@@ -371,47 +410,94 @@ export const streamNormalInput = createAsyncThunk<
         )
       : baseSystemMessage;
 
-    const withoutMessageIds = state.session.history.map((item) => {
-      const { id, ...messageWithoutId } = item.message;
-      return { ...item, message: messageWithoutId };
-    });
-
-    const {
-      messages: constructedMessages,
-      appliedRules,
-      appliedRuleIndex,
-    } = constructMessages(
-      withoutMessageIds,
-      systemMessage,
-      state.config.config.rules,
-      state.ui.ruleSettings,
-      systemToolsFramework,
-      selectStubbedToolOutputs(
-        state.session.id,
-        state.session.history,
-        selectedChatModel.contextLength ?? 8192,
-      ),
-    );
-    const messages = appendTailNote(constructedMessages, tailNote);
-
-    // TODO parallel tool calls will cause issues with this
-    // because there will be multiple tool messages, so which one should have applied rules?
-    dispatch(
-      setAppliedRulesAtIndex({
-        index: appliedRuleIndex,
-        appliedRules: appliedRules,
-      }),
-    );
-
-    dispatch(setActive());
-    dispatch(setInlineErrorMessage(undefined));
+    const localReasoning =
+      selectedChatModel.underlyingProviderName === "openai" &&
+      isLocalServer(selectedChatModel.apiBase);
+    let appliedRules: RuleMetadata[] = [];
+    /** Builds the request from the conversation as it is now and lets core fit it. */
+    const prepare = async () => {
+      const { history } = getState().session;
+      const replaced = replacedOutputs();
+      const built = constructMessages(
+        history.map((item) => {
+          const { id, ...messageWithoutId } = item.message;
+          return { ...item, message: messageWithoutId };
+        }),
+        systemMessage,
+        state.config.config.rules,
+        state.ui.ruleSettings,
+        systemToolsFramework,
+        replaced,
+        localReasoning,
+      );
+      appliedRules = built.appliedRules;
+      // TODO parallel tool calls will cause issues with this
+      // because there will be multiple tool messages, so which one should have applied rules?
+      dispatch(
+        setAppliedRulesAtIndex({
+          index: built.appliedRuleIndex,
+          appliedRules,
+        }),
+      );
+      dispatch(setActive());
+      dispatch(setInlineErrorMessage(undefined));
+      const res = await extra.ideMessenger.request("llm/compileChat", {
+        messages: appendTailNote(built.messages, tailNote(replaced)),
+        options: completionOptions,
+      });
+      if (res.status === "success") {
+        dispatch(setIsPruned(res.content.didPrune));
+        dispatch(setContextPercentage(res.content.contextPercentage));
+      }
+      return { res, replaced };
+    };
+    const contextLength = selectedChatModel.contextLength ?? 8192;
+    /** Shortens old results, all of them at once and well below the limit, not a few per step. */
+    const makeRoom = (wanted: number, needed: number, all = false) => {
+      const { id, history } = getState().session;
+      const n = condense(
+        id,
+        history,
+        { wanted, needed },
+        condenseHelp(id),
+        selectStubbedToolOutputs(id, history, contextLength),
+        all,
+      );
+      taskCompacted(id, "condensed", n);
+      return n > 0;
+    };
 
     perf.stage(traceSession, "prep", performance.now() - prepStart);
     const compileStart = performance.now();
-    const precompiledRes = await extra.ideMessenger.request("llm/compileChat", {
-      messages,
-      options: completionOptions,
-    });
+    let prepared = await prepare();
+    // the results of the last step alone are too long
+    if (
+      prepared.res.status === "error" &&
+      prepared.res.error.includes("Not enough context") &&
+      makeRoom(contextLength / 2, contextLength / 2, true)
+    )
+      prepared = await prepare();
+    // Context nearly full: older results are shortened first, which loses nothing that cannot be
+    // had back; only if that is not enough is the older conversation replaced by a brief.
+    for (
+      let i = 0;
+      i < 3 && loopRetry === 0 && prepared.res.status === "success";
+      i++
+    ) {
+      const { didPrune, contextPercentage, tokens } = prepared.res.content;
+      if (!shouldCompact({ contextPercentage, didPrune })) break;
+      const over = (share: number) =>
+        tokens
+          ? tokens.needed - tokens.available * share
+          : contextLength * (COMPACTION_THRESHOLD - CONDENSE_TO);
+      if (!makeRoom(over(CONDENSE_TO), over(COMPACTION_THRESHOLD))) {
+        if (!unwrapResult(await dispatch(autoCompact()))) break;
+        taskCompacted(state.session.id, "compactions");
+      }
+      if (getState().session.streamAborter.signal.aborted) return;
+      prepared = await prepare();
+    }
+    const precompiledRes = prepared.res;
     perf.stage(traceSession, "compile", performance.now() - compileStart);
     const waitStart = performance.now();
 
@@ -425,24 +511,25 @@ export const streamNormalInput = createAsyncThunk<
       }
     }
 
-    const { compiledChatMessages, didPrune, contextPercentage } =
+    const { compiledChatMessages, didPrune, contextPercentage, tokens } =
       precompiledRes.content;
     perf.count(traceSession, "promptChars", approxChars(compiledChatMessages));
-
-    dispatch(setIsPruned(didPrune));
-    dispatch(setContextPercentage(contextPercentage));
-
-    // Context nearly full: replace older history with a brief instead of
-    // letting the model lose it (or the user starting a fresh, empty chat).
-    if (loopRetry === 0 && shouldCompact({ contextPercentage, didPrune })) {
-      const compacted = unwrapResult(await dispatch(autoCompact()));
-      if (compacted) {
-        unwrapResult(
-          await dispatch(streamNormalInput({ legacySlashCommandData, depth })),
-        );
-        return;
-      }
-    }
+    requestCompiled(
+      state.session.id,
+      compiledChatMessages,
+      prepared.replaced,
+      {
+        trimmed: didPrune,
+        tokens: tokens
+          ? Math.min(
+              tokens.needed,
+              Math.round(contextPercentage * tokens.available),
+            )
+          : 0,
+        share: contextPercentage,
+      },
+      getState().session.history,
+    );
 
     // the recovery note is part of the request that is about to be sent
     consumeRecoveryNote(state.session.id);
@@ -525,6 +612,7 @@ export const streamNormalInput = createAsyncThunk<
       }
       batcher.flush();
       perf.stepEnd(traceSession);
+      taskModelTime(state.session.id, performance.now() - requestSentAt);
       if (firstChunkAt !== undefined) {
         perf.stage(traceSession, "generate", performance.now() - firstChunkAt);
       } else {
@@ -635,6 +723,33 @@ export const streamNormalInput = createAsyncThunk<
       );
     }
 
+    // The turn was to end with an answer, and the model asks for one more tool anyway
+    if (givingUp && originalToolCalls.length > 0) {
+      for (const { toolCallId } of originalToolCalls)
+        dispatch(
+          errorToolCall({
+            toolCallId,
+            output: [
+              {
+                name: "Not run",
+                description: "The turn has ended",
+                content:
+                  "Not run: nothing new came of the last calls, so the turn ended here.",
+                icon: "problems",
+              },
+            ],
+          }),
+        );
+      dispatch(setInactive());
+      runtimeTurnEnded(
+        state1.session.id,
+        getState().session.history,
+        "idle",
+        taskTurnEnded(state1.session.id, "idle"),
+      );
+      return;
+    }
+
     // 2. Pre-process args to catch invalid args before checking policies
     const state2 = getState();
     if (streamAborter.signal.aborted || !state2.session.isStreaming) {
@@ -728,6 +843,7 @@ export const streamNormalInput = createAsyncThunk<
       if (
         state1.session.mode === "agent" &&
         activeTools.length > 0 &&
+        !givingUp &&
         !streamAborter.signal.aborted
       ) {
         const key = nudgeKey(state1.session.id, getState().session.history);

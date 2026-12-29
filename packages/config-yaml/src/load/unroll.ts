@@ -377,6 +377,8 @@ export async function unrollBlocks(
     version: assistant.version,
     requestOptions: assistant.requestOptions,
     council: assistant.council,
+    customTools: assistant.customTools,
+    contextBudget: assistant.contextBudget,
   };
 
   if (injectRequestOptions) {
@@ -398,6 +400,8 @@ export async function unrollBlocks(
     | "env"
     | "requestOptions"
     | "council"
+    | "customTools"
+    | "contextBudget"
   >)[] = ["models", "context", "data", "mcpServers", "prompts", "docs"];
 
   // Process all sections in parallel

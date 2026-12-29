@@ -46,8 +46,12 @@ export async function resolveInputPath(
     };
   }
 
-  // Expand tilde paths (handles ~/ and ~username/)
-  const expandedPath = untildify(trimmedPath);
+  // Expand tilde paths (handles ~/ and ~username/); `./src/a.ts` is `src/a.ts` (ignore rules only
+  // accept the latter and throw otherwise)
+  const expandedPath = untildify(trimmedPath).replace(
+    /^(?:\.\/+)+(?=[^/])/,
+    "",
+  );
 
   // Check if it's an absolute path (including Windows paths)
   const isAbsolute =

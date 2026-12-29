@@ -105,6 +105,7 @@ export function describeToolCall(st: ToolCallState): string {
     case T.ViewDiff:
       return "Reviewing modified files";
     case T.GitStatus:
+    case T.GitBranches:
     case T.GitLog:
     case T.GitShow:
     case T.GitDiff:

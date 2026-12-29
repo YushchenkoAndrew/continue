@@ -14,7 +14,11 @@ import {
 import { ProfileDescription } from "../config/ProfileLifecycleManager";
 import { SharedConfigSchema } from "../config/sharedConfig";
 import { GlobalContextModelSelections } from "../util/GlobalContext";
+import type { CustomToolList, CustomToolSource } from "../tools/custom/types";
+import type { ChangeToInspect, InspectedChange } from "../edit/journal/inspect";
+import type { EvidenceVersion } from "../util/evidence";
 import type { RuntimeState } from "../util/runtimeState";
+import type { TaskLedger, TaskSummary } from "../util/taskLedger";
 
 import {
   BaseSessionMetadata,
@@ -76,6 +80,23 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "history/save": [Session, void];
   "history/saveRuntime": [{ sessionId: string; state: RuntimeState }, void];
   "history/loadRuntime": [{ sessionId: string }, RuntimeState | undefined];
+  /** Unfinished tasks of the open workspace, and what identifies that workspace. */
+  "tasks/list": [
+    undefined,
+    { workspace: string; repos: string[]; tasks: TaskSummary[] },
+  ];
+  "tasks/load": [{ workspace: string; id: string }, TaskLedger | undefined];
+  /** `saved` is false when a newer state of the task is already stored. */
+  "tasks/save": [{ ledger: TaskLedger }, { saved: boolean }];
+  "evidence/version": [{ since?: number } | undefined, EvidenceVersion];
+  /** What accepted edits left in the files: whether it is on disk, and the diff. */
+  "changes/inspect": [
+    {
+      journalTask: string;
+      changes: ChangeToInspect[];
+    },
+    InspectedChange[],
+  ];
   "context/affected": [
     { path: string; symbols: string[] },
     { affected: string[]; importers: number },
@@ -257,6 +278,8 @@ export type ToCoreFromIdeOrWebviewProtocol = {
     { messages: ChatMessage[]; options: LLMFullCompletionOptions },
     CompiledMessagesResult,
   ];
+  /** Whether the template of the chat model takes a user message after a tool result. */
+  "llm/takesNoteAfterResults": [{ reasoning: boolean }, boolean];
   "chatDescriber/describe": [
     {
       text: string;
@@ -295,6 +318,11 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "files/changed": [{ uris?: string[] }, void];
   "files/opened": [{ uris?: string[] }, void];
   "files/created": [{ uris?: string[] }, void];
+  /** Changes the editor's file watcher saw, whoever made them. No `uris`: it started watching. */
+  "files/watched": [
+    { uris?: string[]; /** files came or went */ structure?: boolean },
+    void,
+  ];
   "files/deleted": [{ uris?: string[] }, void];
   "files/closed": [{ uris?: string[] }, void];
   "files/smallEdit": [
@@ -320,7 +348,14 @@ export type ToCoreFromIdeOrWebviewProtocol = {
 
   "auth/getAuthUrl": [{ useOnboarding: boolean }, { url: string }];
   "tools/call": [
-    { toolCall: ToolCall; task?: TaskRef },
+    {
+      toolCall: ToolCall;
+      task?: TaskRef;
+      /** The ledger the call belongs to (see util/taskLedger.ts). */
+      ledgerId?: string;
+      /** The user's tool settings, sent with calls of tools that use other tools. */
+      policies?: Record<string, ToolPolicy>;
+    },
     {
       contextItems: ContextItem[];
       errorMessage?: string;
@@ -329,6 +364,20 @@ export type ToCoreFromIdeOrWebviewProtocol = {
       /** Time the tool took in core (diagnostics only) */
       durationMs?: number;
     },
+  ];
+  /** Ends a custom tool that is still running. */
+  "tools/cancel": [{ toolCallId: string }, void];
+  "customTools/list": [undefined, CustomToolList];
+  /** `permissions` are the ones the user was shown. */
+  "customTools/decide": [
+    { path: string; approve: boolean; permissions: string[] },
+    void,
+  ];
+  "customTools/setEnabled": [{ path: string; enabled: boolean }, void];
+  "customTools/reload": [{ path?: string } | undefined, void];
+  "customTools/create": [
+    { name: string; source: CustomToolSource },
+    { path: string },
   ];
   "tools/evaluatePolicy": [
     {

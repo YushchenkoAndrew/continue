@@ -83,6 +83,11 @@ export function getSessionsFolderPath(): string {
   return sessionsPath;
 }
 
+/** Task ledgers, one folder per workspace (see taskStore.ts). */
+export function getTasksFolderPath(): string {
+  return path.join(getContinueGlobalPath(), "tasks");
+}
+
 export function getIndexFolderPath(): string {
   const indexPath = path.join(getContinueGlobalPath(), "index");
   if (!fs.existsSync(indexPath)) {

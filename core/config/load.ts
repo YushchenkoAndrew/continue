@@ -640,6 +640,7 @@ async function finalToBrowserConfig(
     ui: final.ui,
     experimental: final.experimental,
     council: final.council,
+    contextBudget: final.contextBudget,
     rules: final.rules,
     docs: final.docs,
     tools: final.tools.map(serializeTool),

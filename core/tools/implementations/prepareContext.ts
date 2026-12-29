@@ -360,7 +360,7 @@ export const prepareContextImpl: ToolImpl = async (args, extras) => {
         (n) =>
           `${n.kind} ${n.name} ${n.range.startLine + 1}-${n.range.endLine + 1}`,
       );
-    if (file.index.status === "unsupported")
+    if (file.index.status === "unsupported" || file.index.status === "error")
       symbolRows.push(
         `  ${f}: (symbols unavailable for this file type; use read_file)`,
       );

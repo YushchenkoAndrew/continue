@@ -1,5 +1,6 @@
 import { ChatHistoryItem } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
+import { CONTINUE_LEAD, isImplementationRequest } from "core/util/taskLedger";
 import {
   countChanges,
   countReads,
@@ -17,21 +18,9 @@ import {
  * the extra prompt text is added only when a rule fires, never to every request.
  */
 
-const IMPLEMENT_VERB =
-  /\b(implement|fix|add|update|modify|change|refactor|create|write|build|remove|delete|rename|migrate|replace|set up|integrate|extend|convert|rewrite|apply|patch|make)\b/i;
-// Questions and review requests that ask for an answer, not for a change.
-const ANALYSIS_LEAD =
-  /^\s*(what|why|how\s+(does|do|is|are|can|would|should)|where|which|who|when|explain|describe|summari[sz]e|review|analy[sz]e|list|tell me|show me|is there|are there|does|do you)\b/i;
-export const CONTINUE_LEAD =
-  /^\s*(continue|resume|keep going|go on|finish( it| this)?)\b/i;
-
 const EXPLORE_READS_COMPLEX = 6;
 const EXPLORE_READS_SIMPLE = 10;
 export const MAX_EXECUTION_NUDGES = 2;
-
-export function isImplementationRequest(text: string): boolean {
-  return IMPLEMENT_VERB.test(text) && !ANALYSIS_LEAD.test(text);
-}
 
 /** Long or list-shaped requests are worth an explicit plan; short ones are just done. */
 export function isComplexRequest(text: string): boolean {

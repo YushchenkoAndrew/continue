@@ -2,29 +2,37 @@ import { ContextItem, ToolExtras } from "../..";
 import { throwIfFileIsSecurityConcern } from "../../indexing/ignore";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { resolveInputPath } from "../../util/pathResolver";
+import { shortVersion } from "../../util/textHash";
+import { estimateTokens } from "../../util/tokenEstimate";
 import { getUriPathBasename } from "../../util/uri";
+import { largeFileOutline, toBlockEdges } from "./largeFile";
 import {
+  budgetOf,
   buildContinuationNote,
   formatNumberedLines,
-  readBudgetChars,
+  readTokens,
   splitLines,
-  takeLineWindow,
+  takeLinesWithin,
 } from "./readBudget";
 
 /**
- * Shared implementation for read_file / read_file_range: returns a numbered,
- * budget-bounded window of the file. Never fails because a file is "too large".
+ * Shared implementation for read_file / read_file_range. A file that fits the budget is returned
+ * as it is; of a larger one the outline, from which the model asks for the lines it needs. A range
+ * is returned with its lines numbered, as far as the budget goes, and says where to go on.
  */
 export async function readWindowedFile(
   filepath: string,
   extras: ToolExtras,
-  startLine = 1,
+  startLine?: number,
   endLine?: number,
+  /** The range is a block already, it does not grow. */
+  exact = false,
 ): Promise<ContextItem[]> {
-  if (startLine < 1 || (endLine !== undefined && endLine < startLine)) {
+  const from = startLine ?? 1;
+  if (from < 1 || (endLine !== undefined && endLine < from)) {
     throw new ContinueError(
       ContinueErrorReason.InvalidLineNumber,
-      `Invalid range: startLine=${startLine}${endLine !== undefined ? `, endLine=${endLine}` : ""}. Lines are 1-based and endLine must be >= startLine.`,
+      `Invalid range: startLine=${from}${endLine !== undefined ? `, endLine=${endLine}` : ""}. Lines are 1-based and endLine must be >= startLine.`,
     );
   }
 
@@ -40,19 +48,35 @@ export async function readWindowedFile(
   const content = await extras.ide.readFile(resolved.uri);
   const lines = splitLines(content);
   const total = lines.length;
+  const budget = budgetOf(extras);
+  const bounded = budget.on("results");
+  const file = { ...resolved, content, lines };
 
-  const contextLength = extras.config.selectedModelByRole.chat?.contextLength;
-  const window = takeLineWindow(
+  // `startLine: 1` without an end asks for all of it, too
+  if (bounded && from === 1 && endLine === undefined) {
+    const tokens = estimateTokens(formatNumberedLines(lines, 1));
+    if (tokens > budget.wholeFile) {
+      const outline = await largeFileOutline(extras, file, tokens, budget);
+      if (outline) return [outline];
+    }
+  }
+
+  const asked =
+    bounded && !exact && endLine !== undefined
+      ? await toBlockEdges(extras, file, from, Math.min(endLine, total))
+      : { from, to: endLine };
+  const window = takeLinesWithin(
     lines,
-    startLine,
-    readBudgetChars(contextLength),
-    endLine,
+    asked.from,
+    readTokens(extras),
+    asked.to,
   );
   const note = buildContinuationNote({
     displayPath: resolved.displayPath,
     window,
     totalLines: total,
-    requestedEnd: endLine,
+    requestedEnd: asked.to,
+    version: shortVersion(content),
   });
 
   const body =

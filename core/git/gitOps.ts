@@ -3,12 +3,14 @@ import {
   GitRepo,
   GitUserError,
   LOG_FORMAT,
+  ResolvedRepo,
   lfsFiltersSkipped,
   LogEntry,
   UNTRUSTED_NOTE,
   WorkspaceIde,
   assertSafeDate,
   assertSafeRev,
+  canonicalPath,
   clampInt,
   clean,
   redactKeyLines,
@@ -25,8 +27,9 @@ import {
   runGit,
   safeText,
   short,
-  toFsPath,
 } from "./gitCore";
+import { headOf } from "./head";
+import * as path from "node:path";
 
 /**
  * The operations behind the git_* tools and the @git / @commits providers. Every function
@@ -41,6 +44,8 @@ export const LIMITS = {
   patchLinesPerFile: 300,
   /** files that get a patch in one call */
   patchFiles: 25,
+  /** changes up to this many lines are shown without being asked for */
+  smallPatchLines: 80,
   /** files listed in one call */
   listFiles: 80,
   /** commits per page */
@@ -53,22 +58,59 @@ export const LIMITS = {
 type Args = Record<string, unknown>;
 
 async function open(ide: WorkspaceIde, args: Args) {
-  const repo = await resolveRepo(ide, args.repo);
-  const dirs = (await ide.getWorkspaceDirs())
-    .map(toFsPath)
-    .filter((d): d is string => !!d);
-  return { repo, dirs };
+  const repo = await resolveRepo(ide, args.repo, args.path);
+  return { repo, dirs: repo.dirs };
+}
+
+/** `path` as a filter: nothing when it is missing or names the repository itself. */
+function pathFilter(
+  repo: ResolvedRepo,
+  dirs: string[],
+  input: unknown,
+): string | undefined {
+  if (input === undefined || input === null || input === "") return undefined;
+  if (typeof input === "string") {
+    const p = input.trim();
+    const names = [repo.root, repo.workspaceDir].map((b) =>
+      canonicalPath(path.resolve(b, p)),
+    );
+    if (p === "." || names.includes(repo.root)) return undefined;
+  }
+  return repoRelativePath(repo, dirs, input);
 }
 
 const LFS_NOTE =
   "(note: Git LFS filters are not run for read-only inspection, so files tracked by LFS can be listed as modified)";
 
-function header(repo: GitRepo & { others: string[] }): string {
+function header(repo: ResolvedRepo): string {
+  const why = repo.chosenBy ? ` · chosen by ${repo.chosenBy}` : "";
   const more = repo.others.length
     ? ` · other repositories in the workspace: ${repo.others.join(", ")} (pass repo=<name>)`
     : "";
   const wt = repo.isLinkedWorktree ? " · linked worktree" : "";
-  return `repo: ${repo.name}${wt}${more}\n${UNTRUSTED_NOTE}`;
+  // on every result, so that results of different repositories or commits cannot be mistaken
+  const { commit, branch } = headOf(repo.root);
+  const head = commit
+    ? ` · HEAD ${short(commit)}${branch ? ` (${clean(branch, 100)})` : " (detached)"}`
+    : "";
+  return `repo: ${repo.name} at ${clean(repo.root, 300)}${head}${wt}${why}${more}\n${UNTRUSTED_NOTE}`;
+}
+
+/** A filtered log does not begin with HEAD, which looks like a contradiction to `git_show HEAD`. */
+function notHeadNote(
+  repo: ResolvedRepo,
+  entries: LogEntry[],
+  q: LogQuery,
+): string {
+  const { commit } = headOf(repo.root);
+  if (!commit || !entries.length || q.skip > 0 || entries[0].hash === commit)
+    return "";
+  const listed = entries.some((e) => e.hash === commit);
+  return `(the first commit here is not HEAD: ${
+    listed
+      ? "the list is sorted by date"
+      : "HEAD is not among the commits that match"
+  }; git_show without rev shows HEAD ${short(commit)})\n`;
 }
 
 const optBool = (v: unknown, def: boolean): boolean =>
@@ -121,7 +163,15 @@ export async function gitStatus(
   args: Args,
 ): Promise<string> {
   const { repo } = await open(ide, args);
-  const untracked = optBool(args.untracked, true);
+  return statusReport(repo, optBool(args.untracked, true));
+}
+
+/** The status of `repo`, optionally of one file or folder (`only`, repository-relative). */
+async function statusReport(
+  repo: ResolvedRepo,
+  untracked: boolean,
+  only?: string,
+): Promise<string> {
   const { stdout, truncated } = await runGit(
     [
       "status",
@@ -130,6 +180,7 @@ export async function gitStatus(
       "-z",
       `--untracked-files=${untracked ? "normal" : "no"}`,
       "--ignore-submodules=dirty",
+      ...(only ? ["--", only] : []),
     ],
     { cwd: repo.root, maxBytes: 1_000_000 },
   );
@@ -150,7 +201,7 @@ export async function gitStatus(
   const detached = st.head === "(detached)";
   const lines = [header(repo)];
   lines.push(
-    `branch: ${detached ? "(detached HEAD)" : (st.head ?? "?")}` +
+    `current branch: ${detached ? "(detached HEAD)" : (st.head ?? "?")}` +
       (st.upstream
         ? ` · upstream ${st.upstream} (ahead ${st.ahead ?? 0}, behind ${st.behind ?? 0}; as of the last fetch, nothing was contacted)`
         : detached
@@ -182,6 +233,7 @@ export async function gitStatus(
     !st.unstaged.length &&
     !st.untracked.length &&
     !st.conflicts.length;
+  if (only) lines.push(`(limited to ${clean(only, 200)})`);
   lines.push(
     clean0
       ? "summary: working tree clean"
@@ -280,13 +332,17 @@ export async function gitLog(ide: WorkspaceIde, args: Args): Promise<string> {
   const { repo, dirs } = await open(ide, args);
   const q = logCommon(args);
   if (args.grep) q.grep = safeText(args.grep, "grep", 200);
-  if (args.path) {
-    q.path = repoRelativePath(repo, dirs, args.path);
-    if (isSecretPath(q.path))
-      throw new GitUserError("history of secret-like files is not shown");
-  }
+  q.all = optBool(args.all_branches, false);
+  q.path = pathFilter(repo, dirs, args.path);
+  if (q.path && isSecretPath(q.path))
+    throw new GitUserError("history of secret-like files is not shown");
   const { entries, more } = await queryLog(repo, q);
-  return `${header(repo)}\n${renderCommits(entries, q, more)}`;
+  const which = q.all
+    ? "all branches"
+    : q.ref
+      ? clean(q.ref, 100)
+      : await currentBranch(repo);
+  return `${header(repo)}\ncommits of ${which}${q.path ? ` touching ${clean(q.path, 200)}` : ""}, newest first\n${notHeadNote(repo, entries, q)}${renderCommits(entries, q, more)}`;
 }
 
 export async function gitFileHistory(
@@ -314,17 +370,15 @@ export async function gitSearchCommits(
   if (mode === "code") q.pickaxe = query;
   else q.grep = query;
   q.all = optBool(args.all_branches, false);
-  if (args.path) {
-    q.path = repoRelativePath(repo, dirs, args.path);
-    if (isSecretPath(q.path))
-      throw new GitUserError("history of secret-like files is not shown");
-  }
+  q.path = pathFilter(repo, dirs, args.path);
+  if (q.path && isSecretPath(q.path))
+    throw new GitUserError("history of secret-like files is not shown");
   const { entries, more } = await queryLog(repo, q);
   const what =
     mode === "code"
       ? "commits that added or removed the text"
       : "commits whose message contains";
-  return `${header(repo)}\n${what} "${clean(query, 80)}"${q.all ? " (all local branches)" : ""}\n${renderCommits(entries, q, more)}`;
+  return `${header(repo)}\n${what} "${clean(query, 80)}"${q.all ? " (all branches)" : ""}\n${renderCommits(entries, q, more)}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -464,8 +518,7 @@ async function renderPatches(
 export async function gitShow(ide: WorkspaceIde, args: Args): Promise<string> {
   const { repo, dirs } = await open(ide, args);
   const hash = await resolveCommit(repo, args.rev ?? "HEAD", "rev");
-  const wantPatch = optBool(args.patch, false);
-  const only = args.path ? repoRelativePath(repo, dirs, args.path) : undefined;
+  const only = pathFilter(repo, dirs, args.path);
 
   const meta = await runGit(
     ["show", "-s", "--no-color", `--format=${LOG_FORMAT}`, hash],
@@ -484,6 +537,16 @@ export async function gitShow(ide: WorkspaceIde, args: Args): Promise<string> {
     repo,
     src,
     only ? ["--", only] : [],
+  );
+
+  // a small change is shown at once; asking for it again would cost more than it takes
+  const size = changes.reduce(
+    (n, c) => n + (c.added ?? 0) + (c.deleted ?? 0),
+    0,
+  );
+  const wantPatch = optBool(
+    args.patch,
+    size > 0 && size <= LIMITS.smallPatchLines,
   );
 
   const lines = [header(repo)];
@@ -525,6 +588,15 @@ async function diffHead(
   const staged = optBool(args.staged, false);
   const mergeBase = optBool(args.merge_base, false);
   if (to && !from) throw new GitUserError("`to` needs `from`");
+  if (optBool(args.unstaged, false)) {
+    if (from || staged)
+      throw new GitUserError("`unstaged` cannot be combined with from/staged");
+    return {
+      src: { head: ["diff"] },
+      label:
+        "unstaged changes (working tree vs index; untracked files are in git_status)",
+    };
+  }
   if (from && to) {
     return mergeBase
       ? {
@@ -561,7 +633,7 @@ async function diffHead(
 export async function gitDiff(ide: WorkspaceIde, args: Args): Promise<string> {
   const { repo, dirs } = await open(ide, args);
   const { src, label } = await diffHead(repo, args);
-  const only = args.path ? repoRelativePath(repo, dirs, args.path) : undefined;
+  const only = pathFilter(repo, dirs, args.path);
   const wantPatch = optBool(args.patch, true);
   const { changes, cut } = await collectChanges(
     repo,
@@ -586,10 +658,15 @@ export async function gitChangedFiles(
   args: Args,
 ): Promise<string> {
   const { repo, dirs } = await open(ide, args);
+  if (args.from === undefined || args.from === "") {
+    if (args.to) throw new GitUserError("`to` needs `from`");
+    // staged, unstaged and untracked, as status groups them
+    return statusReport(repo, true, pathFilter(repo, dirs, args.path));
+  }
   const from = assertSafeRev(args.from, "from");
   const to = args.to ? assertSafeRev(args.to, "to") : "HEAD";
   const mergeBase = optBool(args.merge_base, false);
-  const only = args.path ? repoRelativePath(repo, dirs, args.path) : undefined;
+  const only = pathFilter(repo, dirs, args.path);
   const src: ChangeSource = {
     head: ["diff", mergeBase ? `${from}...${to}` : `${from}..${to}`],
   };
@@ -606,6 +683,84 @@ export async function gitChangedFiles(
     ...renderChangeList(changes, cap),
   ];
   if (cut) lines.push("(file list cut: very large range)");
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// branches
+
+async function statusHead(repo: GitRepo) {
+  const { stdout } = await runGit(
+    ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=no"],
+    { cwd: repo.root, maxBytes: 1_000_000 },
+  );
+  return parseStatusV2(stdout);
+}
+
+/** The checked-out branch in words, for results that depend on it. */
+async function currentBranch(repo: GitRepo): Promise<string> {
+  try {
+    const { stdout } = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], {
+      cwd: repo.root,
+      timeoutMs: 5000,
+    });
+    const name = stdout.trim();
+    return name === "HEAD" ? "detached HEAD" : `branch ${clean(name, 150)}`;
+  } catch {
+    return "the current branch"; // no commits yet
+  }
+}
+
+export async function gitBranches(
+  ide: WorkspaceIde,
+  args: Args,
+): Promise<string> {
+  const { repo } = await open(ide, { repo: args.repo });
+  const limit = clampInt(args.limit, 30, 1, LIMITS.maxCommits);
+  const st = await statusHead(repo);
+  const current =
+    st.head === "(detached)"
+      ? `(detached HEAD at ${short(st.oid ?? "")})`
+      : clean(st.head ?? "?", 150) +
+        (st.oid === "(initial)" ? " (no commits yet)" : "");
+  const lines = [header(repo), `current branch: ${current}`];
+
+  const list = async (title: string, ref: string) => {
+    const { stdout } = await runGit(
+      [
+        "for-each-ref",
+        `--count=${limit + 1}`,
+        "--sort=-committerdate",
+        "--format=%(HEAD)%00%(refname:short)%00%(objectname)%00%(committerdate:short)%00%(upstream:short)%00%(upstream:track)%00%(symref)%00%(contents:subject)",
+        ref,
+      ],
+      { cwd: repo.root, maxBytes: 200_000 },
+    );
+    const rows = stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => l.split("\0"))
+      .filter((f) => !f[6]); // origin/HEAD only points at another branch
+    lines.push(
+      `${title} (${rows.length > limit ? `newest ${limit}, more exist` : rows.length}):`,
+    );
+    for (const [head, name, hash, date, up, track, , subject] of rows.slice(
+      0,
+      limit,
+    )) {
+      const tracking = up
+        ? ` [${clean(up, 120)}${track ? ` ${clean(track, 60)}` : ""}]`
+        : "";
+      lines.push(
+        `${head === "*" ? "* " : "  "}${clean(name, 150)} ${short(hash)} ${date}${tracking} | ${clean(subject ?? "", 100)}`,
+      );
+    }
+  };
+  await list("local branches", "refs/heads");
+  await list(
+    "remote branches, as of the last fetch (nothing was contacted)",
+    "refs/remotes",
+  );
   return lines.join("\n");
 }
 

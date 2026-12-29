@@ -4,6 +4,7 @@ import { MCPManagerSingleton } from "../context/mcp/MCPManagerSingleton";
 import { ContinueError, ContinueErrorReason } from "../util/errors";
 import { canParseUrl } from "../util/url";
 import { BuiltInToolNames } from "./builtIn";
+import { CustomToolManager, customToolPath } from "./custom/manager";
 
 import { codebaseToolImpl } from "./implementations/codebaseTool";
 import { createNewFileImpl } from "./implementations/createNewFile";
@@ -46,6 +47,7 @@ import { requestRuleImpl } from "./implementations/requestRule";
 import { runTerminalCommandImpl } from "./implementations/runTerminalCommand";
 import {
   gitBlameImpl,
+  gitBranchesImpl,
   gitChangedFilesImpl,
   gitDiffImpl,
   gitFileHistoryImpl,
@@ -213,6 +215,16 @@ async function callToolFromUri(
         }
       });
       return { contextItems, mcpUiState };
+    case "custom:":
+      return {
+        contextItems: await CustomToolManager.getInstance().run(
+          customToolPath(uri),
+          args,
+          extras,
+          (tool, builtInArgs, builtInExtras) =>
+            callBuiltInTool(tool.function.name, builtInArgs, builtInExtras),
+        ),
+      };
     default:
       throw new Error(`Unsupported protocol: ${parsedUri?.protocol}`);
   }
@@ -302,6 +314,8 @@ export async function callBuiltInTool(
       return await updatePlanImpl(args, extras);
     case BuiltInToolNames.GitStatus:
       return await gitStatusImpl(args, extras);
+    case BuiltInToolNames.GitBranches:
+      return await gitBranchesImpl(args, extras);
     case BuiltInToolNames.GitLog:
       return await gitLogImpl(args, extras);
     case BuiltInToolNames.GitShow:

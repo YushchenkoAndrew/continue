@@ -2,10 +2,7 @@ import { ContextItemWithId, ToolCall } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { PREPARED_CONTEXT_NAME } from "core/util/contextMap";
 import { IIdeMessenger } from "../context/IdeMessenger";
-import {
-  CONTINUE_LEAD,
-  isImplementationRequest,
-} from "../redux/util/executionGuard";
+import { CONTINUE_LEAD, isImplementationRequest } from "core/util/taskLedger";
 
 /**
  * Context preparation at the start of a task: the existing prepare_context tool, run by the

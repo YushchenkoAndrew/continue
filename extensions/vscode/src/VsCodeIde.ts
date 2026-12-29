@@ -592,7 +592,11 @@ class VsCodeIde implements IDE {
     }
   }
 
-  async getSearchResults(query: string, maxResults?: number): Promise<string> {
+  async getSearchResults(
+    query: string,
+    maxResults?: number,
+    lineNumbers?: boolean,
+  ): Promise<string> {
     if (vscode.env.remoteName) {
       throw new Error("Ripgrep not supported, this workspace is remote");
     }
@@ -608,6 +612,10 @@ class VsCodeIde implements IDE {
         "-C",
         "2", // Show 2 lines of context
         "--heading", // Only show filepath once per result
+        // a minified file must not fill the result with one line
+        ...(lineNumbers
+          ? ["-n", "--max-columns", "400", "--max-columns-preview"]
+          : []),
         // Use a single glob with all default ignores
         "--glob",
         defaultIgnoresGlob,

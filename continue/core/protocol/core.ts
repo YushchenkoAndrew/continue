@@ -88,7 +88,7 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "tasks/load": [{ workspace: string; id: string }, TaskLedger | undefined];
   /** `saved` is false when a newer state of the task is already stored. */
   "tasks/save": [{ ledger: TaskLedger }, { saved: boolean }];
-  "evidence/version": [undefined, EvidenceVersion];
+  "evidence/version": [{ since?: number } | undefined, EvidenceVersion];
   /** What accepted edits left in the files: whether it is on disk, and the diff. */
   "changes/inspect": [
     {
@@ -317,7 +317,10 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "files/opened": [{ uris?: string[] }, void];
   "files/created": [{ uris?: string[] }, void];
   /** Changes the editor's file watcher saw, whoever made them. No `uris`: it started watching. */
-  "files/watched": [{ uris?: string[] }, void];
+  "files/watched": [
+    { uris?: string[]; /** files came or went */ structure?: boolean },
+    void,
+  ];
   "files/deleted": [{ uris?: string[] }, void];
   "files/closed": [{ uris?: string[] }, void];
   "files/smallEdit": [

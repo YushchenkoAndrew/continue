@@ -109,6 +109,17 @@ function grepSummary(items: ContextItem[] | undefined): {
   const text = outputText(items);
   if (NO_RESULTS.test(text) && lineCount(text) <= 2)
     return { text: "No matches", sources: [] };
+  // the result says how many there are; what follows can be one page of them
+  const total = /((?:more than )?\d+ match(?:es)? in \d+ files?)\b/.exec(
+    text.split("\n").find((l) => / match(es)? in \d+ file/.test(l)) ?? "",
+  )?.[1];
+  if (total) {
+    const files = text
+      .split("\n")
+      .filter((l) => /^\.\/\S/.test(l))
+      .map((l) => base(l.slice(2).replace(/ \(\d+ matches\)$/, "")));
+    return { text: `Found ${total}`, sources: [...new Set(files)].slice(0, 3) };
+  }
   // Results are "path" lines followed by indented match lines (or one item per file).
   const split = (items ?? []).filter((i) =>
     i.name?.startsWith("Search results in "),
@@ -147,6 +158,10 @@ function readSummary(items: ContextItem[] | undefined): string | undefined {
     const n = Number(m[2]) - Number(m[1]) + 1;
     if (n > 0) return `Read ${plural(n, "line")}`;
   }
+  const long = /: (\d+) lines, about \d+ tokens .*Too long/.exec(
+    first.content ?? "",
+  );
+  if (long) return `Read the outline (${long[1]} lines)`;
   const n = lineCount(first.content ?? "");
   return n ? `Read ${plural(n, "line")}` : undefined;
 }
@@ -380,6 +395,7 @@ export function describeActivity(st: ToolCallState): ToolActivity {
     case T.ViewDiff:
       return make("review", "Reviewing changes");
     case T.GitStatus:
+    case T.GitBranches:
     case T.GitLog:
     case T.GitShow:
     case T.GitDiff:

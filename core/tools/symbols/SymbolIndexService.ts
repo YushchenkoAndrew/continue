@@ -41,11 +41,13 @@ const LSP_FAILURE_TTL_MS = 15 * 1000;
 interface LspRecord {
   index?: SymbolIndex;
   reason?: string;
+  failed?: boolean;
   at: number;
 }
 interface AstRecord {
   index?: SymbolIndex;
   reason?: string;
+  failed?: boolean;
 }
 interface Entry {
   uri: string;
@@ -140,7 +142,12 @@ export class SymbolIndexService {
           languageOf(uri),
           text,
         );
-        if (!outcome.ok) return { reason: outcome.reason, at: Date.now() };
+        if (!outcome.ok)
+          return {
+            reason: outcome.reason,
+            failed: outcome.failed,
+            at: Date.now(),
+          };
         // A provider that answers with nothing for a file that has text is not ready (or does not
         // model this language): that is "no answer", not "the file declares nothing".
         if (outcome.index.roots.length === 0 && text.trim().length > 0) {
@@ -170,7 +177,7 @@ export class SymbolIndexService {
         const outcome = await extractWithTreeSitter(uri, text);
         return outcome.ok
           ? { index: outcome.index }
-          : { reason: outcome.reason };
+          : { reason: outcome.reason, failed: outcome.failed };
       },
     );
     if (fresh.index) entry.ast = fresh;
@@ -202,14 +209,14 @@ export class SymbolIndexService {
             status: lsp.index.status,
             symbols: lsp.index.all.length,
           }
-        : { state: "unavailable", reason: lsp.reason },
+        : { state: "unavailable", reason: lsp.reason, failed: lsp.failed },
       ast: ast.index
         ? {
             state: "used",
             status: ast.index.status,
             symbols: ast.index.all.length,
           }
-        : { state: "unavailable", reason: ast.reason },
+        : { state: "unavailable", reason: ast.reason, failed: ast.failed },
     };
     const index = reconcile(
       uri,

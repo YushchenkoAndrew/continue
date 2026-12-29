@@ -25,7 +25,7 @@ function getPreferredShell(): string {
 
 const PLATFORM_INFO = `Choose terminal commands and scripts optimized for ${os.platform()} and ${os.arch()} and shell ${getPreferredShell()}.`;
 
-const RUN_COMMAND_NOTES = `Stateless shell. Not for reading, searching or editing files: use read_file, grep_search, codebase and the edit tools (such commands are rejected). For builds/tests only when the user asked. Avoid admin privileges. ${PLATFORM_INFO}`;
+const RUN_COMMAND_NOTES = `Stateless shell. Not for reading, searching or editing files: use read_file, grep_search, codebase and the edit tools (such commands are rejected). For builds/tests only when the user asked. Not for Git history or status (log, status, diff, show, blame, branches): the git_* tools do that without cd. Avoid admin privileges. ${PLATFORM_INFO}`;
 
 export const runTerminalCommandTool: Tool = {
   type: "function",
@@ -69,7 +69,7 @@ export const runTerminalCommandTool: Tool = {
     prefix: `To run a terminal command, use the ${BuiltInToolNames.RunTerminalCommand} tool
 ${RUN_COMMAND_NOTES}
 Set waitForCompletion to false only for commands that never exit (servers, watchers), never for tests or builds.
-For example, to see the git log, you could respond with:`,
-    exampleArgs: [["command", "git log"]],
+For example, to build the project, you could respond with:`,
+    exampleArgs: [["command", "npm run build"]],
   },
 };

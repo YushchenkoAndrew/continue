@@ -13,7 +13,7 @@ export const grepSearchTool: Tool = {
   function: {
     name: BuiltInToolNames.GrepSearch,
     description:
-      "Exact-text/regex search (ripgrep) over the repository. Output is truncated; use targeted patterns. For concepts use codebase.",
+      "Exact-text/regex search (ripgrep) over the repository. Returns the number of matches and, page by page, lines with their numbers; use targeted patterns. For concepts use codebase.",
     parameters: {
       type: "object",
       required: ["query"],

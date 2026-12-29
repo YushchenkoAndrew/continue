@@ -308,13 +308,17 @@ export function runtimeTurnEnded(
   sessionId: string,
   history: ChatHistoryItem[],
   reason: "idle" | "approval",
+  /** The task is not finished, whatever this turn achieved (see taskExecution). */
+  workLeft = false,
 ) {
   const rt = foldRuntime(sessionId, history);
   if (!rt.taskId) return;
   const now = Date.now();
   emit(
     rt,
-    reason === "approval" ? setStatus(rt, "waiting", now) : settleTurn(rt, now),
+    reason === "approval"
+      ? setStatus(rt, "waiting", now)
+      : settleTurn(rt, now, workLeft),
   );
 }
 

@@ -82,7 +82,7 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 ## How the loop and context protections work
 
 - **Loop guard.** A repeated tail block in the stream, or reasoning beyond ~20% of the context, aborts generation. The partial output is dropped, the request is retried once with reasoning off and a "take a concrete action" nudge. A second trip shows an error instead of spinning. A third identical consecutive tool call is refused.
-- **Auto-compaction.** At ~70% context use (or after pruning), older steps are summarised into a briefing; the last two assistant steps and the latest user request are kept verbatim. This runs at most once per history length.
+- **Shortening, then compaction.** At ~70% context use (or when something had to be dropped), older tool results are replaced by their id, their summary and the lines that matter for the request, until about half the context is free. No model call, and nothing is lost: `get_task_state evidence="E4"` returns a result in full without running it. Only if that is not enough are older steps summarised into a briefing, together with the task's original request, its state and the lines that matter. If a request still does not fit, old results go first and the user's request last.
 - **Read budget.** `clamp(18% of contextLength, 1200..12000)` tokens per read. It scales with the `contextLength` you set on the model.
 
 ## Planning and questions
@@ -102,6 +102,19 @@ None of this adds an LLM call, and nothing is added to the request when you are 
 - **Implementation Progress panel.** Above the input: `Agent task — Executing`, `done / total`, a progress bar, and a step list (Analyze, Create the plan, your plan steps, Review, Report) with the current step and its live activity highlighted and blocked steps with their note. It appears as soon as the agent uses tools for a larger task, even before a plan exists; small tasks get a one-line summary instead. It is derived from the chat history, so it survives switching conversations and compaction (the plan is also stored in `.continue/memory/task.md`, and a new chat that continues earlier work is pointed at it and resumes at the first unfinished step). It re-renders only when the state changes.
 - **Plan fields are normalised, not rejected.** `update_plan` flattens multi-line or code-fenced text in `objective`, `approach`, `risks`, `files` and step text, and trims long text, so a verbose field can no longer make the whole plan fail. Secrets are still refused.
 - **Activity titles.** While the agent is working, the toolbar shows a short, specific title instead of "Generating": the running tool with its file or query ("Reading user.service.ts", "Searching for 'stages'"), "Writing the response", the current plan step, or "Analyzing the request" while the model is thinking. Titles are derived from tool names and arguments locally; nothing is shown when idle.
+
+## Task state and evidence
+
+The extension, not the model, records what was found, and says so at the end of the requests of a task. Nothing here calls a model.
+
+- **Evidence.** Every result has an id (`E4`) and a version of what it depends on: the file, the files of the workspace, `HEAD`, the branches of its repository. A call whose result is still in the conversation is answered with a reference and the lines that matter; if it was shortened or dropped, the kept result is handed back in full. Neither runs anything. The same goes for the same commit under another name (`HEAD` and its hash) and for a search that a complete earlier one already answers.
+- **What makes a result old** is only what it depends on. A changed file affects its own reads and the searches that found something in it or would now. A commit affects results about `HEAD`, not `git_show <hash>`. The plan, notes and test runs affect nothing. A terminal command can have changed anything, so searches run again after it.
+- **Running a call again** is always possible: when the user says "again" or "refresh", after a failure once the workspace changed, or with `get_task_state evidence="E4" refresh="<why>"`. The reason is recorded.
+- **Findings** are shown with what they rest on: `[from E4]`, `[nothing shows it yet]`, or `[check again, …]` when that result is out of date. A guess stays unconfirmed however often it is repeated, until a reason is given.
+- **Steps** that were done are open again (`needs_verification`) when a test fails or files change after the run.
+- **Going in circles.** After four calls without anything new the model is told what it has and what comes next; after nine the turn ends with an answer from what is known and the task is kept as blocked. Looking further long after there was enough to start (8 lookups for a test, 14 otherwise) needs a named open question.
+- **Git.** Every result names the repository, its root and `HEAD`. With several repositories a task stays with the one it began with instead of following the open file, and results of two repositories or two states of `HEAD` are marked before the model uses them.
+- **Diagnosis.** The task line above the input shows the calls, repeats and findings; **Copy report** gives all of it, with the size of the last requests and which results they contained in full, shortened or not at all. The same is in the webview's developer tools as `__continueTask.report()` and `.requests()`. Ids, counts and paths only, no source text or prompts.
 
 ## Tool configuration notice
 

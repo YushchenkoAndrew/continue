@@ -33,6 +33,13 @@ export interface SymbolRange {
   endColumn: number;
 }
 
+/** What a callback declaration is known by: `callee(label, () => …)`. */
+export interface CallbackInfo {
+  callee: string;
+  /** The text arguments of the call as written, quotes included. */
+  label?: string;
+}
+
 export interface SymbolNode {
   name: string;
   /** Names of the enclosing symbols and this one, joined with "." (e.g. "Service.getStages"). */
@@ -55,6 +62,12 @@ export interface SymbolNode {
   detail?: string;
   /** Declared with `export` (or `pub`/capitalised in languages where that is the rule), when known. */
   exported?: boolean;
+  /** A function passed to a call at statement level (see callbacks.ts). */
+  callback?: CallbackInfo;
+  /** Where the function itself is, when `range` covers more (the call it is passed to). */
+  functionRange?: SymbolRange;
+  /** Other names the same declaration goes by, e.g. `handlers.create` for `create`. */
+  aliases?: string[];
   /** A declaration without a body: overload signature, abstract or interface member. */
   signatureOnly?: boolean;
   parent?: SymbolNode;
@@ -80,7 +93,9 @@ export type SymbolIndexStatus =
   /** Symbols were extracted but some may be missing (syntax errors, unmodelled constructs). */
   | "partial"
   /** No provider can extract symbols for this file. */
-  | "unsupported";
+  | "unsupported"
+  /** A provider exists for this file, but every one that does failed. */
+  | "error";
 
 /** What one provider contributed to an index (or why it did not). */
 export interface ProviderReport {
@@ -88,6 +103,8 @@ export interface ProviderReport {
   status?: SymbolIndexStatus;
   /** Why it was unavailable. */
   reason?: string;
+  /** It models this file type but broke on this file (as opposed to not supporting it). */
+  failed?: boolean;
   /** Declarations it reported. */
   symbols?: number;
 }

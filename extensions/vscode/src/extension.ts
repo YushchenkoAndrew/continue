@@ -5,6 +5,7 @@
 import { setupCa } from "core/util/ca";
 import * as vscode from "vscode";
 
+import { CustomToolManager } from "core/tools/custom/manager";
 import { runShutdown } from "./activation/shutdown";
 
 export { default as buildTimestamp } from "./.buildTimestamp";
@@ -36,5 +37,6 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  CustomToolManager.getInstance().dispose();
   return runShutdown();
 }

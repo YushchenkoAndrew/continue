@@ -41,9 +41,11 @@ import {
   unfinishedTasks,
   workspaceIdentity,
 } from "./util/taskStore";
+import { safeParseToolCallArgs } from "./tools/parseArgs";
 import {
   evidenceVersion,
   setWorkspaceWatched,
+  toolChangedWorkspace,
   workspaceChanged,
 } from "./util/workspaceVersion";
 import { editConfigFile, migrateV1DevDataFiles } from "./util/paths";
@@ -366,7 +368,7 @@ export class Core {
 
     on("tasks/save", (msg) => saveTask(msg.data.ledger));
 
-    on("evidence/version", () => evidenceVersion(this.ide));
+    on("evidence/version", (msg) => evidenceVersion(this.ide, msg.data?.since));
 
     on("changes/inspect", (msg) =>
       inspectChanges(this.ide, getTaskJournal(), msg.data),
@@ -917,7 +919,8 @@ export class Core {
 
     on("files/watched", ({ data }) => {
       setWorkspaceWatched(true);
-      if (data?.uris?.length) workspaceChanged(data.uris);
+      if (data?.uris?.length)
+        workspaceChanged(data.uris, data.structure ?? true);
     });
 
     on("files/created", async ({ data }) => {
@@ -1315,7 +1318,12 @@ export class Core {
     });
 
     // whatever it did, results from before it are not taken for current ones
-    if (!tool.readonly) workspaceChanged();
+    if (!tool.readonly)
+      await toolChangedWorkspace(
+        this.ide,
+        tool.function.name,
+        safeParseToolCallArgs(toolCall),
+      );
 
     // time spent in core, so the GUI can tell tool work from messaging overhead
     return { ...result, durationMs: Date.now() - startedAt };
@@ -1378,7 +1386,7 @@ export class Core {
     uris?: string[];
   }>): Promise<void> {
     if (data?.uris?.length) {
-      workspaceChanged(data.uris);
+      workspaceChanged(data.uris, false);
       const diffCache = GitDiffCache.getInstance(getDiffFn(this.ide));
       diffCache.invalidate();
       walkDirCache.invalidate(); // safe approach for now - TODO - only invalidate on relevant changes

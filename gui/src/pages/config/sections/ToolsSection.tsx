@@ -31,6 +31,7 @@ import { IdeMessengerContext } from "../../../context/IdeMessenger";
 import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
 import { updateConfig } from "../../../redux/slices/configSlice";
 import { ConfigHeader } from "../components/ConfigHeader";
+import { CustomToolsSection } from "../components/CustomToolsSection";
 import { ToolPoliciesGroup } from "../components/ToolPoliciesGroup";
 
 interface MCPServerStatusProps {
@@ -462,7 +463,7 @@ export function ToolsSection() {
 
   const availableToolsMessage =
     mode === "chat"
-      ? "All tools disabled in Chat, switch to Plan or Agent mode to use tools"
+      ? "Only the read-only Git tools are available in Chat, switch to Plan or Agent mode to use the others"
       : mode === "plan"
         ? "Read-only tools available in Plan mode"
         : "";
@@ -471,7 +472,7 @@ export function ToolsSection() {
     <>
       <ConfigHeader
         title="Tools"
-        subtext="Manage MCP servers and tool policies"
+        subtext="Manage your own tools, MCP servers and tool policies"
         className="mb-2"
       />
       {!!availableToolsMessage && (
@@ -489,6 +490,7 @@ export function ToolsSection() {
           allToolsOff={allToolsOff}
           duplicateDetection={duplicateDetection}
         />
+        <CustomToolsSection />
         <ConfigHeader
           className="pr-2"
           title="MCP Servers"

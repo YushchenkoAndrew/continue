@@ -147,6 +147,16 @@ export const getTaskStateTool: Tool = {
       type: "object",
       properties: {
         task: { type: "string", description: "Id of an unfinished task" },
+        evidence: {
+          type: "string",
+          description:
+            "Id of an earlier result (E4): returns it in full, without running anything",
+        },
+        refresh: {
+          type: "string",
+          description:
+            "With evidence: why it has to be collected again. Only then the call is really made again",
+        },
         activity: {
           type: "boolean",
           description: "Include counts of tool calls and repeats",

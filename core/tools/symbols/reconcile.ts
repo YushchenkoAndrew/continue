@@ -1,3 +1,4 @@
+import { sameCallback } from "./callbacks";
 import {
   emptyIndex,
   finalizeTree,
@@ -24,7 +25,10 @@ import {
  *   Siblings are matched by name, top-down: children are only compared inside matched parents. A
  *   candidate pair needs overlapping ranges; if nothing overlaps but the name is unique among the
  *   siblings on both sides, they are still the same declaration and the disagreement is recorded.
- *   Same-named siblings (overloads, accessor pairs, duplicates) are paired in order of proximity.
+ *   A name is not always the identity: callbacks are the same when they are passed to the same call
+ *   with the same text, however it is quoted or shortened, and two callables whose function covers
+ *   exactly the same source are the same whatever each provider calls them (the other name is
+ *   kept as an alias). Same-named siblings (overloads, accessor pairs, duplicates) are paired in order of proximity.
  *
  * Supplementing
  *   A declaration only one provider reported is KEPT, with that provider as its `source`, in its
@@ -95,7 +99,37 @@ interface Stats {
 
 function isStructural(parent?: SymbolNode): boolean {
   if (!parent) return true;
-  return CONTAINER_KINDS.has(parent.kind);
+  return CONTAINER_KINDS.has(parent.kind) || !!parent.callback;
+}
+
+const CALLABLE_KINDS = new Set<SymbolKindName>([
+  "function",
+  "method",
+  "constructor",
+]);
+
+function sameName(a: SymbolNode, b: SymbolNode): boolean {
+  return a.name === b.name || sameCallback(a.callback, b.callback);
+}
+
+/** The function itself is at exactly the same place, so it is one declaration with two names. */
+function sameFunction(a: SymbolNode, b: SymbolNode): boolean {
+  if (!CALLABLE_KINDS.has(a.kind) || !CALLABLE_KINDS.has(b.kind)) return false;
+  const ra = a.functionRange ?? a.range;
+  const rb = b.functionRange ?? b.range;
+  return (
+    ra.startLine === rb.startLine &&
+    ra.startColumn === rb.startColumn &&
+    ra.endLine === rb.endLine &&
+    ra.endColumn === rb.endColumn
+  );
+}
+
+function otherNames(kept: SymbolNode, other: SymbolNode): string[] | undefined {
+  const names = new Set([...(kept.aliases ?? []), ...(other.aliases ?? [])]);
+  if (!sameName(kept, other)) names.add(other.name);
+  names.delete(kept.name);
+  return names.size > 0 ? [...names] : undefined;
 }
 
 function mergeLists(
@@ -111,16 +145,21 @@ function mergeLists(
     list.filter((n) => n.name === name).length;
 
   for (const x of a) {
-    const candidates = b.filter((y) => !used.has(y) && y.name === x.name);
-    let match: SymbolNode | undefined;
+    const candidates = b.filter((y) => !used.has(y) && sameName(x, y));
+    let match: SymbolNode | undefined = b.find(
+      (y) => !used.has(y) && sameFunction(x, y),
+    );
     const overlapping = candidates.filter((y) => overlaps(x.range, y.range));
-    if (overlapping.length > 0) {
+    if (match) {
+      // identified by position
+    } else if (overlapping.length > 0) {
       match = overlapping.sort(
         (p, q) =>
           Math.abs(p.range.startLine - x.range.startLine) -
           Math.abs(q.range.startLine - x.range.startLine),
       )[0];
     } else if (
+      !x.callback &&
       candidates.length === 1 &&
       countIn(a, x.name) === 1 &&
       countIn(b, x.name) === 1
@@ -146,6 +185,9 @@ function mergeLists(
       scopeName: x.scopeName ?? y.scopeName,
       exported: x.exported ?? y.exported,
       signatureOnly: x.signatureOnly ?? y.signatureOnly,
+      callback: x.callback ?? y.callback,
+      functionRange: x.functionRange ?? y.functionRange,
+      aliases: otherNames(x, y),
       children: [],
     };
     if (!sameLines(x.range, y.range)) {
@@ -154,7 +196,10 @@ function mergeLists(
           ? y.range
           : x.range;
       merged.range = wider;
-      if (st.conflicts.length < MAX_NOTES) {
+      // a call and the function passed to it are different extents of one thing, not a conflict
+      const sameThing =
+        !!(x.functionRange ?? y.functionRange) && sameFunction(x, y);
+      if (!sameThing && st.conflicts.length < MAX_NOTES) {
         st.conflicts.push(
           `${x.name}: ${st.authorityName} lines ${lines(x.range)}, ${st.otherName} lines ${lines(y.range)}; using lines ${lines(wider)}`,
         );
@@ -187,7 +232,9 @@ export function reconcile(
   providers: { lsp: ProviderReport; ast: ProviderReport },
 ): SymbolIndex {
   if (!lsp && !ast) {
-    const idx = emptyIndex(uri, language, lineCount, "unsupported", [
+    const failed = providers.lsp.failed || providers.ast.failed;
+    const status = failed ? "error" : "unsupported";
+    const idx = emptyIndex(uri, language, lineCount, status, [
       [
         providers.lsp.reason && `language server: ${providers.lsp.reason}`,
         providers.ast.reason && `syntax tree: ${providers.ast.reason}`,

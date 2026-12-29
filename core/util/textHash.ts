@@ -19,3 +19,9 @@ export function hashText(text: string): string {
 export function withoutBom(text: string): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
+
+/** A few characters that tell one version of a text from another, for people and models. */
+export function shortVersion(text: string): string {
+  const [, a, b] = hashText(withoutBom(text)).split(":");
+  return `${a}${b}`.slice(0, 8);
+}

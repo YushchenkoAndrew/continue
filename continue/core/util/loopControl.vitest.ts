@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { detectLoop, failuresOf, OpTrace } from "./loopControl";
+import { detectLoop, failuresOf, searchTerms, OpTrace } from "./loopControl";
 
 const op = (key: string, more: Partial<OpTrace> = {}): OpTrace => ({
   key,
@@ -59,5 +59,21 @@ describe("failuresOf", () => {
   it("a transient failure may be tried once more", () => {
     const ops = [failed("request timed out"), failed("request timed out")];
     expect(failuresOf(ops, "a")).toBe(1);
+  });
+});
+
+describe("searchTerms", () => {
+  it("is the same for the same words in another order or pattern", () => {
+    const same = [
+      "output answer",
+      "answer output",
+      "answer.*output",
+      "(output|answer)",
+      "\\boutput\\b.*Answer",
+      "outputAnswer",
+    ];
+    expect(new Set(same.map(searchTerms)).size).toBe(1);
+    expect(searchTerms("output")).not.toBe(searchTerms("output answer"));
+    expect(searchTerms("KIND_1")).not.toBe(searchTerms("KIND_2"));
   });
 });

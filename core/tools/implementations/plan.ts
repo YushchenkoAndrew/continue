@@ -2,10 +2,8 @@ import { ToolImpl } from ".";
 import { IDE } from "../..";
 import { formatGrepSearchResults } from "../../util/grepSearch";
 import {
-  Doc,
   MAX_FILE_CHARS,
   memoryPaths,
-  parseDoc,
   renderDoc,
   TASK_SECTIONS,
   validateEntryText,
@@ -21,7 +19,7 @@ import {
   stepToLine,
 } from "../memory/plan";
 import { writeAsAi } from "./aiWrite";
-import { existingText } from "./projectMemory";
+import { openTaskDoc } from "./projectMemory";
 
 const MARKER = "AI-TASK [INCOMPLETE]";
 
@@ -119,9 +117,8 @@ async function findIncompleteMarkers(ide: IDE): Promise<string[]> {
 export const updatePlanImpl: ToolImpl = async (args, extras) => {
   const dir = (await extras.ide.getWorkspaceDirs())[0];
   if (!dir) throw new Error("No workspace folder is open.");
-  const { task } = memoryPaths(dir);
-  const base = await existingText(extras.ide, task);
-  const doc: Doc = parseDoc(base ?? "", TASK_SECTIONS);
+  const { task, previousTask } = memoryPaths(dir);
+  const { base, doc } = await openTaskDoc(extras, task, previousTask);
 
   let steps: PlanStep[] = (doc.plan ?? [])
     .map((e) => lineToStep(e.text))
@@ -184,6 +181,7 @@ export const updatePlanImpl: ToolImpl = async (args, extras) => {
     doc,
     TASK_SECTIONS,
     "Progress of the current task; overwritten as work advances.",
+    extras.ledgerId,
   );
   if (rendered.length > MAX_FILE_CHARS) {
     throw new Error(

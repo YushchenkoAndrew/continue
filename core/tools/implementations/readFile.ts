@@ -13,7 +13,8 @@ export const readFileImpl: ToolImpl = async (args, extras) => {
   return readWindowedFile(
     filepath,
     extras,
-    optionalNumber(args, "startLine") ?? 1,
+    optionalNumber(args, "startLine"),
     optionalNumber(args, "endLine"),
+    args?.exact === true,
   );
 };

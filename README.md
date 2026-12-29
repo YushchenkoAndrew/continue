@@ -25,10 +25,11 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 
 **Read and navigate** (no permission needed)
 
-- `read_file` — windowed, numbered, never "too large".
+- `read_file` — numbered lines; a file that is too long comes as its outline, then by range.
 - `file_outline` — symbols with line ranges. `read_symbol` — one symbol's body.
 - `codebase` — semantic search over the index, output bounded by the read budget.
-- `file_glob_search`, `grep_search`, `ls`, `view_diff`, `read_currently_open_file`.
+- `grep_search` — matches with line numbers, counted, in pages.
+- `file_glob_search`, `ls`, `view_diff`, `read_currently_open_file`.
 
 **Language intelligence** (VS Code providers; needs the language extension for your language)
 
@@ -82,8 +83,39 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 ## How the loop and context protections work
 
 - **Loop guard.** A repeated tail block in the stream, or reasoning beyond ~20% of the context, aborts generation. The partial output is dropped, the request is retried once with reasoning off and a "take a concrete action" nudge. A second trip shows an error instead of spinning. A third identical consecutive tool call is refused.
-- **Auto-compaction.** At ~70% context use (or after pruning), older steps are summarised into a briefing; the last two assistant steps and the latest user request are kept verbatim. This runs at most once per history length.
-- **Read budget.** `clamp(18% of contextLength, 1200..12000)` tokens per read. It scales with the `contextLength` you set on the model.
+- **Context budget.** Nothing enters a request unchecked, and what leaves it can be had back. See the next section.
+
+## Context budget
+
+How the context is divided up follows from the model's `contextLength`. Every value can be set in `config.yaml`; what you leave out keeps its default. The defaults for 32K and 64K (in between in proportion, below 32K the same shares):
+
+```yaml
+contextBudget:
+  result: 3000 # tokens of one tool result                       (64K: 6000)
+  wholeFile: 3000 # files up to this size are returned as they are  (64K: 6000)
+  rangeLines: 150 # advice for one range; `result` is the limit     (64K: 300)
+  state: 1000 # the task state at the end of a request, hard limit (64K: 1500)
+  reserve: 5000 # kept free for thinking and the answer             (64K: 8000)
+  recentRounds: 4 # latest rounds of calls that stay as they are      (64K: 6)
+  mask: 0.55 # share of the context from which old results go out  (64K: 0.6)
+  minReclaim: 3277 # tokens that has to free, or it is not done (a tenth of the context)
+  compact: 0.7 # from here the older conversation is replaced      (64K: 0.75)
+  handoff: 0.8 # from here only the last round is kept             (64K: 0.85)
+  watchdog: 6 # calls without anything new until a summing-up is asked for
+  statePlace: auto # auto, tail (in the last result), message (after it), top
+  off: [] # results, repeats, state, masking, compaction, watchdog, reviews
+```
+
+- **Results.** Whatever a tool returns, also one of yours or of an MCP server, passes through one place (`core/util/resultView.ts`). What fits is left alone. A search comes as a page: the number of matches, the files that matter for the task first, path, line and excerpt; asking again gives the next page. A diff keeps the commit, all files and the patches of the relevant ones. The output of a command keeps what was run, the first error with what follows it, the outcome and the end. A partial result says so and how to get the rest: `get_task_state evidence="E4" part=2`, or `find="text"`. The complete result stays in memory, so nothing runs again for that; after a restart it has to.
+- **Files.** `read_file` returns a file that is too long as an outline with exact line ranges: declarations from the language server and the syntax tree, groups of tests by their titles, headings of Markdown. Where neither knows the language, it is read from the text by patterns and marked `PARTIAL`; where an outline leads nowhere (one object over 400 lines), the first lines are returned. A range that would cut a function grows to its edges. Every read names the version of the file.
+- **File reviews.** Of every file that was read the task keeps which version, what is in it, which lines were read under which id and what was concluded (`FR3`; `get_task_state review="FR3"`). No model is asked and no source text is kept. When the text has left the conversation, the review is in the state; when the file changes, it is marked stale.
+- **Masking.** Old results are replaced by a stub that names the call, the file, its version, the result and the review, with the lines that matter for the task. This is done for many at once, not a few with every step. The latest rounds, the last failure and results that could not be had back stay. The reasoning that led to those calls is shortened as well.
+- **Compaction.** If that is not enough, the older conversation is replaced by a record that the extension puts together: your words as they were, what was collected with its ids, what the model wrote. No model summarises a task. The record is checked first (the request, the criteria, changed files and the next step have to be there, the ids have to lead somewhere); if it does not hold up, the conversation stays as it is. Conversations without a task, and `/compact`, still use a summary by the model.
+- **State.** The end of every request says what the task is, when it is done, the current step, what was changed and verified, findings, dead ends, and what comes next. It has a hard limit; what does not fit is archived and can be searched (`get_task_state facts="words"`). It is at the end because it changes with every step: at the top the server would process the whole conversation again every time. Usually it is part of the last tool result. For models that can only go back to a checkpoint (Qwen3.5, Qwen4: they have a recurrent part) that is too late: llama.cpp makes its checkpoints where a user message begins and `ubatch-size` tokens before the end, so with a longer state every request goes back to your last message and the wait grows with every step. When the server's counts show that, and its template takes a user message after a tool result without dropping the reasoning (asked once with `/apply-template`, nothing is generated), the state is sent as a message of its own. The report then says `state in its own message`. `statePlace: tail` or `message` decides it by hand.
+- **Counting.** Sizes are estimates fitted to the vocabulary of Qwen3.5, corrected by what the server reports (`usage` in its answers). The report shows both, and how much of the prompt the server took from its cache.
+- **Going nowhere.** After six calls without anything new the next request asks the model to write down what is known, what is open, the one question and the action, with the parts the extension knows filled in. If the conversation fills up twice within six requests without progress, it goes on from the record alone; a third time the turn ends with what is known and the task is kept.
+
+To compare settings, see [Comparing context budgets](#comparing-context-budgets).
 
 ## Planning and questions
 
@@ -102,6 +134,19 @@ None of this adds an LLM call, and nothing is added to the request when you are 
 - **Implementation Progress panel.** Above the input: `Agent task — Executing`, `done / total`, a progress bar, and a step list (Analyze, Create the plan, your plan steps, Review, Report) with the current step and its live activity highlighted and blocked steps with their note. It appears as soon as the agent uses tools for a larger task, even before a plan exists; small tasks get a one-line summary instead. It is derived from the chat history, so it survives switching conversations and compaction (the plan is also stored in `.continue/memory/task.md`, and a new chat that continues earlier work is pointed at it and resumes at the first unfinished step). It re-renders only when the state changes.
 - **Plan fields are normalised, not rejected.** `update_plan` flattens multi-line or code-fenced text in `objective`, `approach`, `risks`, `files` and step text, and trims long text, so a verbose field can no longer make the whole plan fail. Secrets are still refused.
 - **Activity titles.** While the agent is working, the toolbar shows a short, specific title instead of "Generating": the running tool with its file or query ("Reading user.service.ts", "Searching for 'stages'"), "Writing the response", the current plan step, or "Analyzing the request" while the model is thinking. Titles are derived from tool names and arguments locally; nothing is shown when idle.
+
+## Task state and evidence
+
+The extension, not the model, records what was found, and says so at the end of the requests of a task. Nothing here calls a model.
+
+- **Evidence.** Every result has an id (`E4`) and a version of what it depends on: the file, the files of the workspace, `HEAD`, the branches of its repository. A call whose result is still in the conversation is answered with a reference and the lines that matter; if only a part of it was shown, with the next part; if it was taken out, the kept result is handed back within the budget. None of this runs anything, and it is never said that something is "above" that is not in the request. The same goes for the same commit under another name (`HEAD` and its hash) and for a search that a complete earlier one already answers.
+- **What makes a result old** is only what it depends on. A changed file affects its own reads and the searches that found something in it or would now. A commit affects results about `HEAD`, not `git_show <hash>`. The plan, notes and test runs affect nothing. A terminal command can have changed anything, so searches run again after it.
+- **Running a call again** is always possible: when the user says "again" or "refresh", after a failure once the workspace changed, or with `get_task_state evidence="E4" refresh="<why>"`. The reason is recorded.
+- **Findings** are shown with what they rest on: `[from E4]`, `[nothing shows it yet]`, or `[check again, …]` when that result is out of date. A guess stays unconfirmed however often it is repeated, until a reason is given.
+- **Steps** that were done are open again (`needs_verification`) when a test fails or files change after the run.
+- **Going in circles.** After four calls without anything new the model is told what it has and what comes next, after six it is asked to sum up; after nine the turn ends with an answer from what is known and the task is kept as blocked. Looking further long after there was enough to start (8 lookups for a test, 14 otherwise) needs a named open question.
+- **Git.** Every result names the repository, its root and `HEAD`. With several repositories a task stays with the one it began with instead of following the open file, and results of two repositories or two states of `HEAD` are marked before the model uses them.
+- **Diagnosis.** The task line above the input shows the calls, repeats and findings; **Copy report** gives all of it, with the size of the last requests and which results they contained in full, shortened or not at all. The same is in the webview's developer tools as `__continueTask.report()` and `.requests()`. Ids, counts and paths only, no source text or prompts.
 
 ## Tool configuration notice
 
@@ -127,6 +172,12 @@ While the agent works, the chat shows what it is doing as one continuous timelin
 - **Grouping:** several calls in one turn are grouped under `Performed N actions · 2 searches · 3 reads · 1 edit` and can be collapsed. Edits, the terminal and the plan keep their existing diff, terminal and checklist views inside the timeline.
 - **Elapsed time** is measured in the chat from the moment a call is seen running until it is seen finished. Calls that were already finished when a session is reopened show no time.
 - **Implementation Progress stays the task-level view** (planned steps, executing / waiting / paused / failed / blocked, derived from real tool events); the timeline is the step-by-step record of what ran. Neither reads progress from model-written text.
+
+## Custom tools
+
+Your own tools for the agent: one JavaScript file each, in `.continue/tools` of a workspace or `~/.continue/tools` for all of them. A file is found when it is saved, runs in a sandbox after you approved what it asks for, and reaches the model like a built-in tool. **Continue: Create Custom Tool** writes a starter file; Settings → Tools lists what was found and what went wrong. API, permissions and five complete examples: [`core/tools/custom/README.md`](core/tools/custom/README.md).
+
+After pulling this change run `npm install` in `core` (two new packages with the sandbox engine) and rebuild `packages/config-yaml`, which gained the optional `customTools` block.
 
 ## Council (opt-in)
 
@@ -155,7 +206,7 @@ council:
 
 `model` is the title of a model with the chat role. Run is sequential (one request at a time, which suits a single llama.cpp slot); the shared context comes first and is identical for every agent so the server can reuse its prompt cache. `parallel`/`hybrid` modes, a revision round (`maxRounds`) and reputation are not implemented yet and are ignored.
 
-After pulling this change rebuild `packages/config-yaml` (`npm run build` there) before building core and the GUI, because the schema gained the `council` block.
+`npm run build` in `gui` builds `packages/config-yaml` first, because the types of the config come from there. Before checking or building `core` alone, run `npm run build` in that package yourself.
 
 ## Edit safety
 
@@ -264,6 +315,23 @@ While an answer is streaming, only the part of it that can still change is re-pa
 - **Tests:** `markdownSegmenter.test.ts` (including a randomized character-by-character comparison against one-shot segmentation) and `streaming.test.tsx` (randomized chunking against a single-pass render: identical DOM; stop in the middle of a block; messages replaced; fallbacks; a bound on the amount of text parsed).
 - **Measuring it:** `gui/bench` is a harness that mounts the real chat component on the real store, reducer and chunk batcher in a real Chromium (Playwright) and streams recorded responses at 10 to 80 tokens per second. See `BENCHMARK.md` ("Rendering benchmark"). The numbers it produces are for Chromium in a sandbox, not for VS Code's Electron; run it on your own machine for numbers that apply to you.
 
+### Comparing context budgets
+
+Two long tasks on made-up projects, with a stand-in for the model that only knows what is in the request, show what a setting costs. `off` takes a stage out:
+
+```bash
+cd gui
+BENCH=/tmp/bench.jsonl BODIES=/tmp/bodies REPEAT=1 \
+VARIANTS='{"default":{},"no masking":{"off":["masking","compaction"]},"smaller":{"result":2000}}' \
+  npx vitest run src/redux/thunks/contextBudget.bench.test.ts
+# what your own server takes from its cache for the same requests
+node src/util/test/replayBodies.mjs http://localhost:11434 qwen4:35b-a3b /tmp/bodies/*.json
+# the same tasks with your own model (the Qwen4 entry of config.yaml); BUDGET='{"off":[…]}' to compare
+LIVE=1 npx vitest run src/redux/thunks/taskReplay.live.test.ts -t "long files"
+```
+
+`LIVE_MODEL="Qwen4 35B A3B Think"` chooses an entry by its name or model id; the first line of the output says which one was used and what the server calls it.
+
 ### Comparing two runs
 
 1. Same model, same server flags, same repository state, same prompt. For a cold run restart the llama.cpp server (empty prompt cache) and reload the window; for a warm run repeat the identical request without restarting.
@@ -339,7 +407,9 @@ Copy `config.yaml.example` to `~/.continue/config.yaml`. Notes:
 - Import resolution covers TS/JS, Python, Go, Rust, Ruby, Java/Kotlin/Scala, C-family, PHP and Dart; bare specifiers are tried relative to the workspace root and `src/` only; `tsconfig` `paths` aliases are not parsed, so those imports are treated as external.
 - Rename and multi-file patches are reviewed per file; rejecting one aborts the remaining files.
 - `web_search` scrapes DuckDuckGo's HTML endpoint and can rate-limit or change format.
-- Compaction uses the same local model, so a summary costs one extra generation.
+- Compacting a conversation without a task uses the same local model, so that summary costs one extra generation.
+- Complete results are kept in memory only: after a restart a stub or an id leads to running the call again. What a task knows about files and findings is on disk.
+- In JetBrains searches come without line numbers.
 - The structural autocomplete context is indentation-based; it is least precise for files that mix tabs and spaces or put declarations on continuation lines.
 - `ask_user` only works in the chat UI (not in the CLI).
 - The JetBrains plugin and CLI were not changed.

@@ -208,6 +208,8 @@ export async function configYamlToContinueConfig(options: {
     ),
   }));
   continueConfig.council = config.council;
+  continueConfig.customTools = config.customTools;
+  continueConfig.contextBudget = config.contextBudget;
   continueConfig.docs = config.docs?.map((doc) => ({
     title: doc.name,
     startUrl: doc.startUrl,

@@ -80,7 +80,11 @@ export const readSymbolTool: Tool = {
           type: "string",
           description: "Path relative to workspace root",
         },
-        symbol: { type: "string", description: "Symbol name, or Class.method" },
+        symbol: {
+          type: "string",
+          description:
+            "Name, Class.method, or the title of a test/callback block",
+        },
         index: {
           type: "number",
           description: "Pick the Nth match when several",

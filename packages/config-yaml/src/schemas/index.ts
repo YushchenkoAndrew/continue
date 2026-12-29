@@ -162,6 +162,44 @@ export const councilSchema = z.object({
     .optional(),
 });
 
+/** Tools the user writes in JavaScript; see core/tools/custom/README.md */
+export const customToolsSchema = z.object({
+  /** More places to look in, next to ~/.continue/tools and .continue/tools of the workspace. */
+  directories: z.array(z.string()).optional(),
+});
+
+/** How the context window is divided up; see core/util/contextBudget.ts */
+export const contextBudgetSchema = z.object({
+  /** Tokens */
+  result: z.number().int().positive().optional(),
+  wholeFile: z.number().int().positive().optional(),
+  rangeLines: z.number().int().positive().optional(),
+  state: z.number().int().positive().optional(),
+  reserve: z.number().int().positive().optional(),
+  recentRounds: z.number().int().positive().optional(),
+  /** Share of the room for input, 0 to 1 */
+  mask: z.number().min(0).max(1).optional(),
+  compact: z.number().min(0).max(1).optional(),
+  handoff: z.number().min(0).max(1).optional(),
+  minReclaim: z.number().int().min(0).optional(),
+  /** Calls without progress */
+  watchdog: z.number().int().positive().optional(),
+  statePlace: z.enum(["auto", "tail", "message", "top"]).optional(),
+  off: z
+    .array(
+      z.enum([
+        "results",
+        "repeats",
+        "state",
+        "masking",
+        "compaction",
+        "watchdog",
+        "reviews",
+      ]),
+    )
+    .optional(),
+});
+
 export type CouncilYaml = z.infer<typeof councilSchema>;
 export type CouncilAgentYaml = z.infer<typeof councilAgentSchema>;
 
@@ -219,6 +257,8 @@ export const configYamlSchema = baseConfigYamlSchema.extend({
   prompts: z.array(blockOrSchema(promptSchema)).optional(),
   docs: z.array(blockOrSchema(docSchema)).optional(),
   council: councilSchema.optional(),
+  customTools: customToolsSchema.optional(),
+  contextBudget: contextBudgetSchema.optional(),
 });
 
 export type ConfigYaml = z.infer<typeof configYamlSchema>;
@@ -232,6 +272,8 @@ export const assistantUnrolledSchema = baseConfigYamlSchema.extend({
   prompts: z.array(promptSchema.nullable()).optional(),
   docs: z.array(docSchema.nullable()).optional(),
   council: councilSchema.optional(),
+  customTools: customToolsSchema.optional(),
+  contextBudget: contextBudgetSchema.optional(),
 });
 
 export type AssistantUnrolled = z.infer<typeof assistantUnrolledSchema>;
@@ -245,6 +287,8 @@ export const assistantUnrolledSchemaNonNullable = baseConfigYamlSchema.extend({
   prompts: z.array(promptSchema).optional(),
   docs: z.array(docSchema).optional(),
   council: councilSchema.optional(),
+  customTools: customToolsSchema.optional(),
+  contextBudget: contextBudgetSchema.optional(),
 });
 
 export type AssistantUnrolledNonNullable = z.infer<

@@ -48,6 +48,7 @@ for (let i = 2; i < process.argv.length; i++) {
 // Bundles the extension into one file
 async function buildWithEsbuild() {
   console.log("[info] Building with esbuild...");
+  await require("../core/scripts/buildToolSandbox.cjs").buildToolSandbox("out");
   await esbuild.build({
     entryPoints: ["src/index.ts"],
     bundle: true,
@@ -228,6 +229,7 @@ async function buildWithEsbuild() {
   pathsToVerify.push("out/llamaTokenizerWorkerPool.mjs");
   pathsToVerify.push("out/tiktokenWorkerPool.mjs");
   pathsToVerify.push("out/xhr-sync-worker.js");
+  pathsToVerify.push("out/customToolSandbox.js");
   pathsToVerify.push("out/tree-sitter.wasm");
 
   validateFilesPresent(pathsToVerify);

@@ -524,6 +524,62 @@ const getCommandsMap: (
         false,
       );
     },
+    "continue.createCustomTool": async () => {
+      const name = await vscode.window.showInputBox({
+        title: "Create a custom tool (1/2)",
+        prompt: "Name of the tool, as the model will see it",
+        placeHolder: "count_project_files",
+        validateInput: (v) =>
+          /^[a-zA-Z][\w-]{0,63}$/.test(v)
+            ? undefined
+            : "A letter first, then letters, digits, _ or -",
+      });
+      if (!name) return;
+      const place = await vscode.window.showQuickPick(
+        [
+          {
+            label: "This workspace",
+            description: ".continue/tools",
+            source: "workspace" as const,
+          },
+          {
+            label: "All workspaces",
+            description: "~/.continue/tools",
+            source: "user" as const,
+          },
+        ],
+        { title: "Create a custom tool (2/2)" },
+      );
+      if (!place) return;
+      try {
+        // written, loaded and opened by core; the chat then asks for the approval
+        await core.invoke("customTools/create", {
+          name,
+          source: place.source,
+        });
+        void vscode.commands.executeCommand("continue.continueGUIView.focus");
+      } catch (e) {
+        void vscode.window.showErrorMessage(
+          `The tool was not created: ${e instanceof Error ? e.message : e}`,
+        );
+      }
+    },
+    "continue.reloadCustomTools": async () => {
+      await core.invoke("customTools/reload", undefined);
+      const { tools } = await core.invoke("customTools/list", undefined);
+      const broken = tools.filter(
+        (t) => t.status === "invalid" || t.status === "conflict",
+      );
+      const ready = tools.filter((t) => t.status === "ready").length;
+      if (broken.length > 0)
+        void vscode.window.showWarningMessage(
+          `Custom tools: ${ready} ready. ${broken.map((t) => `${t.name}: ${t.problem}`).join(" ")}`,
+        );
+      else
+        void vscode.window.showInformationMessage(
+          `Custom tools: ${ready} of ${tools.length} ready.`,
+        );
+    },
     "continue.showEditHistory": () =>
       getEditEngine(ide, extensionContext).showHistory(),
     "continue.repeatLastEdit": () =>

@@ -7,13 +7,13 @@
  *   LIVE_CONFIG=<file>      another config than ~/.continue/config.yaml
  *   LLAMA_URL=<url>         another server than the config's
  */
-import { llmFromProviderAndOptions } from "core/llm/llms";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parse } from "yaml";
 
 import type { ModelStream } from "./replayHarness";
+import { makeLlm } from "./wireModel";
 
 export const live = !!process.env.LIVE || !!process.env.LIVE_MODEL;
 const wanted = process.env.LIVE_MODEL;
@@ -36,6 +36,8 @@ interface Entry {
 
 export interface LiveModel {
   label: string;
+  /** As configured: decides when old results are shortened. */
+  contextLength?: number;
   stream: ModelStream;
 }
 
@@ -71,31 +73,25 @@ export async function liveModel(): Promise<LiveModel> {
 
   const { contextLength, ...completionOptions } =
     entry.defaultCompletionOptions ?? {};
-  // the OpenAI client looks for a browser when it is made, and the GUI tests have one
-  const browser = globalThis.window;
-  let llm: ReturnType<typeof llmFromProviderAndOptions>;
-  try {
-    (globalThis as any).window = undefined;
-    llm = llmFromProviderAndOptions(entry.provider, {
-      title: entry.name,
-      model: entry.model,
-      apiBase,
-      apiKey: entry.apiKey,
-      contextLength,
-      requestOptions: entry.requestOptions,
-      capabilities: { tools: true },
-      completionOptions: { ...completionOptions, model: entry.model } as any,
-    });
-  } finally {
-    globalThis.window = browser;
-  }
+  const llm = makeLlm(entry.provider, {
+    title: entry.name,
+    model: entry.model,
+    apiBase,
+    apiKey: entry.apiKey,
+    contextLength,
+    requestOptions: entry.requestOptions,
+    capabilities: { tools: true },
+    completionOptions: { ...completionOptions, model: entry.model } as any,
+  });
   return {
     label: `${entry.name} (${entry.model}${served})`,
+    contextLength,
     stream: async function* (messages, options) {
       for await (const chunk of llm.streamChat(
         messages,
         new AbortController().signal,
         options,
+        { precompiled: true }, // fitted already, as in the extension
       ))
         yield [chunk];
     },

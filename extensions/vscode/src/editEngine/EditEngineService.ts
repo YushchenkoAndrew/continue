@@ -67,6 +67,7 @@ import {
   VsCodeDocumentPort,
   VsCodeWorkspacePort,
   hasPendingReview,
+  withoutUnsavedChanges,
 } from "./vscodePort";
 
 const CONTAINER_OR_CALLABLE = new Set([
@@ -821,22 +822,30 @@ export class EditEngineService implements vscode.Disposable {
     const change = currentChange(title);
     const wholeFile = operations.some((o) => o.type !== "modify");
     const ask = opts.confirm ?? (setting("preview", true) || wholeFile);
-    const result = await applyTransaction(
-      new VsCodeWorkspacePort(),
-      operations,
-      {
-        history: this.history,
-        description: title,
-        confirm: ask
-          ? (files) =>
-              confirmFiles(
-                this.previews,
-                title,
-                files.map((f) => ({ ...f, uri: vscode.Uri.parse(f.uri) })),
-              )
-          : undefined,
-      },
-    );
+    const port = new VsCodeWorkspacePort();
+    // what the agent changed is saved, as a single accepted edit is: tests and commands read the
+    // disk. Files with unsaved changes of the user's stay unsaved.
+    const saveable = () =>
+      change.toolCallId ? withoutUnsavedChanges(operations) : [];
+    let toSave = saveable();
+    const save = async () => {
+      for (const uri of toSave) await port.save(uri);
+    };
+    const result = await applyTransaction(port, operations, {
+      history: this.history,
+      description: title,
+      confirm: ask
+        ? async (files) => {
+            const answer = await confirmFiles(
+              this.previews,
+              title,
+              files.map((f) => ({ ...f, uri: vscode.Uri.parse(f.uri) })),
+            );
+            toSave = saveable(); // the user may have typed while the preview was open
+            return answer;
+          }
+        : undefined,
+    });
     this.reportTransaction(result, title);
     let records: OperationRecord[] = [];
     try {
@@ -872,6 +881,7 @@ export class EditEngineService implements vscode.Disposable {
         );
         await document.save();
       }
+      await save();
       void this.followUp(
         result.files
           .filter((f) => f.type === "create" || f.type === "modify")
@@ -899,6 +909,7 @@ export class EditEngineService implements vscode.Disposable {
               );
             }
           });
+          void save(); // formatting and sorted imports, too
         },
       );
     }

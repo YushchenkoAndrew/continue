@@ -271,6 +271,16 @@
         "category": "Continue"
       },
       {
+        "command": "continue.createCustomTool",
+        "title": "Create Custom Tool",
+        "category": "Continue"
+      },
+      {
+        "command": "continue.reloadCustomTools",
+        "title": "Reload Custom Tools",
+        "category": "Continue"
+      },
+      {
         "command": "continue.showTaskHistory",
         "title": "Continue: Task History",
         "category": "Continue"

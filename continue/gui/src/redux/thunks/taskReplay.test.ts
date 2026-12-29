@@ -72,7 +72,7 @@ describe("the reported trace", () => {
       { filepath: SERVICE },
     ]);
     expect(one.outputs()[1]).toContain("You already asked for this: 1 commits");
-    expect(one.outputs()[4]).toContain("Already known and unchanged");
+    expect(one.outputs()[4]).toContain("collected already");
     expect(one.outputs()[7]).not.toContain("INCONCLUSIVE");
     expect(one.outputs()[7]).toContain("already returned above, unchanged");
     expect(one.outputs()[9]).toContain(
@@ -634,7 +634,7 @@ describe("a task taken up after a restart", () => {
     expect(first).toContain("details() wraps the id with String()");
     // the two reads are the ones made for the resumption; the model's own ran nothing
     expect(count("read_file")).toBe(2);
-    expect(two.outputs()[0]).toContain("Already known and unchanged");
+    expect(two.outputs()[0]).toContain("collected already");
     expect(two.ledger().id).toBe(one.ledger()?.id ?? two.ledger().id);
     // it stays part of that one message and is not stored with the task
     const { workspace, id } = two.ledger();

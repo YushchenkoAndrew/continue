@@ -119,7 +119,7 @@ export async function resolvePositionWith(
         const why =
           index.status === "complete"
             ? `"${leaf}" is not declared or imported in this file`
-            : `the symbol index of this file is ${index.status === "unsupported" ? "unavailable" : "incomplete"}`;
+            : `the symbol index of this file is ${index.status === "unsupported" || index.status === "error" ? "unavailable" : "incomplete"}`;
         return {
           line: i,
           character: idx,

@@ -805,10 +805,15 @@ export function uncertainRepeatRefusal(
  * open plan steps, nothing still running, and the last thing that happened was not a failure.
  * A final-looking reply alone does not complete it; otherwise it is `waiting` for the user.
  */
-export function settleTurn(rt: RuntimeState, now: number): boolean {
+export function settleTurn(
+  rt: RuntimeState,
+  now: number,
+  workLeft = false,
+): boolean {
   if (rt.status !== "running") return false; // interrupted/failed/waiting already say more
   const last = [...rt.ops].reverse().find((o) => o.status !== "running");
   const open =
+    workLeft ||
     !planFinished(rt) ||
     rt.ops.some((o) => o.status === "running") ||
     last?.status === "failed";

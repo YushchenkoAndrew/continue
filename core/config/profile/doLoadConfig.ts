@@ -25,6 +25,7 @@ import { initSlashCommand } from "../../promptFiles/initPrompt";
 import { BuiltInToolNames } from "../../tools/builtIn";
 import { getConfigDependentToolDefinitions } from "../../tools";
 import { encodeMCPToolUri } from "../../tools/callTool";
+import { CustomToolManager } from "../../tools/custom/manager";
 import { getMCPToolName } from "../../tools/mcpToolName";
 import { GlobalContext } from "../../util/GlobalContext";
 import { getConfigJsonPath, getConfigYamlPath } from "../../util/paths";
@@ -301,6 +302,19 @@ export default async function doLoadConfig(options: {
       ide,
     })),
   );
+
+  // Tools the user wrote. Read from disk only where something changed.
+  try {
+    const customTools = CustomToolManager.getInstance();
+    await customTools.setDirectories(ide, newConfig.customTools?.directories);
+    await customTools.refresh();
+    newConfig.tools.push(...customTools.toolsFor(newConfig.tools));
+  } catch (e) {
+    errors.push({
+      fatal: false,
+      message: `Custom tools could not be loaded: ${e instanceof Error ? e.message : e}`,
+    });
+  }
 
   // A tool definition that failed to load (a missing export) must not take the whole config down.
   const missingTools = newConfig.tools.filter((t) => !t?.function).length;

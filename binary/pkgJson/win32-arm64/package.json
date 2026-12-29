@@ -18,6 +18,7 @@
       "../../out/llamaTokenizer.mjs",
       "../../out/llamaTokenizerWorkerPool.mjs",
       "../../out/tiktokenWorkerPool.mjs",
+      "../../out/customToolSandbox.js",
       "../../out/package.json"
     ],
     "targets": [

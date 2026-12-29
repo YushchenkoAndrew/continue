@@ -8,6 +8,8 @@ import { renderChatMessage } from "core/util/messageContent";
 
 /** Compact when the prompt uses this share of the usable context, or core already pruned. */
 export const COMPACTION_THRESHOLD = 0.7;
+/** Shortening old tool results goes on until this share is left. */
+export const CONDENSE_TO = 0.5;
 /** Number of most recent assistant steps (with their tool results) that stay verbatim. */
 export const KEEP_RECENT_ASSISTANT_STEPS = 2;
 
@@ -128,6 +130,35 @@ export function buildCompactionPrompt(
   ].join("\n");
 }
 
+/** Why what the model wrote cannot take the place of the conversation, or undefined. */
+export function briefProblem(
+  brief: string,
+  history: ChatHistoryItem[],
+  endIdx: number,
+): string | undefined {
+  const text = brief.trim();
+  if (text.length < 80) return "the summary is nearly empty";
+  if (/<\/?(tool_call|function=|tool_response)/.test(text))
+    return "the summary contains the markup of tool calls";
+  if (!/goal|task|user|request/i.test(text))
+    return "the summary does not say what the task is";
+  const last = history
+    .slice(0, endIdx + 1)
+    .filter((h) => h.message.role === "assistant")
+    .map((h) => renderChatMessage(h.message).replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .at(-1);
+  const flat = text.replace(/\s+/g, " ");
+  if (
+    last &&
+    last.length > 80 &&
+    flat.includes(last.slice(0, 200)) &&
+    flat.length < last.length * 1.5
+  )
+    return "the summary repeats the last answer";
+  return undefined;
+}
+
 /**
  * Two things are attached by code, not by the summariser: the Agent Runtime State block (plan,
  * working set, recent operations, last error, next step; shared with manual compaction), or, when
@@ -140,6 +171,7 @@ export function finalizeSummary(
   history: ChatHistoryItem[],
   endIdx: number,
   agentState = "",
+  kept: { request?: string; evidence: string } = { evidence: "" },
 ): string {
   const lastUser = lastUserTextBefore(history, endIdx);
   const parts = [briefing.trim()];
@@ -148,6 +180,10 @@ export function finalizeSummary(
       ? agentState
       : buildCompactionLedger(history, endIdx);
   if (carried) parts.push(carried);
+  if (kept.evidence) parts.push(kept.evidence);
+  // "continue" is the latest request, but not what the task is
+  if (kept.request && !lastUser?.trim().startsWith(kept.request.slice(0, 60)))
+    parts.push(`REQUEST THIS TASK STARTED WITH (verbatim):\n${kept.request}`);
   if (lastUser) {
     parts.push(`LATEST USER REQUEST (verbatim):\n${clip(lastUser, 3000)}`);
   }

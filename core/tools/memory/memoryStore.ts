@@ -46,6 +46,14 @@ const SECRET_PATTERNS: RegExp[] = [
   /\b[A-Za-z0-9+/]{48,}={0,2}/,
 ];
 
+/** The text with anything that looks like a credential replaced. */
+export function redactSecretText(text: string): string {
+  return SECRET_PATTERNS.reduce(
+    (t, r) => t.replace(new RegExp(r.source, `${r.flags}g`), "[redacted]"),
+    text,
+  );
+}
+
 export function validateEntryText(text: string): string | undefined {
   const t = text.trim();
   if (!t) return "text is empty.";
@@ -83,13 +91,26 @@ export function parseDoc(markdown: string, sections: readonly string[]): Doc {
   return doc;
 }
 
+const OWNER = /^<!-- task: ([\w-]+) -->$/m;
+
+/** The task a task-state file was written for; older files do not say. */
+export function docOwner(markdown: string): string | undefined {
+  return OWNER.exec(markdown)?.[1];
+}
+
 export function renderDoc(
   title: string,
   doc: Doc,
   sections: readonly string[],
   hint: string,
+  owner?: string,
 ): string {
-  const parts = [`# ${title}`, `<!-- ${hint} Edit or delete freely. -->`, ""];
+  const parts = [
+    `# ${title}`,
+    `<!-- ${hint} Edit or delete freely. -->`,
+    ...(owner ? [`<!-- task: ${owner} -->`] : []),
+    "",
+  ];
   for (const s of sections) {
     const entries = doc[s] ?? [];
     if (entries.length === 0) continue;
@@ -183,5 +204,9 @@ export function applyMemoryOp(
 
 export function memoryPaths(rootUri: string) {
   const base = `${rootUri.replace(/\/$/, "")}/.continue/memory`;
-  return { project: `${base}/project.md`, task: `${base}/task.md` };
+  return {
+    project: `${base}/project.md`,
+    task: `${base}/task.md`,
+    previousTask: `${base}/task.previous.md`,
+  };
 }

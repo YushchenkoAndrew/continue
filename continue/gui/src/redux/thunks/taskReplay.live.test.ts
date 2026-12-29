@@ -42,13 +42,18 @@ import {
   SERVICE,
   SPEC,
 } from "../../util/test/replayHarness";
+import {
+  REQUEST_TEXT,
+  writeRequestsProject,
+} from "../../util/test/requestsProject";
+import { taskReport } from "../../util/taskExecution";
 import { cancelStream } from "./cancelStream";
 
 const MINUTES = 60_000;
 const rows: string[][] = [];
 
 describe.skipIf(!live)("tasks with the local model", () => {
-  const { repo, world, start, restart, reset } = createReplay(tmp);
+  const { repo, git, world, start, restart, reset } = createReplay(tmp);
   const manager = CustomToolManager.getInstance();
   let model: LiveModel;
   beforeAll(async () => {
@@ -67,6 +72,8 @@ describe.skipIf(!live)("tasks with the local model", () => {
       "reused",
       "refused",
       "loops",
+      "shortened",
+      "summarised",
       "files read",
       "to edit",
       "to verify",
@@ -93,6 +100,7 @@ describe.skipIf(!live)("tasks with the local model", () => {
       name,
       async () => {
         const started = Date.now();
+        world.contextLength = model.contextLength ?? 32768;
         const { session, correct } = await play();
         const t = session.ledger();
         const m = t.metrics;
@@ -111,6 +119,8 @@ describe.skipIf(!live)("tasks with the local model", () => {
             m.reused,
             m.prevented,
             m.loops,
+            m.condensed,
+            m.compactions,
             files.size,
             m.callsToEdit ?? "-",
             m.callsToVerify ?? "-",
@@ -136,6 +146,35 @@ describe.skipIf(!live)("tasks with the local model", () => {
     return {
       session: one,
       correct: newTests().length > 0 && used("run_tests"),
+    };
+  });
+
+  // the task of the Phase 7.2 report, on a project with files as long as real ones
+  scenario("the autotest for the hotfix", 30, async () => {
+    writeRequestsProject(repo, git);
+    const one = start("one");
+    await one.ask(REQUEST_TEXT, model.stream);
+    console.log(`[live] report\n${taskReport("one")}`);
+    const seen = new Map<string, number>();
+    for (const c of world.executed) {
+      const k = JSON.stringify(c);
+      seen.set(k, (seen.get(k) ?? 0) + 1);
+    }
+    console.log(
+      `[live] executed more than once: ${
+        [...seen]
+          .filter(([, n]) => n > 1)
+          .map(([k, n]) => `${n}x ${k.slice(0, 120)}`)
+          .join("; ") || "nothing"
+      }`,
+    );
+    return {
+      session: one,
+      correct:
+        one
+          .ledger()
+          .changes.some((c) => c.files.some((f) => /spec|test/.test(f))) &&
+        used("run_tests"),
     };
   });
 

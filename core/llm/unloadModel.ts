@@ -3,7 +3,16 @@ import type { ILLM } from "..";
 const LOCAL_HOST =
   /^(localhost|127\.\d+\.\d+\.\d+|\[?::1\]?|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|[^.]+\.local)$/i;
 
-type RouterModel = {
+/** A server on this machine or in the local network, as opposed to a hosted service. */
+export function isLocalServer(apiBase: string | undefined): boolean {
+  try {
+    return LOCAL_HOST.test(new URL(apiBase ?? "").hostname);
+  } catch {
+    return false;
+  }
+}
+
+export type RouterModel = {
   id?: string;
   aliases?: string[];
   alias?: string;
@@ -22,7 +31,7 @@ const norm = (v: string | undefined) =>
  * Continue's `model` is the preset alias (qwen3.5:9b) while the router lists the preset
  * name (qwen3.5-9b): match exactly, by alias, then by the name without punctuation.
  */
-function findRouterModel(
+export function findRouterModel(
   models: RouterModel[],
   model: string,
 ): RouterModel | undefined {

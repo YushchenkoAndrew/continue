@@ -26,7 +26,7 @@ export const singleFindAndReplaceTool: Tool = {
     description: `Performs exact string replacements in a file.
 
 IMPORTANT:
-- ALWAYS use the \`${BuiltInToolNames.ReadFile}\` tool just before making edits, to understand the file's up-to-date contents and context. The user can also edit the file while you are working with it.
+- Work from lines of the file that are in this conversation. Use the \`${BuiltInToolNames.ReadFile}\` tool first if they are not, or if the file changed.
 - ${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}
 - When editing text from \`${BuiltInToolNames.ReadFile}\` tool output, ensure you preserve exact whitespace/indentation.
 - Only use emojis if the user explicitly requests it. Avoid adding emojis to files unless asked.

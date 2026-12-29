@@ -10,7 +10,8 @@ tool ──► SymbolIndexService.load(ide, uri, text)      snapshot = text, ide
               └─► treeSitterProvider syntax tree → symbols (tree)  ┘ each cached by (uri, hash)
               └─► reconcile.ts       ONE index: authority + supplements, origin kept per node
          ──► resolve.ts   qualified names, overload sets, ambiguity   (file-local)
-         ──► report.ts    why a symbol was not found (only facts that exist)
+         ──► recover.ts   a name the index lacks: what the text itself says, and where the block ends
+         ──► report.ts    lookup status and why (only facts that exist)
 ```
 
 ## Reconciliation
@@ -27,6 +28,29 @@ tool ──► SymbolIndexService.load(ide, uri, text)      snapshot = text, ide
 - **Status** is `partial` when the file has syntax errors, the authority is partial, or the other
   provider found structural declarations the authority lacks. A declaration only the non-authority
   missed is a note, not a gap.
+
+## Callbacks
+
+`suite("title", () => { … })`, `router.get("/x", handler)`, `RSpec.describe "x" do … end`: a function
+passed to a call at statement level is a declaration, in every bundled grammar that has the shape
+(`callbacks.ts`; no framework is named anywhere). It is known by what is called and by the text
+arguments, so `read_symbol` accepts `title`, `suite`, `suite("title")` and the server's own
+`suite("title") callback`. A callback that contains further callbacks is a scope: what it declares is
+indexed below it. Locals of any other function stay out.
+
+## Lookup status
+
+| Status         | Meaning                                                                                             |
+| -------------- | --------------------------------------------------------------------------------------------------- |
+| `FOUND`        | in the index, or introduced by a line of the source                                                 |
+| `NOT_FOUND`    | extraction was complete, or the name is imported, or it is not written anywhere in the file         |
+| `INCONCLUSIVE` | extraction was incomplete and the text shows the name only in use; the source around it is included |
+| `ERROR`        | extraction failed and the text does not settle it; the source around it is included                 |
+
+Coverage (`COMPLETE`, `PARTIAL`, `ERROR`, `UNSUPPORTED`) is separate: incomplete coverage alone never
+gives `NOT_FOUND`. When the index has no answer, `read_symbol` searches the text and calls `read_file`
+on the block it finds (at most 160 lines) inside the same tool call. `NOT_FOUND` is returned as an
+answer, not as a tool error.
 
 ## Snapshot and cache
 
@@ -45,6 +69,9 @@ tool ──► SymbolIndexService.load(ide, uri, text)      snapshot = text, ide
   (which an editor treats as line ends but tree-sitter does not) make the result `partial`.
 
 ## Language support (tree-sitter provider)
+
+Functions passed to a call count as declarations in TypeScript, JavaScript, Python, Go, PHP, Ruby, C#
+and Lua. Java and Rust have no calls outside function bodies, so there is nothing to declare there.
 
 | Languages                                              | Coverage                                                                                                                                                                                                                                                                                                                                                    |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

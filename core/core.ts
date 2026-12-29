@@ -22,6 +22,10 @@ import { fetchModels } from "./llm/fetchModels";
 import Ollama from "./llm/llms/Ollama";
 import { EditAggregator } from "./nextEdit/context/aggregateEdits";
 import { createNewPromptFileV2 } from "./promptFiles/createNewPromptFile";
+import { inspectChanges } from "./edit/journal/inspect";
+import { pathToFileURL } from "node:url";
+import type { ToolPolicy } from "@continuedev/terminal-security";
+import { CustomToolManager } from "./tools/custom/manager";
 import { getTaskJournal } from "./edit/journal";
 import type { TaskRef } from "./edit/journal/types";
 import { BuiltInToolNames } from "./tools/builtIn";
@@ -30,6 +34,20 @@ import { ChatDescriber } from "./util/chatDescriber";
 import { compactConversation } from "./util/conversationCompaction";
 import { GlobalContext } from "./util/GlobalContext";
 import historyManager from "./util/history";
+import {
+  importSessionTasks,
+  loadTask,
+  saveTask,
+  unfinishedTasks,
+  workspaceIdentity,
+} from "./util/taskStore";
+import { safeParseToolCallArgs } from "./tools/parseArgs";
+import {
+  evidenceVersion,
+  setWorkspaceWatched,
+  toolChangedWorkspace,
+  workspaceChanged,
+} from "./util/workspaceVersion";
 import { editConfigFile, migrateV1DevDataFiles } from "./util/paths";
 
 import {
@@ -82,6 +100,7 @@ import { shouldIgnore } from "./indexing/shouldIgnore";
 import { walkDirCache } from "./indexing/walkDir";
 import { LLMLogger } from "./llm/logger";
 import { llmStreamChat } from "./llm/streamChat";
+import { takesNoteAfterResults } from "./llm/noteTemplate";
 import { unloadRouterModel } from "./llm/unloadModel";
 import { BeforeAfterDiff } from "./nextEdit/context/diffFormatting";
 import { processSmallEdit } from "./nextEdit/context/processSmallEdit";
@@ -151,6 +170,9 @@ export class Core {
         this.messenger,
       );
 
+      CustomToolManager.getInstance().onChange = () =>
+        void this.configHandler.reloadConfig("Custom tools changed");
+
       MCPManagerSingleton.getInstance().onConnectionsRefreshed = () => {
         void this.configHandler.reloadConfig("MCP Connections refreshed");
 
@@ -175,6 +197,7 @@ export class Core {
       );
 
       this.configHandler.onConfigUpdate((result) => {
+        workspaceChanged(); // tools, ignore rules and models decide what results look like
         void (async () => {
           const serializedResult =
             await this.configHandler.getSerializedConfig();
@@ -335,6 +358,22 @@ export class Core {
     on("history/loadRuntime", (msg) => {
       return historyManager.loadRuntime(msg.data.sessionId);
     });
+
+    on("tasks/list", async () => {
+      const { id, repos } = await workspaceIdentity(this.ide);
+      importSessionTasks(id, await this.ide.getWorkspaceDirs());
+      return { workspace: id, repos, tasks: unfinishedTasks(id) };
+    });
+
+    on("tasks/load", (msg) => loadTask(msg.data.workspace, msg.data.id));
+
+    on("tasks/save", (msg) => saveTask(msg.data.ledger));
+
+    on("evidence/version", (msg) => evidenceVersion(this.ide, msg.data?.since));
+
+    on("changes/inspect", (msg) =>
+      inspectChanges(this.ide, getTaskJournal(), msg.data),
+    );
 
     on("context/affected", async (msg) => {
       return affectedImporters(this.ide, msg.data.path, msg.data.symbols);
@@ -637,6 +676,12 @@ export class Core {
       return model.compileChatMessages(messages, options);
     });
 
+    on("llm/takesNoteAfterResults", async (msg) => {
+      const model = (await this.configHandler.loadConfig()).config
+        ?.selectedModelByRole.chat;
+      return !!model && takesNoteAfterResults(model, msg.data.reasoning);
+    });
+
     // Provide messenger to utils so they can interact with GUI + state
     TTS.messenger = this.messenger;
     ChatDescriber.messenger = this.messenger;
@@ -879,10 +924,17 @@ export class Core {
       }
     };
 
+    on("files/watched", ({ data }) => {
+      setWorkspaceWatched(true);
+      if (data?.uris?.length)
+        workspaceChanged(data.uris, data.structure ?? true);
+    });
+
     on("files/created", async ({ data }) => {
       if (!data?.uris?.length) {
         return;
       }
+      workspaceChanged(data.uris);
 
       walkDirCache.invalidate();
       void refreshIfNotIgnored(data.uris);
@@ -914,6 +966,7 @@ export class Core {
       if (!data?.uris?.length) {
         return;
       }
+      workspaceChanged(data.uris);
 
       walkDirCache.invalidate();
       void refreshIfNotIgnored(data.uris);
@@ -1082,9 +1135,28 @@ export class Core {
       return { url: "" };
     });
 
-    on("tools/call", async ({ data: { toolCall, task } }) =>
-      this.handleToolCall(toolCall, task),
+    on("tools/call", async ({ data: { toolCall, task, ledgerId, policies } }) =>
+      this.handleToolCall(toolCall, task, ledgerId, policies),
     );
+
+    on("tools/cancel", ({ data: { toolCallId } }) => {
+      CustomToolManager.getInstance().cancel(toolCallId);
+    });
+
+    const customTools = CustomToolManager.getInstance();
+    on("customTools/list", () => customTools.list());
+    on("customTools/decide", ({ data: { path, approve, permissions } }) =>
+      customTools.decide(path, approve, permissions),
+    );
+    on("customTools/setEnabled", ({ data: { path, enabled } }) =>
+      customTools.setEnabled(path, enabled),
+    );
+    on("customTools/reload", ({ data }) => customTools.reload(data?.path));
+    on("customTools/create", async ({ data: { name, source } }) => {
+      const file = await customTools.create(name, source);
+      await this.ide.openFile(pathToFileURL(file).toString());
+      return { path: file };
+    });
 
     on(
       "tools/evaluatePolicy",
@@ -1203,7 +1275,12 @@ export class Core {
     }
   }
 
-  private async handleToolCall(toolCall: ToolCall, task?: TaskRef) {
+  private async handleToolCall(
+    toolCall: ToolCall,
+    task?: TaskRef,
+    ledgerId?: string,
+    toolPolicies?: Record<string, ToolPolicy>,
+  ) {
     const { config } = await this.configHandler.loadConfig();
     if (!config) {
       throw new Error("Config not loaded");
@@ -1234,6 +1311,8 @@ export class Core {
     const startedAt = Date.now();
     const result = await callTool(tool, toolCall, {
       task,
+      ledgerId,
+      toolPolicies,
       config,
       ide: this.ide,
       llm: config.selectedModelByRole.chat,
@@ -1244,6 +1323,14 @@ export class Core {
       onPartialOutput,
       codeBaseIndexer: this.codeBaseIndexer,
     });
+
+    // whatever it did, results from before it are not taken for current ones
+    if (!tool.readonly)
+      await toolChangedWorkspace(
+        this.ide,
+        tool.function.name,
+        safeParseToolCallArgs(toolCall),
+      );
 
     // time spent in core, so the GUI can tell tool work from messaging overhead
     return { ...result, durationMs: Date.now() - startedAt };
@@ -1306,6 +1393,7 @@ export class Core {
     uris?: string[];
   }>): Promise<void> {
     if (data?.uris?.length) {
+      workspaceChanged(data.uris, false);
       const diffCache = GitDiffCache.getInstance(getDiffFn(this.ide));
       diffCache.invalidate();
       walkDirCache.invalidate(); // safe approach for now - TODO - only invalidate on relevant changes

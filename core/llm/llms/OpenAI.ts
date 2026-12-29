@@ -1,3 +1,4 @@
+import { isLocalServer } from "../unloadModel";
 import {
   ChatCompletionCreateParams,
   ChatCompletionMessageParam,
@@ -198,6 +199,10 @@ class OpenAI extends BaseLLM {
     super(options);
     this.useLegacyCompletionsEndpoint = options.useLegacyCompletionsEndpoint;
     this.apiVersion = options.apiVersion ?? "2023-07-01-preview";
+    // llama.cpp and the like behind an OpenAI address: without this the model loses its own
+    // reasoning after every tool call
+    if (isLocalServer(this.apiBase))
+      this.supportsReasoningContentField = "if-present";
   }
 
   static providerName = "openai";

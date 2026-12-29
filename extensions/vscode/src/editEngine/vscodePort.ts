@@ -1,6 +1,10 @@
 import { DocumentPort } from "core/edit/proposal/engine";
 import { ResolvedChange } from "core/edit/proposal/proposal";
-import { PreparedEdit, WorkspacePort } from "core/edit/proposal/transaction";
+import {
+  FileOperation,
+  PreparedEdit,
+  WorkspacePort,
+} from "core/edit/proposal/transaction";
 import * as vscode from "vscode";
 
 /** A VS Code text document as the edit engine sees it. */
@@ -63,6 +67,19 @@ export function hasPendingReview(uri: string): boolean {
 }
 
 /** The workspace as the transaction sees it: open buffers win over what is on disk. */
+/** Existing files an operation changes that the user has no unsaved changes in; new names count. */
+export function withoutUnsavedChanges(operations: FileOperation[]): string[] {
+  const unsaved = new Set(
+    vscode.workspace.textDocuments
+      .filter((d) => d.isDirty)
+      .map((d) => d.uri.toString()),
+  );
+  return operations
+    .filter((o) => o.type === "modify" || o.type === "rename")
+    .filter((o) => !unsaved.has(vscode.Uri.parse(o.uri).toString()))
+    .map((o) => (o.type === "rename" ? o.to : o.uri));
+}
+
 export class VsCodeWorkspacePort implements WorkspacePort {
   /** document version at the last `read`, to notice typing before `apply` */
   private readonly versions = new Map<string, number>();

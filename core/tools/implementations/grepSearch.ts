@@ -2,11 +2,19 @@ import { ToolImpl } from ".";
 import { ContextItem } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { formatGrepSearchResults } from "../../util/grepSearch";
+import { parseSearch } from "../../util/searchResults";
 import { prepareQueryForRipgrep } from "../../util/regexValidator";
 import { getStringArg } from "../parseArgs";
+import { budgetOf } from "./readBudget";
 
 const DEFAULT_GREP_SEARCH_RESULTS_LIMIT = 100;
 const DEFAULT_GREP_SEARCH_CHAR_LIMIT = 7500; // ~1500 tokens, will keep truncation simply for now
+/**
+ * What is kept of a search. How much of it the model gets is decided where every result enters the
+ * conversation (core/util/resultView.ts); there it can also be paged through.
+ */
+const KEPT_RESULTS = 3000;
+const KEPT_CHARS = 400_000;
 
 function splitGrepResultsByFile(content: string): ContextItem[] {
   const matches = [...content.matchAll(/^\.\/([^\n]+)$/gm)];
@@ -39,16 +47,77 @@ function splitGrepResultsByFile(content: string): ContextItem[] {
   return contextItems;
 }
 
+/** All that was found, with how much that is; one item, so that later searches can be answered by it. */
+function counted(
+  asked: string,
+  pattern: string,
+  results: string,
+  warning?: string,
+): ContextItem[] {
+  let cut = results.length > KEPT_CHARS;
+  const text = cut
+    ? results.slice(0, results.lastIndexOf("\n", KEPT_CHARS))
+    : results;
+  let match: RegExp | undefined;
+  try {
+    match = new RegExp(pattern, "i");
+  } catch {
+    // ripgrep knows patterns that JavaScript does not; its marks tell the matches anyway
+  }
+  const { files, matches } = parseSearch(text, match);
+  if (files.length === 0)
+    return [
+      {
+        name: "Search results",
+        description: "Results from grep search",
+        content: "The search returned no results.",
+      },
+    ];
+  cut ||= files.reduce((n, f) => n + f.blocks.length, 0) >= KEPT_RESULTS;
+  return [
+    {
+      name: "Search results",
+      description: "Results from grep search",
+      content: [
+        `"${asked}" in the workspace (case ignored; ignored and generated folders left out): ${cut ? "more than " : ""}${matches} match${matches === 1 ? "" : "es"} in ${files.length} file${files.length === 1 ? "" : "s"}.${warning ? ` ${warning}` : ""}`,
+        ...files.flatMap((f) => [
+          `./${f.path}`,
+          ...f.blocks.flatMap((b, i) => [
+            ...(i > 0 ? ["--"] : []),
+            ...b.map((l) =>
+              l.n === undefined
+                ? l.text
+                : `${l.n}${l.hit ? ":" : "-"}${l.text}`,
+            ),
+          ]),
+        ]),
+      ].join("\n"),
+    },
+    ...(cut
+      ? [
+          {
+            name: "Truncation warning",
+            description: "",
+            content:
+              "There are more matches than are kept. Use a narrower pattern.",
+          },
+        ]
+      : []),
+  ];
+}
+
 export const grepSearchImpl: ToolImpl = async (args, extras) => {
   const rawQuery = getStringArg(args, "query");
 
   const { query, warning } = prepareQueryForRipgrep(rawQuery);
 
+  const bounded = budgetOf(extras).on("results");
   let results: string;
   try {
     results = await extras.ide.getSearchResults(
       query,
-      DEFAULT_GREP_SEARCH_RESULTS_LIMIT,
+      bounded ? KEPT_RESULTS : DEFAULT_GREP_SEARCH_RESULTS_LIMIT,
+      bounded,
     );
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -69,6 +138,8 @@ export const grepSearchImpl: ToolImpl = async (args, extras) => {
       errorMessage,
     );
   }
+
+  if (bounded) return counted(rawQuery, query, results, warning);
 
   const { formatted, numResults, truncated } = formatGrepSearchResults(
     results,
