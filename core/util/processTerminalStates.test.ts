@@ -1,4 +1,4 @@
-import { ChildProcess } from "child_process";
+import { ChildProcess, spawn } from "child_process";
 import {
   clearAllBackgroundProcesses,
   getAllBackgroundedProcessIds,
@@ -34,6 +34,19 @@ const createMockProcess = (
   });
 
   return mockProcess;
+};
+
+/** What is ended here is real: a made-up id would belong to some other process. */
+const realProcess = (command: string) =>
+  spawn("sh", ["-c", command], { detached: true });
+const endOf = (child: ChildProcess) =>
+  new Promise((r) => child.once("exit", (_code, signal) => r(signal)));
+const groupIsThere = (child: ChildProcess) => {
+  try {
+    return process.kill(-child.pid!, 0);
+  } catch {
+    return false;
+  }
 };
 
 describe("processTerminalStates", () => {
@@ -199,17 +212,20 @@ describe("processTerminalStates", () => {
       jest.useRealTimers();
     });
 
-    test("should cancel a running terminal command", async () => {
-      const toolCallId = "test-123";
-      const mockProcess = createMockProcess();
+    test("should cancel a running terminal command, with what it has started", async () => {
+      jest.useRealTimers();
+      const child = realProcess("sleep 60 & sleep 60");
+      const ended = endOf(child);
+      markProcessAsRunning("test-123", child);
+      expect(isProcessRunning("test-123")).toBe(true);
 
-      markProcessAsRunning(toolCallId, mockProcess);
-      expect(isProcessRunning(toolCallId)).toBe(true);
+      await killTerminalProcess("test-123");
 
-      await killTerminalProcess(toolCallId);
-
-      expect(mockProcess.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(isProcessRunning(toolCallId)).toBe(false);
+      expect(isProcessRunning("test-123")).toBe(false);
+      expect(await ended).toBe("SIGTERM");
+      for (let i = 0; i < 40 && groupIsThere(child); i++)
+        await new Promise((r) => setTimeout(r, 50));
+      expect(groupIsThere(child)).toBe(false);
     });
 
     test("should handle cancelling non-existent process", async () => {
@@ -218,58 +234,21 @@ describe("processTerminalStates", () => {
       await expect(killTerminalProcess(toolCallId)).resolves.not.toThrow();
     });
 
-    test("should handle cancelling already killed process", async () => {
-      const toolCallId = "test-123";
-      const mockProcess = createMockProcess(123, true); // Already killed
+    test("should send SIGKILL after 5 seconds to what does not end", async () => {
+      jest.useRealTimers();
+      const child = realProcess(
+        "trap '' TERM; echo up; while :; do sleep 1; done",
+      );
+      const ended = endOf(child);
+      await new Promise((r) => child.stdout!.once("data", r));
+      markProcessAsRunning("test-123", child);
 
-      markProcessAsRunning(toolCallId, mockProcess);
+      const began = Date.now();
+      await killTerminalProcess("test-123");
 
-      await killTerminalProcess(toolCallId);
-
-      expect(mockProcess.kill).not.toHaveBeenCalled();
-    });
-
-    test("should send SIGKILL after timeout if process not killed", async () => {
-      const toolCallId = "test-123";
-      const mockProcess = createMockProcess();
-
-      // Mock kill to not actually set killed=true for SIGTERM
-      mockProcess.kill.mockImplementation((signal) => {
-        if (signal === "SIGKILL") {
-          (mockProcess as any).killed = true;
-        }
-        return true;
-      });
-
-      markProcessAsRunning(toolCallId, mockProcess);
-
-      const cancelPromise = killTerminalProcess(toolCallId);
-
-      // Fast-forward time to trigger the timeout
-      jest.advanceTimersByTime(5000);
-
-      await cancelPromise;
-
-      expect(mockProcess.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(mockProcess.kill).toHaveBeenCalledWith("SIGKILL");
-    });
-
-    test("should not send SIGKILL if process was already killed", async () => {
-      const toolCallId = "test-123";
-      const mockProcess = createMockProcess();
-
-      markProcessAsRunning(toolCallId, mockProcess);
-
-      const cancelPromise = killTerminalProcess(toolCallId);
-
-      // Fast-forward time to trigger the timeout
-      jest.advanceTimersByTime(5000);
-
-      await cancelPromise;
-
-      expect(mockProcess.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(mockProcess.kill).toHaveBeenCalledTimes(1); // Only SIGTERM, no SIGKILL
-    });
+      expect(await ended).toBe("SIGKILL");
+      expect(Date.now() - began).toBeGreaterThan(4500);
+    }, 15_000);
   });
 
   describe("utility functions", () => {
@@ -309,16 +288,16 @@ describe("processTerminalStates", () => {
     test("should cancel multiple terminal commands", async () => {
       const toolCallId1 = "test-123";
       const toolCallId2 = "test-456";
-      const mockProcess1 = createMockProcess(123);
-      const mockProcess2 = createMockProcess(456);
+      const process1 = realProcess("sleep 60");
+      const process2 = realProcess("sleep 60");
 
-      markProcessAsRunning(toolCallId1, mockProcess1);
-      markProcessAsRunning(toolCallId2, mockProcess2);
+      const ended = Promise.all([process1, process2].map(endOf));
+      markProcessAsRunning(toolCallId1, process1);
+      markProcessAsRunning(toolCallId2, process2);
 
       await killMultipleTerminalProcesses([toolCallId1, toolCallId2]);
 
-      expect(mockProcess1.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(mockProcess2.kill).toHaveBeenCalledWith("SIGTERM");
+      expect(await ended).toEqual(["SIGTERM", "SIGTERM"]);
       expect(isProcessRunning(toolCallId1)).toBe(false);
       expect(isProcessRunning(toolCallId2)).toBe(false);
     });
@@ -326,19 +305,19 @@ describe("processTerminalStates", () => {
     test("should cancel all running terminal commands", async () => {
       const toolCallId1 = "test-123";
       const toolCallId2 = "test-456";
-      const mockProcess1 = createMockProcess(123);
-      const mockProcess2 = createMockProcess(456);
+      const process1 = realProcess("sleep 60");
+      const process2 = realProcess("sleep 60");
 
-      markProcessAsRunning(toolCallId1, mockProcess1);
-      markProcessAsRunning(toolCallId2, mockProcess2);
+      const ended = Promise.all([process1, process2].map(endOf));
+      markProcessAsRunning(toolCallId1, process1);
+      markProcessAsRunning(toolCallId2, process2);
 
       const cancelledIds = await killAllRunningTerminalProcesses();
 
       expect(cancelledIds).toContain(toolCallId1);
       expect(cancelledIds).toContain(toolCallId2);
       expect(cancelledIds).toHaveLength(2);
-      expect(mockProcess1.kill).toHaveBeenCalledWith("SIGTERM");
-      expect(mockProcess2.kill).toHaveBeenCalledWith("SIGTERM");
+      expect(await ended).toEqual(["SIGTERM", "SIGTERM"]);
       expect(isProcessRunning(toolCallId1)).toBe(false);
       expect(isProcessRunning(toolCallId2)).toBe(false);
     });

@@ -1,50 +1,25 @@
 import { ToolImpl } from ".";
-import { ContextItem } from "../..";
-import { getDiffsFromCache } from "../../autocomplete/snippets/gitDiffCache";
+import { listRepos } from "../../git/gitCore";
+import { gitDiffImpl } from "./git";
 
-export const DEFAULT_GIT_DIFF_LINE_LIMIT = 5000;
+const MAX_REPOS = 5;
 
-export const viewDiffImpl: ToolImpl = async (args, extras) => {
-  const diffs = await getDiffsFromCache(extras.ide); // const diffs = await extras.ide.getDiff(true);
-  // TODO includeUnstaged should be an option
-
-  const combinedDiff = diffs.join("\n");
-
-  if (!combinedDiff.trim()) {
-    return [
-      {
-        name: "Diff",
-        description: "current Git diff",
-        content: "The current diff is empty",
-      },
-    ];
-  }
-
-  const diffLines = combinedDiff.split("\n");
-
-  let truncated = false;
-  let processedDiff = combinedDiff;
-
-  if (diffLines.length > DEFAULT_GIT_DIFF_LINE_LIMIT) {
-    truncated = true;
-    processedDiff = diffLines.slice(0, DEFAULT_GIT_DIFF_LINE_LIMIT).join("\n");
-  }
-
-  const contextItems: ContextItem[] = [
-    {
-      name: "Diff",
-      description: "The current git diff",
-      content: processedDiff,
-    },
-  ];
-
-  if (truncated) {
-    contextItems.push({
-      name: "Truncation warning",
+/**
+ * What was changed since the last commit, now: not the diff the autocomplete keeps for a minute,
+ * and not "empty" when Git could not be asked. With several repositories, that of each.
+ */
+export const viewDiffImpl: ToolImpl = async (_args, extras) => {
+  const { repos } = await listRepos(extras.ide);
+  if (repos.length < 2) return gitDiffImpl({}, extras);
+  const shown = repos.slice(0, MAX_REPOS);
+  const items = (
+    await Promise.all(shown.map((r) => gitDiffImpl({ repo: r.root }, extras)))
+  ).flat();
+  if (repos.length > shown.length)
+    items.push({
+      name: "Not shown",
       description: "",
-      content: `The git diff was truncated because it exceeded ${DEFAULT_GIT_DIFF_LINE_LIMIT} lines. Consider viewing specific files or focusing on smaller changes.`,
+      content: `${repos.length - shown.length} more repositories are not shown; use git_diff with repo=<name>.`,
     });
-  }
-
-  return contextItems;
+  return items;
 };

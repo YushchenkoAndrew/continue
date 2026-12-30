@@ -96,7 +96,7 @@ export function errorOf(st: ToolCallState): string | undefined {
   if (st.status !== "errored") return undefined;
   const raw = st.output?.[0]?.content ?? "";
   const m = raw.match(
-    /failed with the message:\s*([\s\S]*?)(?:\n\s*\nPlease try something else|$)/,
+    /failed with the message:\s*([\s\S]*?)(?:\n\s*\n(?:Please try something else|Correct the arguments and)|$)/,
   );
   const text = (m ? m[1] : raw).trim();
   return text || "The tool reported an error.";
@@ -295,14 +295,19 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
       };
     }
     default: {
-      // Unknown tool: say only what the result itself offers.
-      const first = items?.[0];
+      // Unknown tool: say only what the result itself offers. Notes to the model are no results.
+      const own = items?.filter((i) => !i.hidden && i.name !== "Task state");
+      const first = own?.[0];
       if (!first) return { summary: undefined, sources: [] };
-      const d = (first.description || first.name || "").trim();
+      const d = (
+        first.description ||
+        first.content.trim().split("\n")[0] ||
+        first.name
+      ).trim();
       return {
         summary:
-          items!.length > 1
-            ? `${plural(items!.length, "result")}`
+          own!.length > 1
+            ? `${plural(own!.length, "result")}`
             : d
               ? short(d, 90)
               : undefined,
@@ -421,6 +426,34 @@ export function describeActivity(st: ToolCallState): ToolActivity {
       return make("web", "Reading page", short(pick(args, ["url"]), 60));
     case T.UpdatePlan:
       return make("plan", "Planning");
+    case T.FindCapabilities:
+      return make(
+        "search",
+        "Looking for skills and tools",
+        pick(args, ["query", "name", "guide"]),
+      );
+    case T.ReadSkill:
+      return make("read", "Reading skill", pick(args, ["skillName"]));
+    case T.DraftCapability:
+      return make("create", "Drafting", pick(args, ["name"]));
+    case T.ChangeCapability: {
+      const title = {
+        install: "Installing",
+        enable: "Switching on",
+        disable: "Switching off",
+        revert: "Going back to an earlier",
+        remove: "Removing",
+      }[String(args.action)];
+      return make("edit", title ?? "Changing", pick(args, ["name"]));
+    }
+    case T.RunWorkflow:
+      return args.step
+        ? make("plan", "Workflow step done:", pick(args, ["step"]))
+        : make(
+            "run",
+            args.resume ? "Resuming the workflow" : "Workflow",
+            pick(args, ["name"]),
+          );
     case T.SaveTaskState:
     case T.UpdateProjectMemory:
       return make("plan", "Saving task state");

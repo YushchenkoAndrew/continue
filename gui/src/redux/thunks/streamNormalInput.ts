@@ -1,5 +1,9 @@
+import { isWorkflowCall } from "core/capabilities/workflowRun";
+import { nextWorkflowCalls, workflowNote } from "../../util/workflowSteps";
+import { toolHealth } from "core/util/toolHealth";
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import {
+  Tool,
   IDE,
   LLMFullCompletionOptions,
   ModelDescription,
@@ -62,6 +66,7 @@ import {
   taskModelTime,
   taskNote,
   taskRequestStarted,
+  failedBeforeRun,
   taskTurnEnded,
   testRunDue,
   thinkingLimit,
@@ -69,6 +74,7 @@ import {
   toolTokens,
   useRoom,
 } from "../../util/taskExecution";
+import { notOffered } from "../../util/notOffered";
 import { terminalGitRedirect } from "../../util/terminalGitRedirect";
 import { checkOutsideChanges } from "../../util/contextRefresh";
 import { changesBefore, runTogether } from "../../util/editCoordinator";
@@ -93,7 +99,12 @@ import {
   updateHistoryItemAtIndex,
 } from "../slices/sessionSlice";
 import { lastUserIndex } from "../../util/agentPlan";
-import { RootState, ThunkApiType } from "../store";
+import {
+  AppThunkDispatch,
+  RootState,
+  ThunkApiType,
+  ThunkExtrasType,
+} from "../store";
 import { constructMessages } from "../util/constructMessages";
 import {
   executionNotes,
@@ -124,7 +135,7 @@ import { fitToBudget } from "../util/fitToBudget";
 import { selectStubbedToolOutputs } from "../util/supersededReads";
 import { appendTailNote, noteInOwnMessage } from "../util/tailNote";
 import { lastUserMessageId, selectCouncilNote } from "./council";
-import { callToolById } from "./callToolById";
+import { callToolById, verificationRefusal } from "./callToolById";
 import { firstLook } from "./firstLook";
 import { evaluateToolPolicies } from "./evaluateToolPolicies";
 import { preprocessToolCalls } from "./preprocessToolCallArgs";
@@ -272,6 +283,373 @@ let server:
 
 /** Share of the room for the conversation that its latest steps may keep when the rest is replaced. */
 const KEPT_BY_COMPACTION = 0.15;
+
+/**
+ * What follows an answer: its calls are checked, asked about where that is set, run in their order,
+ * and the next step begins. The same for calls of the model and for those of a workflow.
+ */
+async function runCallsOfAnswer(o: {
+  dispatch: AppThunkDispatch;
+  extra: ThunkExtrasType;
+  getState: () => RootState;
+  activeTools: Tool[];
+  depth: number;
+  givingUp: boolean;
+  legacySlashCommandData?: ToCoreProtocol["llm/streamChat"][0]["legacySlashCommandData"];
+  streamAborter: AbortController;
+  /** Of the conversation when the answer began, to take back an answer that did nothing. */
+  startHistoryLength: number;
+  startedOnEmptyAssistant: boolean;
+}): Promise<void> {
+  const {
+    dispatch,
+    extra,
+    getState,
+    activeTools,
+    depth,
+    givingUp,
+    legacySlashCommandData,
+    streamAborter,
+    startHistoryLength,
+    startedOnEmptyAssistant,
+  } = o;
+  // Tool call sequence:
+  // 1. Mark generating tool calls as generated
+  const state1 = getState();
+  if (streamAborter.signal.aborted || !state1.session.isStreaming) {
+    return;
+  }
+  const originalToolCalls = selectCurrentToolCalls(state1);
+  answerCalled(state1.session.id, originalToolCalls.length);
+  const generatingCalls = originalToolCalls.filter(
+    (tc) => tc.status === "generating",
+  );
+  for (const { toolCallId } of generatingCalls) {
+    dispatch(
+      setToolGenerated({
+        toolCallId,
+        tools: state1.config.config.tools,
+      }),
+    );
+  }
+
+  // The turn was to end with an answer, and the model asks for one more tool anyway
+  if (givingUp && originalToolCalls.length > 0) {
+    for (const { toolCallId } of originalToolCalls)
+      dispatch(
+        errorToolCall({
+          toolCallId,
+          output: [
+            {
+              name: "Not run",
+              description: "The turn has ended",
+              content:
+                "Not run: nothing new came of the last calls, so the turn ended here.",
+              icon: "problems",
+            },
+          ],
+        }),
+      );
+    dispatch(setInactive());
+    runtimeTurnEnded(
+      state1.session.id,
+      getState().session.history,
+      "idle",
+      taskTurnEnded(state1.session.id, "idle"),
+    );
+    return;
+  }
+
+  // 1a. Only what was offered with this request is run: not a tool of another mode, not one the
+  // user has turned off (also while the model was writing), not one that does not exist
+  const usable = new Set(selectActiveTools(state1).map((t) => t.function.name));
+  const offered = activeTools.filter((t) => usable.has(t.function.name));
+  for (const { toolCallId, toolCall } of originalToolCalls) {
+    const tool = offered.find(
+      (t) => t.function.name === toolCall.function.name,
+    );
+    toolHealth.asked(
+      state1.session.id,
+      toolCallId,
+      // a name the model has made up is its text, not ours
+      tool?.function.name ?? "(not offered)",
+      tool?.readonly,
+    );
+  }
+  for (const tc of selectPendingToolCalls(getState())) {
+    const content = notOffered(
+      tc.toolCall.function.name,
+      offered,
+      state1.config.config.tools,
+      state1.session.mode,
+    );
+    if (!content) continue;
+    failedBeforeRun(state1.session.id, tc, content);
+    toolHealth.because(state1.session.id, tc.toolCallId, "not-offered");
+    dispatch(
+      errorToolCall({
+        toolCallId: tc.toolCallId,
+        output: [
+          {
+            name: "Tool not available",
+            description: "Not run",
+            content,
+            icon: "problems",
+          },
+        ],
+      }),
+    );
+  }
+
+  // 1b. Tests and checks nobody asked for: said now, not after the user has approved them
+  for (const tc of selectPendingToolCalls(getState())) {
+    const { id, history } = getState().session;
+    if (changesBefore(history, tc.toolCallId)) continue;
+    // the user has started the workflow and seen this step on its card
+    if (isWorkflowCall(tc.toolCallId)) continue;
+    const content = verificationRefusal(
+      id,
+      history,
+      tc.toolCall.function.name,
+      tc.parsedArgs,
+      tc.toolCallId,
+    );
+    if (content)
+      dispatch(
+        errorToolCall({
+          toolCallId: tc.toolCallId,
+          output: [
+            {
+              name: "Not run",
+              description: "Not asked for",
+              content,
+              icon: "problems",
+            },
+          ],
+        }),
+      );
+  }
+
+  // 2. Pre-process args to catch invalid args before checking policies
+  const state2 = getState();
+  if (streamAborter.signal.aborted || !state2.session.isStreaming) {
+    return;
+  }
+  const generatedCalls2 = selectPendingToolCalls(state2);
+  await preprocessToolCalls(
+    dispatch,
+    extra.ideMessenger,
+    generatedCalls2,
+    getState,
+  );
+
+  const ways = () => waysToAsk(activeTools, getState().ui.toolSettings);
+
+  // 2b. A plan step for an edit may not be marked done before anything was changed. With other
+  // calls before it in the same step it is judged after them (see callToolById).
+  for (const tc of selectPendingToolCalls(getState())) {
+    const { id, history } = getState().session;
+    if (changesBefore(history, tc.toolCallId)) continue;
+    const problem = planProblem(id, history, tc, ways());
+    if (problem) {
+      dispatch(
+        errorToolCall({
+          toolCallId: tc.toolCallId,
+          output: [
+            {
+              name: "Plan not updated",
+              description: "Step not complete",
+              content: problem,
+              icon: "problems",
+            },
+          ],
+        }),
+      );
+    }
+  }
+
+  // 2c. Git inspection goes to the git_* tools, not to a terminal the user has to approve
+  for (const tc of selectPendingToolCalls(getState())) {
+    const name = tc.toolCall.function.name;
+    let refusal: { name: string; description: string } | undefined;
+    let content: string | undefined;
+    if (name === BuiltInToolNames.RunTerminalCommand) {
+      content = terminalGitRedirect(
+        state1.session.id,
+        getState().session.history,
+        activeTools,
+        tc.toolCallId,
+        tc.parsedArgs?.command,
+      );
+      refusal = { name: "Use the Git tools", description: "Not run" };
+    }
+    if (content && refusal) {
+      dispatch(
+        errorToolCall({
+          toolCallId: tc.toolCallId,
+          output: [{ ...refusal, content, icon: "problems" }],
+        }),
+      );
+    }
+  }
+
+  // 3. Security check: evaluate updated policies based on args
+  const state3 = getState();
+  if (streamAborter.signal.aborted || !state3.session.isStreaming) {
+    return;
+  }
+  const generatedCalls3 = selectPendingToolCalls(state3);
+  const toolPolicies = state3.ui.toolSettings;
+  const policies = await evaluateToolPolicies(
+    dispatch,
+    extra.ideMessenger,
+    activeTools,
+    generatedCalls3,
+    toolPolicies,
+  );
+  const autoApprovedPolicies = policies.filter(
+    ({ policy }) => policy === "allowedWithoutPermission",
+  );
+  const needsApprovalPolicies = policies.filter(
+    ({ policy }) => policy === "allowedWithPermission",
+  );
+
+  for (const { policy, toolCallState } of policies)
+    if (policy !== "disabled")
+      toolHealth.validated(
+        state3.session.id,
+        toolCallState.toolCallId,
+        policy === "allowedWithPermission" ? "waiting" : "not needed",
+      );
+
+  // Refused already, while others of the step still run: its result is there for the next request
+  if (selectPendingToolCalls(getState()).length > 0)
+    for (const tc of selectCurrentToolCalls(getState()))
+      if (tc.status === "errored") dispatch(streamUpdate([toolMessage(tc)]));
+
+  // 4. Execute remaining tool calls
+  if (originalToolCalls.length === 0) {
+    // The model stopped without acting. If the request was to implement something (or the
+    // plan has open steps), discard that reply and try once more with a short note.
+    if (
+      state1.session.mode === "agent" &&
+      activeTools.length > 0 &&
+      !givingUp &&
+      !streamAborter.signal.aborted
+    ) {
+      const key = nudgeKey(state1.session.id, getState().session.history);
+      const used = executionNudges.get(key) ?? 0;
+      const ended = getState().session.history;
+      const note =
+        executionNudge(ended, used) ??
+        (used < MAX_EXECUTION_NUDGES
+          ? // an untrue report is named even when the run is what comes next
+            [
+              endOfTurnProblem(
+                state1.session.id,
+                ended
+                  .slice(startHistoryLength - 1)
+                  .filter((h) => h.message.role === "assistant")
+                  .map((h) => renderChatMessage(h.message))
+                  .join("\n"),
+              ),
+              testRunDue(state1.session.id, ended, ways()),
+            ]
+              .filter(Boolean)
+              .join("\n\n") || undefined
+          : undefined);
+      if (note) {
+        executionNudges.set(key, used + 1);
+        dispatch(discardPartialStream(startHistoryLength));
+        if (startedOnEmptyAssistant) {
+          dispatch(clearAssistantPlaceholder(startHistoryLength - 1));
+        }
+        unwrapResult(
+          await dispatch(
+            streamNormalInput({
+              legacySlashCommandData,
+              depth,
+              executionNote: note,
+            }),
+          ),
+        );
+        return;
+      }
+    }
+    dispatch(setInactive());
+    runtimeTurnEnded(
+      state1.session.id,
+      getState().session.history,
+      "idle",
+      taskTurnEnded(state1.session.id, "idle"),
+    );
+  } else if (needsApprovalPolicies.length > 0) {
+    // What is allowed runs up to the first call that has to be asked for, as it would one answer
+    // at a time (an edit, then the test run the user is asked about). Behind that, only reads.
+    const firstAsked = policies.findIndex(
+      ({ policy }) => policy === "allowedWithPermission",
+    );
+    const runNow = autoApprovedPolicies.filter(
+      (p) =>
+        policies.indexOf(p) < firstAsked ||
+        (p.toolCallState.tool?.group === BUILT_IN_GROUP_NAME &&
+          p.toolCallState.tool?.readonly),
+    );
+
+    if (runNow.length > 0) {
+      const state4 = getState();
+      if (streamAborter.signal.aborted || !state4.session.isStreaming) {
+        return;
+      }
+      await runTogether(runNow, async ({ toolCallState }) => {
+        unwrapResult(
+          await dispatch(
+            callToolById({
+              toolCallId: toolCallState.toolCallId,
+              isAutoApproved: true,
+              depth: depth + 1,
+            }),
+          ),
+        );
+      });
+    }
+
+    dispatch(setInactive());
+    runtimeTurnEnded(state1.session.id, getState().session.history, "approval");
+    taskTurnEnded(state1.session.id, "approval");
+  } else {
+    // auto stream cases increase thunk depth by 1 for debugging
+    const state4 = getState();
+    const generatedCalls4 = selectPendingToolCalls(state4);
+    if (streamAborter.signal.aborted || !state4.session.isStreaming) {
+      return;
+    }
+    if (generatedCalls4.length > 0) {
+      await runTogether(generatedCalls4, async ({ toolCallId }) => {
+        unwrapResult(
+          await dispatch(
+            callToolById({
+              toolCallId,
+              isAutoApproved: true,
+              depth: depth + 1,
+            }),
+          ),
+        );
+      });
+    } else {
+      for (const { toolCallId } of originalToolCalls) {
+        unwrapResult(
+          await dispatch(
+            streamResponseAfterToolCall({
+              toolCallId,
+              depth: depth + 1,
+            }),
+          ),
+        );
+      }
+    }
+  }
+}
 
 export const streamNormalInput = createAsyncThunk<
   void,
@@ -426,6 +804,7 @@ export const streamNormalInput = createAsyncThunk<
           dispatch,
           extra.ideMessenger,
           selectPendingToolCalls(getState()),
+          getState,
         );
         // a path outside the workspace, for example, may need the user after all: then not
         const policies = await evaluateToolPolicies(
@@ -468,6 +847,61 @@ export const streamNormalInput = createAsyncThunk<
               }),
             ),
           );
+        });
+        return;
+      }
+    }
+
+    // A workflow is under way: its next steps are known, and no model has to be asked for them
+    if (state.session.mode === "agent" && !givingUp && loopRetry === 0) {
+      const { history } = getState().session;
+      const calls = nextWorkflowCalls(history);
+      if (calls) {
+        perf.count(traceSession, "llmRequests", -1);
+        dispatch(setActive());
+        const startHistoryLength = history.length;
+        dispatch(
+          streamUpdate([
+            {
+              role: "assistant",
+              content: "",
+              toolCalls: calls.map((c) => c.call),
+            },
+          ]),
+        );
+        for (const { call, problem } of calls)
+          if (problem) {
+            dispatch(
+              setToolGenerated({
+                toolCallId: call.id,
+                tools: state.config.config.tools,
+              }),
+            );
+            dispatch(
+              errorToolCall({
+                toolCallId: call.id,
+                output: [
+                  {
+                    name: "Not run",
+                    description: "A value is missing",
+                    content: problem,
+                    icon: "problems",
+                  },
+                ],
+              }),
+            );
+          }
+        await runCallsOfAnswer({
+          dispatch,
+          extra,
+          getState,
+          activeTools,
+          depth,
+          givingUp: false,
+          legacySlashCommandData,
+          streamAborter: getState().session.streamAborter,
+          startHistoryLength,
+          startedOnEmptyAssistant: false,
         });
         return;
       }
@@ -535,6 +969,7 @@ export const streamNormalInput = createAsyncThunk<
           : "") +
         (outsideNote ? `\n\n${outsideNote}` : "") +
         (note ? `\n\n${note}` : "") +
+        (state.session.mode === "agent" ? workflowNote(history) : "") +
         (loopRetry > 0 ? LOOP_RETRY_NOTE : "") +
         (executionNote ?? "") +
         (givingUp ?? "")
@@ -1026,269 +1461,17 @@ export const streamNormalInput = createAsyncThunk<
       );
     }
 
-    // Tool call sequence:
-    // 1. Mark generating tool calls as generated
-    const state1 = getState();
-    if (streamAborter.signal.aborted || !state1.session.isStreaming) {
-      return;
-    }
-    const originalToolCalls = selectCurrentToolCalls(state1);
-    answerCalled(state1.session.id, originalToolCalls.length);
-    const generatingCalls = originalToolCalls.filter(
-      (tc) => tc.status === "generating",
-    );
-    for (const { toolCallId } of generatingCalls) {
-      dispatch(
-        setToolGenerated({
-          toolCallId,
-          tools: state1.config.config.tools,
-        }),
-      );
-    }
-
-    // The turn was to end with an answer, and the model asks for one more tool anyway
-    if (givingUp && originalToolCalls.length > 0) {
-      for (const { toolCallId } of originalToolCalls)
-        dispatch(
-          errorToolCall({
-            toolCallId,
-            output: [
-              {
-                name: "Not run",
-                description: "The turn has ended",
-                content:
-                  "Not run: nothing new came of the last calls, so the turn ended here.",
-                icon: "problems",
-              },
-            ],
-          }),
-        );
-      dispatch(setInactive());
-      runtimeTurnEnded(
-        state1.session.id,
-        getState().session.history,
-        "idle",
-        taskTurnEnded(state1.session.id, "idle"),
-      );
-      return;
-    }
-
-    // 2. Pre-process args to catch invalid args before checking policies
-    const state2 = getState();
-    if (streamAborter.signal.aborted || !state2.session.isStreaming) {
-      return;
-    }
-    const generatedCalls2 = selectPendingToolCalls(state2);
-    await preprocessToolCalls(dispatch, extra.ideMessenger, generatedCalls2);
-
-    const ways = () => waysToAsk(activeTools, getState().ui.toolSettings);
-
-    // 2b. A plan step for an edit may not be marked done before anything was changed. With other
-    // calls before it in the same step it is judged after them (see callToolById).
-    for (const tc of selectPendingToolCalls(getState())) {
-      const { id, history } = getState().session;
-      if (changesBefore(history, tc.toolCallId)) continue;
-      const problem = planProblem(id, history, tc, ways());
-      if (problem) {
-        dispatch(
-          errorToolCall({
-            toolCallId: tc.toolCallId,
-            output: [
-              {
-                name: "Plan not updated",
-                description: "Step not complete",
-                content: problem,
-                icon: "problems",
-              },
-            ],
-          }),
-        );
-      }
-    }
-
-    // 2c. Chat offers only the Git tools: anything else the model names is not run
-    // 2d. Git inspection goes to the git_* tools, not to a terminal the user has to approve
-    for (const tc of selectPendingToolCalls(getState())) {
-      const name = tc.toolCall.function.name;
-      let refusal: { name: string; description: string } | undefined;
-      let content: string | undefined;
-      if (
-        state1.session.mode === "chat" &&
-        !activeTools.some((t) => t.function.name === name)
-      ) {
-        refusal = { name: "Tool not available", description: "Chat mode" };
-        content = `${name} is not available in Chat mode. Answer with the tools you have, or tell the user to switch to Agent mode.`;
-      } else if (name === BuiltInToolNames.RunTerminalCommand) {
-        content = terminalGitRedirect(
-          state1.session.id,
-          getState().session.history,
-          activeTools,
-          tc.toolCallId,
-          tc.parsedArgs?.command,
-        );
-        refusal = { name: "Use the Git tools", description: "Not run" };
-      }
-      if (content && refusal) {
-        dispatch(
-          errorToolCall({
-            toolCallId: tc.toolCallId,
-            output: [{ ...refusal, content, icon: "problems" }],
-          }),
-        );
-      }
-    }
-
-    // 3. Security check: evaluate updated policies based on args
-    const state3 = getState();
-    if (streamAborter.signal.aborted || !state3.session.isStreaming) {
-      return;
-    }
-    const generatedCalls3 = selectPendingToolCalls(state3);
-    const toolPolicies = state3.ui.toolSettings;
-    const policies = await evaluateToolPolicies(
+    await runCallsOfAnswer({
       dispatch,
-      extra.ideMessenger,
+      extra,
+      getState,
       activeTools,
-      generatedCalls3,
-      toolPolicies,
-    );
-    const autoApprovedPolicies = policies.filter(
-      ({ policy }) => policy === "allowedWithoutPermission",
-    );
-    const needsApprovalPolicies = policies.filter(
-      ({ policy }) => policy === "allowedWithPermission",
-    );
-
-    // Refused already, while others of the step still run: its result is there for the next request
-    if (selectPendingToolCalls(getState()).length > 0)
-      for (const tc of selectCurrentToolCalls(getState()))
-        if (tc.status === "errored") dispatch(streamUpdate([toolMessage(tc)]));
-
-    // 4. Execute remaining tool calls
-    if (originalToolCalls.length === 0) {
-      // The model stopped without acting. If the request was to implement something (or the
-      // plan has open steps), discard that reply and try once more with a short note.
-      if (
-        state1.session.mode === "agent" &&
-        activeTools.length > 0 &&
-        !givingUp &&
-        !streamAborter.signal.aborted
-      ) {
-        const key = nudgeKey(state1.session.id, getState().session.history);
-        const used = executionNudges.get(key) ?? 0;
-        const ended = getState().session.history;
-        const note =
-          executionNudge(ended, used) ??
-          (used < MAX_EXECUTION_NUDGES
-            ? // an untrue report is named even when the run is what comes next
-              [
-                endOfTurnProblem(
-                  state1.session.id,
-                  ended
-                    .slice(startHistoryLength - 1)
-                    .filter((h) => h.message.role === "assistant")
-                    .map((h) => renderChatMessage(h.message))
-                    .join("\n"),
-                ),
-                testRunDue(state1.session.id, ended, ways()),
-              ]
-                .filter(Boolean)
-                .join("\n\n") || undefined
-            : undefined);
-        if (note) {
-          executionNudges.set(key, used + 1);
-          dispatch(discardPartialStream(startHistoryLength));
-          if (startedOnEmptyAssistant) {
-            dispatch(clearAssistantPlaceholder(startHistoryLength - 1));
-          }
-          unwrapResult(
-            await dispatch(
-              streamNormalInput({
-                legacySlashCommandData,
-                depth,
-                executionNote: note,
-              }),
-            ),
-          );
-          return;
-        }
-      }
-      dispatch(setInactive());
-      runtimeTurnEnded(
-        state1.session.id,
-        getState().session.history,
-        "idle",
-        taskTurnEnded(state1.session.id, "idle"),
-      );
-    } else if (needsApprovalPolicies.length > 0) {
-      // What is allowed runs up to the first call that has to be asked for, as it would one answer
-      // at a time (an edit, then the test run the user is asked about). Behind that, only reads.
-      const firstAsked = policies.findIndex(
-        ({ policy }) => policy === "allowedWithPermission",
-      );
-      const runNow = autoApprovedPolicies.filter(
-        (p) =>
-          policies.indexOf(p) < firstAsked ||
-          (p.toolCallState.tool?.group === BUILT_IN_GROUP_NAME &&
-            p.toolCallState.tool?.readonly),
-      );
-
-      if (runNow.length > 0) {
-        const state4 = getState();
-        if (streamAborter.signal.aborted || !state4.session.isStreaming) {
-          return;
-        }
-        await runTogether(runNow, async ({ toolCallState }) => {
-          unwrapResult(
-            await dispatch(
-              callToolById({
-                toolCallId: toolCallState.toolCallId,
-                isAutoApproved: true,
-                depth: depth + 1,
-              }),
-            ),
-          );
-        });
-      }
-
-      dispatch(setInactive());
-      runtimeTurnEnded(
-        state1.session.id,
-        getState().session.history,
-        "approval",
-      );
-      taskTurnEnded(state1.session.id, "approval");
-    } else {
-      // auto stream cases increase thunk depth by 1 for debugging
-      const state4 = getState();
-      const generatedCalls4 = selectPendingToolCalls(state4);
-      if (streamAborter.signal.aborted || !state4.session.isStreaming) {
-        return;
-      }
-      if (generatedCalls4.length > 0) {
-        await runTogether(generatedCalls4, async ({ toolCallId }) => {
-          unwrapResult(
-            await dispatch(
-              callToolById({
-                toolCallId,
-                isAutoApproved: true,
-                depth: depth + 1,
-              }),
-            ),
-          );
-        });
-      } else {
-        for (const { toolCallId } of originalToolCalls) {
-          unwrapResult(
-            await dispatch(
-              streamResponseAfterToolCall({
-                toolCallId,
-                depth: depth + 1,
-              }),
-            ),
-          );
-        }
-      }
-    }
+      depth,
+      givingUp: !!givingUp,
+      legacySlashCommandData,
+      streamAborter,
+      startHistoryLength,
+      startedOnEmptyAssistant,
+    });
   },
 );

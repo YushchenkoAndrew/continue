@@ -6,7 +6,7 @@ import { GitRepo, listRepos } from "../git/gitCore";
 import { gitDirs, headOf } from "../git/head";
 import { BuiltInToolNames as T } from "../tools/builtIn";
 import { EvidenceVersion, RepoVersion } from "./evidence";
-import { resolveRelativePathInDir } from "./ideUtils";
+import { findInWorkspace } from "./workspacePath";
 
 /**
  * Cheap versions of what tool results depend on: a counter for the files of the workspace, and the
@@ -79,7 +79,8 @@ export async function toolChangedWorkspace(
   if (HARMLESS.has(tool) || (watched && WATCHED_ONLY.has(tool))) return;
   const file =
     tool === T.CreateNewFile && typeof args?.filepath === "string"
-      ? await resolveRelativePathInDir(args.filepath, ide).catch(
+      ? await findInWorkspace(args.filepath, ide).then(
+          (f) => f.uri,
           () => undefined,
         )
       : undefined;

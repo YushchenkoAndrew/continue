@@ -59,3 +59,22 @@ export function headOf(root: string): { commit?: string; branch?: string } {
     branch: ref.replace(/^refs\/heads\//, ""),
   };
 }
+
+/** What has been begun in the repository and not finished: until then HEAD and files are in between. */
+export function operationOf(root: string): string | undefined {
+  const dirs = gitDirs(root);
+  if (!dirs) return undefined;
+  const has = (name: string) => fs.existsSync(path.join(dirs.own, name));
+  if (has("rebase-merge") || has("rebase-apply")) return "rebase";
+  if (has("MERGE_HEAD")) return "merge";
+  if (has("CHERRY_PICK_HEAD")) return "cherry-pick";
+  if (has("REVERT_HEAD")) return "revert";
+  if (has("BISECT_LOG")) return "bisect";
+  return undefined;
+}
+
+/** Only the newest commits are here: what a log ends with is not the beginning of the history. */
+export function isShallow(root: string): boolean {
+  const dirs = gitDirs(root);
+  return !!dirs && fs.existsSync(path.join(dirs.common, "shallow"));
+}

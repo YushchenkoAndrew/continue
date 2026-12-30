@@ -1,5 +1,4 @@
 import { ContinueErrorReason } from "core/util/errors";
-import * as ideUtils from "core/util/ideUtils";
 import { beforeEach, describe, expect, it, Mock, vi } from "vitest";
 import { applyForEditTool } from "../../redux/thunks/handleApplyStateUpdate";
 import { ClientToolExtras } from "./callClientTool";
@@ -9,8 +8,15 @@ vi.mock("uuid", () => ({
   v4: vi.fn(() => "test-uuid"),
 }));
 
-vi.mock("core/util/ideUtils", () => ({
-  resolveRelativePathInDir: vi.fn(),
+/** The URI of the file, or nothing when there is none. */
+const uriOf = vi.hoisted(() => vi.fn());
+vi.mock("core/util/workspacePath", async (original) => ({
+  ...(await original<object>()),
+  findInWorkspace: async (path: string, ide: unknown) => ({
+    path,
+    outside: false,
+    uri: await uriOf(path, ide),
+  }),
 }));
 
 vi.mock("../../redux/thunks/handleApplyStateUpdate", () => ({
@@ -19,13 +25,13 @@ vi.mock("../../redux/thunks/handleApplyStateUpdate", () => ({
 
 describe("multiEditImpl GUI specific", () => {
   let mockExtras: ClientToolExtras;
-  let mockResolveRelativePathInDir: Mock;
+  let mockUriOf: Mock;
   let mockApplyForEditTool: Mock;
 
   beforeEach(() => {
     vi.clearAllMocks();
 
-    mockResolveRelativePathInDir = vi.mocked(ideUtils.resolveRelativePathInDir);
+    mockUriOf = uriOf;
     mockApplyForEditTool = vi.mocked(applyForEditTool);
 
     mockExtras = {
@@ -59,7 +65,7 @@ describe("multiEditImpl GUI specific", () => {
     });
 
     it("should throw if file does not exist in workspace", async () => {
-      mockResolveRelativePathInDir.mockResolvedValue(null);
+      mockUriOf.mockResolvedValue(null);
 
       await expect(
         multiEditImpl(
@@ -80,9 +86,7 @@ describe("multiEditImpl GUI specific", () => {
 
   describe("GUI integration", () => {
     beforeEach(() => {
-      mockResolveRelativePathInDir.mockResolvedValue(
-        "file:///dir/test/file.txt",
-      );
+      mockUriOf.mockResolvedValue("file:///dir/test/file.txt");
     });
 
     it("should read file from IDE and dispatch edit", async () => {
@@ -132,9 +136,7 @@ describe("multiEditImpl GUI specific", () => {
 
   describe("return value", () => {
     it("should return structure for async completion", async () => {
-      mockResolveRelativePathInDir.mockResolvedValue(
-        "file:///dir/test/file.txt",
-      );
+      mockUriOf.mockResolvedValue("file:///dir/test/file.txt");
       mockExtras.ideMessenger.ide.readFile = vi.fn().mockResolvedValue("test");
 
       const result = await multiEditImpl(

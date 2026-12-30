@@ -1,0 +1,341 @@
+import type { Tool } from "..";
+import { ContinueError, ContinueErrorReason } from "../util/errors";
+import { BUILT_IN_GROUP_NAME, BuiltInToolNames as T } from "./builtIn";
+import { normalizeEditArgs } from "./editArgs";
+
+/**
+ * The arguments of a built-in tool against what the tool says it takes.
+ *
+ * Every tool goes through this, before the user is asked and before anything runs. A value is put
+ * into the type of the schema where it can only mean one thing ("3" is 3, one file is a list of
+ * one). Everything else is an error that names the argument and what belongs there: a default in
+ * place of a value the model did send would run something it did not ask for.
+ */
+
+const PATH = ["path", "file_path", "filePath", "file", "filename"];
+const FROM = ["start_line", "startline", "start", "from"];
+const TO = ["end_line", "endline", "end", "to"];
+const LIMIT = ["max_results", "maxResults", "max_count", "count"];
+
+/** Other names the same argument goes by, for the tools that only look. */
+const NAMES: Record<string, Record<string, string[]>> = {
+  [T.ReadFile]: { filepath: PATH, startLine: FROM, endLine: TO },
+  [T.ReadFileRange]: { filepath: PATH, startLine: FROM, endLine: TO },
+  [T.FileOutline]: { filepath: PATH },
+  [T.ReadSymbol]: { filepath: PATH, symbol: ["name", "symbolName"] },
+  [T.LSTool]: { dirPath: ["path", "directory", "dir", "dir_path", "folder"] },
+  [T.ViewSubdirectory]: { directory_path: ["path", "directory", "dirPath"] },
+  [T.GrepSearch]: { query: ["pattern", "regex", "search"] },
+  [T.FileGlobSearch]: { pattern: ["glob", "query"] },
+  [T.RunTerminalCommand]: { command: ["cmd"] },
+  [T.DependencyGraph]: { target: ["filepath", ...PATH] },
+  [T.GitBlame]: { start_line: ["startLine"], end_line: ["endLine"] },
+  [T.GitLog]: { limit: LIMIT },
+  [T.GitSearchCommits]: { limit: LIMIT },
+  [T.GitFileHistory]: { limit: LIMIT, path: ["filepath", "file_path", "file"] },
+};
+for (const name of [
+  T.FindDefinition,
+  T.FindReferences,
+  T.GetTypeDefinition,
+  T.GetImplementations,
+  T.GetHoverInfo,
+  T.GetCallHierarchy,
+  T.RenameSymbol,
+])
+  NAMES[name] = { filepath: PATH };
+
+/** Used between parts of the extension, not told to the model. */
+const INTERNAL: Record<string, string[]> = {
+  [T.ReadFile]: ["exact"],
+  [T.GrepSearch]: ["splitByFile"],
+};
+
+/** What models add to any call to say why: it changes nothing. */
+const ONLY_WORDS =
+  /^(purpose|explanation|description|reason|reasoning|thoughts?|comment|toolSummary|requestSmartEdit|instructions?)$/i;
+
+const EDIT_TOOLS: ReadonlySet<string> = new Set([
+  T.MultiEdit,
+  T.SingleFindAndReplace,
+  T.ReplaceLines,
+  T.InsertLines,
+  T.ApplyPatch,
+  T.CreateNewFile,
+  T.EditExistingFile,
+]);
+
+/** Missing, the tool itself says more about them than that. */
+const OWN_MESSAGE = new Set(["edits", "patch"]);
+
+type Args = Record<string, any>;
+interface Schema {
+  type?: string | string[];
+  properties?: Record<string, Schema>;
+  required?: string[];
+  items?: Schema;
+  enum?: unknown[];
+}
+
+const isObject = (x: unknown): x is Args =>
+  !!x && typeof x === "object" && !Array.isArray(x);
+const isMissing = (x: unknown) => x === undefined || x === null;
+
+const shown = (x: unknown) => {
+  const s = typeof x === "string" ? `"${x}"` : JSON.stringify(x);
+  return s.length > 60 ? `${s.slice(0, 60)}…` : s;
+};
+
+class NotValid extends Error {}
+
+function typed(value: unknown, schema: Schema, at: string): unknown {
+  if (Array.isArray(schema.type)) {
+    // one of several types: the first that fits as it is, else the first it can be put into
+    let first: unknown;
+    for (const type of schema.type) {
+      try {
+        const v = typed(value, { ...schema, type }, at);
+        if (v === value) return v;
+        first ??= v;
+      } catch (e) {
+        if (!(e instanceof NotValid)) throw e;
+      }
+    }
+    if (first !== undefined) return first;
+    throw new NotValid(
+      `\`${at}\` must be ${schema.type.join(" or ")}, not ${shown(value)}`,
+    );
+  }
+  const wrong = (what: string) =>
+    new NotValid(`\`${at}\` must be ${what}, not ${shown(value)}`);
+  switch (schema.type) {
+    case "string": {
+      if (typeof value === "number" || typeof value === "boolean")
+        value = String(value);
+      if (typeof value !== "string") throw wrong("text");
+      if (schema.enum && !schema.enum.includes(value)) {
+        const same = schema.enum.find(
+          (e) => String(e).toLowerCase() === String(value).trim().toLowerCase(),
+        );
+        if (same === undefined)
+          throw wrong(`one of ${schema.enum.map((e) => `"${e}"`).join(", ")}`);
+        return same;
+      }
+      return value;
+    }
+    case "integer":
+    case "number": {
+      const n =
+        typeof value === "string" && /^\s*-?\d+(\.0*)?\s*$/.test(value)
+          ? Number(value)
+          : value;
+      // every number of the built-in tools counts something: lines, results, steps
+      if (typeof n !== "number" || !Number.isSafeInteger(n))
+        throw wrong("a whole number");
+      return n;
+    }
+    case "boolean": {
+      const word =
+        typeof value === "string" ? value.trim().toLowerCase() : value;
+      if (word === true || word === "true") return true;
+      if (word === false || word === "false") return false;
+      throw wrong("true or false");
+    }
+    case "array": {
+      let list = value;
+      if (typeof list === "string" && /^\s*\[/.test(list)) {
+        try {
+          list = JSON.parse(list);
+        } catch {
+          throw wrong("a list");
+        }
+      }
+      if (!Array.isArray(list)) {
+        if (typeof list === "string" && !list.trim()) return [];
+        list = [list];
+      }
+      const { items } = schema;
+      return items
+        ? (list as unknown[]).map((x, i) => typed(x, items, `${at}[${i}]`))
+        : list;
+    }
+    case "object": {
+      let object = value;
+      if (typeof object === "string" && /^\s*\{/.test(object)) {
+        try {
+          object = JSON.parse(object);
+        } catch {
+          throw wrong("an object");
+        }
+      }
+      if (!isObject(object)) throw wrong("an object");
+      return fields(object, schema, `${at}.`);
+    }
+    default:
+      return value;
+  }
+}
+
+function fields(args: Args, schema: Schema, prefix = ""): Args {
+  const out: Args = {};
+  for (const [name, value] of Object.entries(args)) {
+    // "not given": only a missing argument has a default
+    if (isMissing(value)) continue;
+    const s = schema.properties?.[name];
+    out[name] = s ? typed(value, s, `${prefix}${name}`) : value;
+  }
+  for (const name of schema.required ?? [])
+    if (isMissing(out[name]))
+      throw new NotValid(
+        `\`${prefix}${name}\` is missing${schema.properties?.[name]?.type ? ` (${schema.properties[name].type})` : ""}`,
+      );
+  return out;
+}
+
+function renamed(tool: string, args: Args): Args {
+  const names = NAMES[tool];
+  if (!names) return args;
+  const out = { ...args };
+  for (const [name, others] of Object.entries(names)) {
+    if (!isMissing(out[name])) continue;
+    const other = others.find((o) => !(o in names) && !isMissing(out[o]));
+    if (!other) continue;
+    out[name] = out[other];
+    delete out[other];
+  }
+  return out;
+}
+
+export interface CheckedArgs {
+  args: Args;
+  /** Sent, but nothing this tool knows: the result does not take them into account. */
+  ignored: string[];
+}
+
+/**
+ * The arguments as the tool takes them, or an error that says what is wrong with them. Arguments
+ * the tool does not have are refused where something would run or change without them, and named
+ * next to the result where the tool only looks.
+ */
+export function checkArgs(
+  tool: Pick<Tool, "function" | "readonly" | "group" | "defaultToolPolicy">,
+  given: unknown,
+): CheckedArgs {
+  const { name } = tool.function;
+  const parameters: NonNullable<Tool["function"]["parameters"]> | undefined =
+    tool.function.parameters;
+  const fail = (what: string) => {
+    const takes = Object.entries(
+      (parameters?.properties ?? {}) as Record<string, Schema>,
+    ).map(
+      ([n, s]) =>
+        `${n}${parameters?.required?.includes(n) ? "" : "?"}: ${s.enum ? s.enum.map((e) => `"${e}"`).join("|") : s.type}`,
+    );
+    return new ContinueError(
+      ContinueErrorReason.InvalidArguments,
+      `${what}. Nothing was run. ${name} takes {${takes.join(", ")}}.`,
+    );
+  };
+  if (!isMissing(given) && !isObject(given))
+    throw fail(`The arguments must be an object, not ${shown(given)}`);
+  // the others have a server or a runtime of their own that checks them
+  if (tool.group !== BUILT_IN_GROUP_NAME || !parameters)
+    return { args: (given ?? {}) as Args, ignored: [] };
+
+  // how an edit is written has its own checks, which say what to correct in the text
+  if (EDIT_TOOLS.has(name)) {
+    const args = normalizeEditArgs(name, given ?? {});
+    for (const n of Object.keys(args)) if (isMissing(args[n])) delete args[n];
+    const props = (parameters.properties ?? {}) as Record<string, Schema>;
+    const unknown = unknownOf(name, args, props);
+    if (unknown.length) throw fail(notKnown(name, unknown));
+    try {
+      for (const n of parameters.required ?? [])
+        if (isMissing(args[n]) && !OWN_MESSAGE.has(n))
+          throw new NotValid(`\`${n}\` is missing`);
+      if ("filepath" in props && typeof args.filepath !== "string")
+        throw new NotValid(
+          `\`filepath\` must be text, not ${shown(args.filepath)}`,
+        );
+      for (const [n, s] of Object.entries(props)) {
+        if (isMissing(args[n]) || s.type === "array") continue;
+        // contents of a JSON file that were read as JSON on the way
+        if (
+          n === "contents" &&
+          typeof args[n] === "object" &&
+          /\.json[c5]?$/i.test(args.filepath)
+        )
+          args[n] = `${JSON.stringify(args[n], null, 2)}\n`;
+        else if (s.type === "string" && typeof args[n] !== "string")
+          throw new NotValid(`\`${n}\` must be text, not ${shown(args[n])}`);
+        else args[n] = typed(args[n], s, n);
+      }
+    } catch (e) {
+      if (e instanceof NotValid) throw fail(e.message);
+      throw e;
+    }
+    return { args, ignored: [] };
+  }
+
+  const args = renamed(name, (given ?? {}) as Args);
+  let out: Args;
+  try {
+    out = fields(args, parameters as Schema);
+  } catch (e) {
+    if (e instanceof NotValid) throw fail(e.message);
+    throw e;
+  }
+  const unknown = unknownOf(name, out, parameters.properties ?? {});
+  if (
+    unknown.length &&
+    !tool.readonly &&
+    tool.defaultToolPolicy !== "allowedWithoutPermission"
+  )
+    throw fail(notKnown(name, unknown));
+  for (const n of unknown) delete out[n];
+  return { args: out, ignored: unknown };
+}
+
+const notKnown = (tool: string, names: string[]) =>
+  `${tool} has no argument ${names.map((n) => `\`${n}\``).join(", ")}${
+    tool === T.RunTerminalCommand &&
+    names.some((n) => /cwd|dir|folder/i.test(n))
+      ? " (for another folder, begin the command with `cd <folder> &&`)"
+      : ""
+  }`;
+
+function unknownOf(tool: string, args: Args, known: object): string[] {
+  const unknown: string[] = [];
+  for (const n of Object.keys(args)) {
+    if (n in known || INTERNAL[tool]?.includes(n)) continue;
+    if (ONLY_WORDS.test(n)) delete args[n];
+    else unknown.push(n);
+  }
+  return unknown;
+}
+
+/** The same without an error: what is not valid stays, for the check that reports it. */
+export function settleArgs(
+  tool: Parameters<typeof checkArgs>[0] | undefined,
+  name: string,
+  given: unknown,
+): Args {
+  if (tool?.group === BUILT_IN_GROUP_NAME) {
+    try {
+      const { args, ignored } = checkArgs(tool, given);
+      return ignored.length
+        ? {
+            ...args,
+            ...Object.fromEntries(ignored.map((n) => [n, (given as Args)[n]])),
+          }
+        : args;
+    } catch {
+      // reported when the call is checked
+    }
+  }
+  const args = normalizeEditArgs(name, given);
+  return isObject(args) ? args : {};
+}
+
+export const ignoredNote = (tool: string, ignored: string[]) =>
+  `Note: ${notKnown(tool, ignored)}. The result above does not take ${ignored.length === 1 ? "it" : "them"} into account.`;

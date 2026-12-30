@@ -31,7 +31,7 @@ import { IdeMessengerContext } from "../../../context/IdeMessenger";
 import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
 import { updateConfig } from "../../../redux/slices/configSlice";
 import { ConfigHeader } from "../components/ConfigHeader";
-import { CustomToolsSection } from "../components/CustomToolsSection";
+import { CapabilitiesSection } from "../components/CapabilitiesSection";
 import { ToolPoliciesGroup } from "../components/ToolPoliciesGroup";
 
 interface MCPServerStatusProps {
@@ -490,7 +490,7 @@ export function ToolsSection() {
           allToolsOff={allToolsOff}
           duplicateDetection={duplicateDetection}
         />
-        <CustomToolsSection />
+        <CapabilitiesSection />
         <ConfigHeader
           className="pr-2"
           title="MCP Servers"

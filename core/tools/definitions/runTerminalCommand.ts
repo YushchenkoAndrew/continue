@@ -1,5 +1,6 @@
 import os from "os";
 import { Tool } from "../..";
+import { PURPOSE } from "../approval/plan";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 import {
   evaluateTerminalCommandSecurity,
@@ -47,6 +48,7 @@ export const runTerminalCommandTool: Tool = {
           description:
             "The command to run. This will be passed directly into the IDE shell.",
         },
+        purpose: PURPOSE,
         waitForCompletion: {
           type: "boolean",
           description:

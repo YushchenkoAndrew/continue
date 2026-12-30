@@ -13,6 +13,7 @@ import { useAppSelector } from "../redux/hooks";
 const STOPPABLE = new Set<string>([
   BuiltInToolNames.RunTests,
   BuiltInToolNames.RunChecks,
+  BuiltInToolNames.RunTerminalCommand,
 ]);
 
 /** The user stopped: scripts and test runs that are still going on end now, not at their time limit. */
@@ -23,12 +24,18 @@ export function endCustomTools(
 ) {
   for (const call of history.flatMap((h) => h.toolCallStates ?? []))
     if (
-      call.status === "calling" &&
-      (call.tool?.group === CUSTOM_TOOL_GROUP ||
-        STOPPABLE.has(call.toolCall.function.name)) &&
-      (!only || call.toolCallId === only)
+      (!only || call.toolCallId === only) &&
+      (call.status === "calling"
+        ? // a script, or a call to a server (MCP, HTTP)
+          !!call.tool?.uri || STOPPABLE.has(call.toolCall.function.name)
+        : // waits for the user: what was shown for it can no longer be approved
+          call.status === "generated" && !!call.processedArgs?.plan)
     )
-      m.post("tools/cancel", { toolCallId: call.toolCallId });
+      m.post("tools/cancel", {
+        toolCallId: call.toolCallId,
+        // a no to this one, not a stop of everything
+        ...(only && call.status === "generated" && { rejected: true }),
+      });
 }
 
 /** The user's tools, asked for again whenever the config was loaded, which every change leads to. */
@@ -63,6 +70,7 @@ export function useCustomTools() {
         path: t.path,
         approve,
         permissions: t.permissions,
+        hash: t.hash,
       }),
     );
   return { m, list, load, error, act, decide };

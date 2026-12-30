@@ -10,6 +10,7 @@ import {
   openedFilesLruCache,
   prevFilepaths,
 } from "./autocomplete/util/openedFilesLruCache";
+import { isSecurityConcern } from "./indexing/ignore";
 import { ConfigHandler } from "./config/ConfigHandler";
 import { addModel, deleteModel } from "./config/util";
 import { DevDataSqliteDb } from "./data/devdataSqlite";
@@ -25,11 +26,14 @@ import { createNewPromptFileV2 } from "./promptFiles/createNewPromptFile";
 import { inspectChanges } from "./edit/journal/inspect";
 import { pathToFileURL } from "node:url";
 import type { ToolPolicy } from "@continuedev/terminal-security";
+import { CapabilityManager } from "./capabilities/manager";
 import { CustomToolManager } from "./tools/custom/manager";
 import { getTaskJournal } from "./edit/journal";
 import type { TaskRef } from "./edit/journal/types";
 import { BuiltInToolNames } from "./tools/builtIn";
-import { callTool } from "./tools/callTool";
+import { checkCall, runCall } from "./tools/approval/boundary";
+import { Approval, dropPlan } from "./tools/approval/registry";
+import { cancelRemoteCall } from "./tools/callTool";
 import { ChatDescriber } from "./util/chatDescriber";
 import { compactConversation } from "./util/conversationCompaction";
 import { GlobalContext } from "./util/GlobalContext";
@@ -68,6 +72,7 @@ import {
   RangeInFile,
   Tool,
   ToolCall,
+  ToolExtras,
   type ContextItem,
   type IDE,
 } from ".";
@@ -177,7 +182,7 @@ export class Core {
       );
 
       CustomToolManager.getInstance().onChange = () =>
-        void this.configHandler.reloadConfig("Custom tools changed");
+        this.configHandler.reloadConfig("Custom tools changed");
 
       MCPManagerSingleton.getInstance().onConnectionsRefreshed = () => {
         void this.configHandler.reloadConfig("MCP Connections refreshed");
@@ -1151,20 +1156,45 @@ export class Core {
       return { url: "" };
     });
 
-    on("tools/call", async ({ data: { toolCall, task, ledgerId, policies } }) =>
-      this.handleToolCall(toolCall, task, ledgerId, policies),
+    on(
+      "tools/call",
+      async ({ data: { toolCall, task, ledgerId, policies, approval } }) =>
+        this.handleToolCall(toolCall, task, ledgerId, policies, approval),
     );
 
-    on("tools/cancel", ({ data: { toolCallId } }) => {
+    on("tools/cancel", async ({ data: { toolCallId, rejected } }) => {
       CustomToolManager.getInstance().cancel(toolCallId);
       cancelVerification(toolCallId);
+      cancelRemoteCall(toolCallId);
+      void killTerminalProcess(toolCallId);
+      const plan = dropPlan(toolCallId);
+      if (rejected && plan?.run.by === "capability")
+        await CapabilityManager.getInstance().rejected(this.ide, plan.run);
     });
     on("tests/rawOutput", ({ data: { logId } }) => rawTestOutput(logId));
 
+    const capabilities = CapabilityManager.getInstance();
+    on("capabilities/list", () => capabilities.list(this.ide));
+    on("capabilities/plan", async ({ data }) => {
+      const { run, facts } = await capabilities.plan(this.ide, data);
+      return { ...facts, hash: run.hash };
+    });
+    on("capabilities/apply", async ({ data: { hash, ...change } }) => {
+      const { run } = await capabilities.plan(this.ide, change);
+      if (run.hash !== hash)
+        throw new Error("It has changed since. Look at it again.");
+      return capabilities.apply(this.ide, run);
+    });
+    on("capabilities/validate", ({ data: { kind, name } }) =>
+      capabilities.validate(this.ide, kind, name),
+    );
+    on("capabilities/dropDraft", ({ data: { kind, name } }) =>
+      capabilities.dropDraft(this.ide, kind, name),
+    );
     const customTools = CustomToolManager.getInstance();
     on("customTools/list", () => customTools.list());
-    on("customTools/decide", ({ data: { path, approve, permissions } }) =>
-      customTools.decide(path, approve, permissions),
+    on("customTools/decide", ({ data: { path, approve, permissions, hash } }) =>
+      customTools.decide(path, approve, permissions, hash),
     );
     on("customTools/setEnabled", ({ data: { path, enabled } }) =>
       customTools.setEnabled(path, enabled),
@@ -1191,7 +1221,10 @@ export class Core {
 
         // Extract display value for specific tools
         let displayValue: string | undefined;
-        if (toolName === "runTerminalCommand" && parsedArgs.command) {
+        if (
+          toolName === BuiltInToolNames.RunTerminalCommand &&
+          parsedArgs.command
+        ) {
           displayValue = parsedArgs.command as string;
         }
 
@@ -1207,7 +1240,8 @@ export class Core {
       },
     );
 
-    on("tools/preprocessArgs", async ({ data: { toolName, args } }) => {
+    on("tools/preprocessArgs", async ({ data }) => {
+      const { toolName, args, toolCallId } = data;
       const { config } = await this.configHandler.loadConfig();
       if (!config) {
         throw new Error("Config not loaded");
@@ -1219,9 +1253,12 @@ export class Core {
       }
 
       try {
-        const preprocessedArgs = await tool.preprocessArgs?.(args, {
-          ide: this.ide,
-        });
+        const preprocessedArgs = await checkCall(
+          tool,
+          args,
+          this.ide,
+          toolCallId,
+        );
         return {
           preprocessedArgs,
         };
@@ -1232,6 +1269,13 @@ export class Core {
           e instanceof Error
             ? e.message
             : `Error preprocessing tool call args for ${toolName}\n${JSON.stringify(args)}`;
+        // the message of a failed edit shows the lines around it: not from a file with secrets
+        if (
+          typeof args?.filepath === "string" &&
+          isSecurityConcern(args.filepath)
+        ) {
+          errorMessage = errorMessage.split("\n")[0];
+        }
         return {
           preprocessedArgs: undefined,
           errorReason,
@@ -1298,6 +1342,7 @@ export class Core {
     task?: TaskRef,
     ledgerId?: string,
     toolPolicies?: Record<string, ToolPolicy>,
+    approval?: Approval,
   ) {
     const { config } = await this.configHandler.loadConfig();
     if (!config) {
@@ -1324,10 +1369,8 @@ export class Core {
       this.messenger.send("toolCallPartialOutput", params);
     };
 
-    await this.noteUntrackedTool(tool, task);
-
     const startedAt = Date.now();
-    const result = await callTool(tool, toolCall, {
+    const extras: ToolExtras = {
       task,
       ledgerId,
       toolPolicies,
@@ -1340,15 +1383,24 @@ export class Core {
       toolCallId: toolCall.id,
       onPartialOutput,
       codeBaseIndexer: this.codeBaseIndexer,
-    });
+    };
+    const result = await runCall(tool, toolCall, extras, approval);
+    if ("ask" in result) return result;
 
-    // whatever it did, results from before it are not taken for current ones
-    if (!tool.readonly)
-      await toolChangedWorkspace(
-        this.ide,
-        tool.function.name,
-        safeParseToolCallArgs(toolCall),
-      );
+    // the call has been made: nothing that goes wrong after it may hide its result
+    try {
+      await this.noteUntrackedTool(tool, task);
+
+      // whatever it did, results from before it are not taken for current ones
+      if (!tool.readonly)
+        await toolChangedWorkspace(
+          this.ide,
+          tool.function.name,
+          safeParseToolCallArgs(toolCall),
+        );
+    } catch (e) {
+      console.warn(`After ${tool.function.name}:`, e);
+    }
 
     // time spent in core, so the GUI can tell tool work from messaging overhead
     return { ...result, durationMs: Date.now() - startedAt };

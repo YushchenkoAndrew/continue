@@ -1,4 +1,5 @@
 import { Tool } from "../..";
+import { PURPOSE } from "../approval/plan";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 
 const ONLY_WHEN_ASKED = "Use only when the user asked for it.";
@@ -47,6 +48,7 @@ export const runTestsTool: Tool = {
           description: "Test files to run",
         },
         name: { type: "string", description: "Test name filter" },
+        purpose: PURPOSE,
         logId: {
           type: "string",
           description: "Read a previous run's full log instead",
@@ -80,6 +82,7 @@ export const runChecksTool: Tool = {
           items: { type: "string" },
           description: "Limit to these files when supported",
         },
+        purpose: PURPOSE,
         logId: {
           type: "string",
           description: "Read a previous run's full log instead",

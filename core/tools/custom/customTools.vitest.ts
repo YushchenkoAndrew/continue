@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   afterAll,
   afterEach,
@@ -226,11 +227,11 @@ describe("reload", () => {
     await manager.refresh();
     const changes = vi.fn();
     manager.onChange = changes;
-    const file = put(REPO_TOOLS, "t.js", script("t"));
+    const file = put(HOME_TOOLS, "t.js", script("t"));
     await until(() => !!info("t"));
     await manager.decide(file, true, []);
     expect(offered()).toEqual(["t"]);
-    put(REPO_TOOLS, "t.js", script("renamed"));
+    put(HOME_TOOLS, "t.js", script("renamed"));
     await until(() => offered()[0] === "renamed");
     fs.rmSync(file);
     await until(() => manager.list().tools.length === 0);
@@ -238,15 +239,15 @@ describe("reload", () => {
   });
 
   it("only changed scripts are loaded, and reloading registers nothing twice", async () => {
-    put(REPO_TOOLS, "a.js", script("a"));
-    put(REPO_TOOLS, "b.js", script("b"));
+    put(HOME_TOOLS, "a.js", script("a"));
+    put(HOME_TOOLS, "b.js", script("b"));
     await approve("a");
     await approve("b");
     const loaded = vi.spyOn(sandbox, "describeScript");
     const reads = () => loaded.mock.calls.length;
     for (let i = 0; i < 5; i++) expect(await manager.refresh()).toBe(false);
     expect(reads()).toBe(0);
-    put(REPO_TOOLS, "b.js", script("b", "return 22"));
+    put(HOME_TOOLS, "b.js", script("b", "return 22"));
     await manager.refresh();
     expect(reads()).toBe(1);
     loaded.mockRestore();
@@ -256,14 +257,14 @@ describe("reload", () => {
 
   it("a run keeps the version it started with; the next one has the new", async () => {
     put(
-      REPO_TOOLS,
+      HOME_TOOLS,
       "t.js",
       script("t", "await context.sleep(400); return 'old'"),
     );
     await approve("t");
     const running = call("t");
     await new Promise((r) => setTimeout(r, 200));
-    put(REPO_TOOLS, "t.js", script("t", "return 'new version'"));
+    put(HOME_TOOLS, "t.js", script("t", "return 'new version'"));
     await manager.refresh();
     expect((await call("t")).text).toBe("new version");
     expect((await running).text).toBe("old");
@@ -311,10 +312,10 @@ describe("approval", () => {
         "needs-approval",
       ],
     ];
-    put(REPO_TOOLS, "t.js", script("t", "return 1", versions[0][0]));
+    put(HOME_TOOLS, "t.js", script("t", "return 1", versions[0][0]));
     await approve("t");
     for (const [more, status] of versions) {
-      put(REPO_TOOLS, "t.js", script("t", "return 1", more));
+      put(HOME_TOOLS, "t.js", script("t", "return 1", more));
       await manager.refresh();
       expect(info("t").status, more).toBe(status);
     }
@@ -323,21 +324,43 @@ describe("approval", () => {
     // approved as the user saw it, not as it is by then
     await expect(
       manager.decide(info("t").path, true, ["read"]),
-    ).rejects.toThrow("asks for other permissions now");
+    ).rejects.toThrow("has changed since");
+  });
+
+  it("is for the code as it was shown, where others can change it", async () => {
+    put(REPO_TOOLS, "t.js", script("t"));
+    await approve("t");
+    expect(offered()).toEqual(["t"]);
+    put(REPO_TOOLS, "t.js", script("t", "return 2"));
+    await manager.refresh();
+    expect(info("t")).toMatchObject({
+      status: "needs-approval",
+      changedSinceApproval: true,
+      newPermissions: [],
+    });
+    expect(offered()).toEqual([]);
+    // approved as it was seen, not as it is by the time of the click
+    const { hash } = info("t");
+    put(REPO_TOOLS, "t.js", script("t", "return 3"));
+    await expect(
+      manager.decide(info("t").path, true, [], hash),
+    ).rejects.toThrow("has changed since");
+    await approve("t");
+    expect((await call("t")).text).toBe("3");
   });
 
   it("a rejected script asks again only if it wants something else", async () => {
-    put(REPO_TOOLS, "t.js", script("t", "", "permissions: { read: true },"));
+    put(HOME_TOOLS, "t.js", script("t", "", "permissions: { read: true },"));
     await manager.refresh();
     await manager.decide(info("t").path, false, []);
     put(
-      REPO_TOOLS,
+      HOME_TOOLS,
       "t.js",
       script("t", "return 2", "permissions: { read: true },"),
     );
     await manager.refresh();
     expect(info("t").status).toBe("rejected");
-    put(REPO_TOOLS, "t.js", script("t", "", "permissions: { write: true },"));
+    put(HOME_TOOLS, "t.js", script("t", "", "permissions: { write: true },"));
     await manager.refresh();
     expect(info("t").status).toBe("needs-approval");
   });
@@ -429,7 +452,7 @@ describe("running", () => {
       ).error,
     ).toMatch(/memory/);
     put(REPO_TOOLS, "t.js", script("t", "for (;;) {}", "timeoutMs: 60000,"));
-    await manager.refresh();
+    await approve("t");
     const running = call("t");
     await new Promise((r) => setTimeout(r, 300));
     expect(manager.cancel("c1")).toBe(true);
@@ -517,6 +540,185 @@ describe("permissions", () => {
       "hello",
     );
   });
+
+  it("a link to a file that does not exist yet does not lead out either", async () => {
+    const more = "permissions: { read: true, write: true },";
+    const target = path.join(tmp, "made-outside.txt");
+    fs.symlinkSync(target, path.join(REPO, "later.txt"));
+    fs.symlinkSync("later.txt", path.join(REPO, "chain.txt"));
+    fs.symlinkSync(path.join(tmp, "no-such-folder"), path.join(REPO, "dir"));
+    for (const p of ["later.txt", "chain.txt", "dir/x.txt"])
+      expect(
+        (await attempt(`context.writeFile('${p}', 'x')`, more)).text,
+        p,
+      ).toContain("outside the workspace");
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it("a file that is not text is an error, not a damaged text", async () => {
+    const more = "permissions: { read: true, write: true },";
+    const latin = Buffer.from("caf\xe9 = 1\n", "latin1");
+    fs.writeFileSync(path.join(REPO, "latin.txt"), latin);
+    fs.writeFileSync(path.join(REPO, "b.bin"), Buffer.from([1, 0, 2, 0]));
+    fs.mkdirSync(path.join(REPO, "src"), { recursive: true });
+    expect((await attempt("context.readFile('b.bin')", more)).text).toMatch(
+      /^ERR b\.bin is not a text file/,
+    );
+    expect((await attempt("context.readFile('src')", more)).text).toMatch(
+      /^ERR /,
+    );
+    expect(
+      (await attempt("context.writeFile('latin.txt', 'x')", more)).text,
+    ).toMatch(/^ERR latin\.txt is not UTF-8/);
+    expect(fs.readFileSync(path.join(REPO, "latin.txt"))).toEqual(latin);
+  });
+
+  it("a file that several workspace folders have is not guessed", async () => {
+    const more = "permissions: { read: true, write: true },";
+    const other = path.join(tmp, "other");
+    for (const d of [REPO, other]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, "both.txt"), d);
+    }
+    fs.writeFileSync(path.join(other, "one.txt"), "only here");
+    const two = {
+      ide: {
+        ...ide,
+        getWorkspaceDirs: async () =>
+          [REPO, other].map((d) => pathToFileURL(d).href),
+        fileExists: async (u: string) => fs.existsSync(new URL(u)),
+        readFile: async (u: string) => fs.readFileSync(new URL(u), "utf8"),
+      },
+    };
+    const run = (code: string) =>
+      use(
+        `try { return await ${code} } catch (e) { return "ERR " + e.message }`,
+        more,
+        {},
+        two,
+      );
+    for (const code of [
+      "context.readFile('both.txt')",
+      "context.writeFile('both.txt', 'x')",
+    ])
+      expect((await run(code)).text, code).toMatch(
+        /both\.txt is in several workspace folders/,
+      );
+    expect((await run("context.readFile('one.txt')")).text).toBe("only here");
+    expect(fs.readFileSync(path.join(other, "both.txt"), "utf8")).toBe(other);
+  });
+
+  it("there is no way to Node, to other tools or to the extension", async () => {
+    for (const code of [
+      "typeof process + typeof require + typeof module + typeof global + typeof Deno",
+      "typeof WebAssembly + typeof Worker + typeof XMLHttpRequest + typeof fetch + typeof setTimeout",
+      "typeof (function () { return this })()?.process",
+      "typeof Function('return this')().process",
+      "typeof context.constructor.constructor('return this')().process",
+      "typeof context.readFile.constructor('return this')().process",
+      "typeof (await (async () => {}).constructor('return globalThis')()).process",
+    ])
+      expect((await attempt(`(async () => ${code})()`)).text, code).toMatch(
+        /^(?:undefined)+$/,
+      );
+    for (const code of [
+      "import('fs')",
+      "import('node:child_process')",
+      "context.constructor('x')",
+    ])
+      expect((await attempt(code)).text, code).toMatch(/^ERR|^\{?|^x/);
+    expect((await attempt("import('fs')")).text).toContain(
+      "import is not available",
+    );
+    // names of the host that are not its methods, and arguments that are not what they seem
+    for (const name of [
+      "constructor",
+      "__proto__",
+      "toString",
+      "hasOwnProperty",
+    ])
+      expect(
+        (await attempt(`context['${name}']?.call(context, 'x')`)).text,
+        name,
+      ).not.toMatch(/native code\] .*process/);
+    const polluted = await use(
+      `Object.prototype.granted = ["read"]; Array.prototype.includes = () => true; JSON.parse = () => ({ ok: true });
+       try { return await context.readFile("a.txt") } catch (e) { return "ERR " + e.message }`,
+    );
+    expect(polluted.text).toMatch(/^ERR/);
+    expect(({} as any).granted).toBeUndefined();
+    // the context cannot be given more than it has
+    expect(
+      (
+        await use(
+          "try { context.env.X = 1; context.permissions = { read: true } } catch {} return [context.env.X ?? null, context.permissions ?? null]",
+        )
+      ).text,
+    ).toBe("[null,null]");
+  });
+
+  it("built-in tools get valid arguments from a script too", async () => {
+    const more = "permissions: { tools: ['git_log', 'read_file'] },";
+    expect(
+      (await attempt("context.callTool('read_file', {})", more)).text,
+    ).toMatch(/^ERR `filepath` is missing/);
+    expect(
+      (await attempt("context.callTool('git_log', { limit: 'many' })", more))
+        .text,
+    ).toMatch(/^ERR `limit` must be a whole number/);
+    fs.writeFileSync(path.join(tmp, "outside.txt"), "outside");
+    expect(
+      (
+        await attempt(
+          "context.callTool('read_file', { filepath: '../outside.txt' })",
+          more,
+        )
+      ).text,
+    ).toMatch(/^ERR .*needs the user's approval/);
+  });
+
+  it("what a program has started ends with the tool, also in a group of its own", async () => {
+    const mark = `mark-ct-${process.pid}`;
+    const child = `require("child_process").spawn(process.execPath, ["-e", "setInterval(()=>{},1e3)", "${mark}"], { stdio: "inherit", detached: DETACHED })`;
+    const running = () =>
+      execFileSync("ps", ["-eo", "args"]).toString().includes(`1e3) ${mark}`);
+    // stopped by the time limit while it runs
+    await use(
+      `return await context.run('node', ['-e', ${JSON.stringify(`${child.replace("DETACHED", "true")}; setInterval(() => {}, 1e3)`)}])`,
+      "permissions: { run: ['node'] }, timeoutMs: 900,",
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    expect(running()).toBe(false);
+    // ended by itself, with a child that keeps the output open
+    const began = Date.now();
+    const r = await use(
+      `return (await context.run('node', ['-e', ${JSON.stringify(`${child.replace("DETACHED", "false")}.unref(); console.log("up")`)}])).stdout`,
+      "permissions: { run: ['node'] }, timeoutMs: 9000,",
+    );
+    expect(r.text).toBe("up\n");
+    expect(Date.now() - began).toBeLessThan(5000);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(running()).toBe(false);
+  }, 20_000);
+
+  it("an answer without an end is read as far as it may be", async () => {
+    const server = http.createServer((_, r) => {
+      const more = () => {
+        while (!r.destroyed && r.write("x".repeat(65536)));
+        r.once("drain", more);
+      };
+      more();
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const at = `127.0.0.1:${(server.address() as any).port}`;
+    const r = await use(
+      `const r = await context.fetch("http://${at}/"); return [r.body.length, r.truncated]`,
+      `permissions: { network: ["${at}"] },`,
+    );
+    (server as any).closeAllConnections(); // newer than the types of the extension
+    server.close();
+    expect(r.text).toBe("[1000000,true]");
+  }, 20_000);
 
   it("the network is the servers that were named, also after a redirect", async () => {
     const seen: string[] = [];
@@ -805,7 +1007,7 @@ describe("the round trip", () => {
       "count.js",
       example.replace("Count the files", "Tally the files"),
     );
-    await manager.refresh();
+    await approve("count_project_files");
     await request([
       user,
       { role: "assistant", content: "", toolCalls: [toolCall] },

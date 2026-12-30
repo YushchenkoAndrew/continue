@@ -3,6 +3,7 @@ import { selectPendingToolCalls } from "../../../../redux/selectors/selectToolCa
 import { callToolById } from "../../../../redux/thunks/callToolById";
 import { cancelToolCallThunk } from "../../../../redux/thunks/cancelToolCall";
 import { getAltKeyLabel, getMetaKeyLabel, isJetBrains } from "../../../../util";
+import { planOf } from "../../../../util/executionPlan";
 import { Button } from "../../../ui";
 import { useMainEditor } from "../../TipTapEditor";
 
@@ -23,8 +24,8 @@ export function PendingToolCallToolbar() {
     return null;
   }
 
-  const handleAccept = (toolCallId: string) => {
-    void dispatch(callToolById({ toolCallId }));
+  const handleAccept = (toolCallId: string, planId?: string) => {
+    void dispatch(callToolById({ toolCallId, planId }));
   };
 
   const handleReject = (toolCallId: string) => {
@@ -43,7 +44,10 @@ export function PendingToolCallToolbar() {
           className="border-input bg-input flex items-center gap-2 rounded border"
         >
           <span className="text-description flex-1 truncate text-xs italic">
-            {toolCall.tool?.displayTitle ?? toolCall.toolCall.function.name}
+            {planOf(toolCall)
+              ? "Waiting for your approval"
+              : (toolCall.tool?.displayTitle ??
+                toolCall.toolCall.function.name)}
           </span>
 
           <div className="flex items-center gap-1">
@@ -70,7 +74,9 @@ export function PendingToolCallToolbar() {
               variant="primary"
               size="sm"
               className="my-1 font-medium"
-              onClick={() => handleAccept(toolCall.toolCallId)}
+              onClick={() =>
+                handleAccept(toolCall.toolCallId, planOf(toolCall)?.id)
+              }
               data-testid={generateToolCallButtonTestId(
                 "accept",
                 toolCall.toolCallId,
@@ -79,7 +85,7 @@ export function PendingToolCallToolbar() {
               {index === 0 && (
                 <span className="text-2xs mr-1">{getMetaKeyLabel()}⏎</span>
               )}
-              <span>Accept</span>
+              <span>{planOf(toolCall)?.approve ?? "Approve"}</span>
             </Button>
           </div>
         </div>

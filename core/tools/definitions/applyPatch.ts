@@ -1,5 +1,6 @@
 import { Tool } from "../..";
 import { throwIfFileIsSecurityConcern } from "../../indexing/ignore";
+import { PATCH_EXAMPLE } from "../../edit/applyPatch/parse";
 import { planPatchFromIde } from "../../edit/applyPatch/planFromIde";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 
@@ -15,23 +16,21 @@ export const applyPatchTool: Tool = {
   function: {
     name: BuiltInToolNames.ApplyPatch,
     description:
-      "Edit several places or files in one call. Format: *** Begin Patch / *** Update File: path / @@ optional anchor / ' ' context, '-' removed, '+' added lines / *** Add File: path (+lines) / *** End Patch. Hunks are found by context, not line numbers; ambiguous or stale hunks fail the whole patch. Each file opens in diff review.",
+      "Edit several places or files in one call. Each change is found by the lines it quotes, so copy them from the file, with one or two unchanged lines around a change. All of the patch is applied or nothing.",
     parameters: {
       type: "object",
       required: ["patch"],
       properties: {
-        patch: { type: "string", description: "The patch text" },
+        patch: {
+          type: "string",
+          description: `Unchanged lines start with a space, removed ones with "-", added ones with "+". "@@" starts another place in the same file. Format:\n${PATCH_EXAMPLE.replace("*** End Patch", "*** Add File: src/new.ts\n+first line\n*** End Patch")}`,
+        },
       },
     },
   },
   systemMessageDescription: {
     prefix: `To edit multiple places/files, use ${BuiltInToolNames.ApplyPatch}:`,
-    exampleArgs: [
-      [
-        "patch",
-        "*** Begin Patch\n*** Update File: src/a.ts\n@@ function foo\n   const x = 1;\n-  return x;\n+  return x + 1;\n*** End Patch",
-      ],
-    ],
+    exampleArgs: [["patch", PATCH_EXAMPLE]],
   },
   defaultToolPolicy: "allowedWithPermission",
   preprocessArgs: async (args, extras) => {

@@ -1,0 +1,39 @@
+[
+  {
+    "name": "keeps test files, most mentions first",
+    "args": { "symbol": "OrdersController" },
+    "tools": {
+      "grep_search": "\"OrdersController\" in the workspace: 4 matches in 3 files.\n./src/orders.controller.ts\n12:export class OrdersController {\n./test/app.e2e-spec.ts\n3:import { OrdersController } from '../src';\n./src/orders.controller.spec.ts\n1:import { OrdersController } from './orders.controller';\n8:describe('OrdersController', () => {",
+      "file_outline": "src/x.spec.ts (40 lines). Format: start-end kind name\n8-40 describe OrdersController\n10-20 test returns the total"
+    },
+    "expect": {
+      "result": {
+        "symbol": "OrdersController",
+        "files": [
+          {
+            "path": "src/orders.controller.spec.ts",
+            "lines": [1, 8],
+            "tests": [
+              "8-40 describe OrdersController",
+              "10-20 test returns the total"
+            ]
+          },
+          {
+            "path": "test/app.e2e-spec.ts",
+            "lines": [3],
+            "tests": [
+              "8-40 describe OrdersController",
+              "10-20 test returns the total"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "nothing found is an empty list",
+    "args": { "symbol": "Nothing" },
+    "tools": { "grep_search": "The search returned no results." },
+    "expect": { "result": { "symbol": "Nothing", "files": [] } }
+  }
+]

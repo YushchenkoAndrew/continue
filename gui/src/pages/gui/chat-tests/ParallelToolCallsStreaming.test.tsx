@@ -1,3 +1,4 @@
+import { offeredTools } from "../../../util/test/tools";
 import { act } from "@testing-library/react";
 import { ChatMessage } from "core";
 import { renderWithProviders } from "../../../util/test/render";
@@ -20,6 +21,7 @@ describe("Parallel Tool Calls - Streaming", () => {
     store.dispatch(
       updateConfig({
         ...currentConfig,
+        tools: offeredTools(),
         selectedModelByRole: {
           ...currentConfig.selectedModelByRole,
           chat: {

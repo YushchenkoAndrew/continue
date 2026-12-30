@@ -69,7 +69,7 @@ export const replaceLinesTool: Tool = {
       editingFileContents,
       args.startLine,
       args.endLine,
-      String(args.newText ?? ""),
+      args.newText,
     );
     return { ...args, fileUri, editingFileContents, newFileContents };
   },
@@ -121,7 +121,7 @@ export const insertLinesTool: Tool = {
     const newFileContents = applyInsertLines(
       editingFileContents,
       args.afterLine,
-      String(args.newText ?? ""),
+      args.newText,
     );
     return { ...args, fileUri, editingFileContents, newFileContents };
   },

@@ -1,3 +1,4 @@
+import { offeredTools } from "../../../util/test/tools";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { updateConfig } from "../../../redux/slices/configSlice";
 import { renderWithProviders } from "../../../util/test/render";
@@ -85,6 +86,7 @@ test(
     store.dispatch(
       updateConfig({
         ...currentConfig,
+        tools: offeredTools(),
         selectedModelByRole: {
           ...currentConfig.selectedModelByRole,
           chat: {

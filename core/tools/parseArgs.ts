@@ -1,4 +1,5 @@
 import { ToolCallDelta } from "..";
+import { ContinueError, ContinueErrorReason } from "../util/errors";
 
 export function safeParseToolCallArgs(
   toolCall: ToolCallDelta,
@@ -21,6 +22,24 @@ export function safeParseToolCallArgs(
     //  `Failed to parse tool call arguments:\nTool call: ${toolCall.function?.name + " " + toolCall.id}\nArgs:${toolCall.function?.arguments}\n`,
     //);
     return {};
+  }
+}
+
+/**
+ * The same for a call that is about to run: arguments that cannot be read are an error. Without
+ * them a tool would run with its defaults, which is not what was asked for.
+ */
+export function parseToolCallArgs(toolCall: ToolCallDelta): unknown {
+  const raw = toolCall.function?.arguments;
+  if (typeof raw !== "string" || !raw.trim())
+    return safeParseToolCallArgs(toolCall);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new ContinueError(
+      ContinueErrorReason.InvalidArguments,
+      `The arguments of ${toolCall.function?.name ?? "the tool"} are not valid JSON or were cut off. Nothing was run. Send the call again with complete arguments.`,
+    );
   }
 }
 

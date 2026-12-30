@@ -281,7 +281,8 @@ describe("executeFindAndReplace", () => {
         newString,
         false,
       );
-      expect(result).toBe("def outer():\n    if True:\n        return 99\n");
+      // the line that does not change keeps the text of the file
+      expect(result).toBe("def outer():\n    if  True:\n        return 99\n");
     });
   });
 

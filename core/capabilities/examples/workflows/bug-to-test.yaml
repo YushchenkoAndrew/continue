@@ -1,0 +1,32 @@
+name: bug-to-test
+description: Looks into a bug, adds a test for it, asks before the test runs and reports how it ended
+version: 1.0.0
+inputs:
+  symbol: { description: "Class or function the bug is in" }
+  bug: { description: "What goes wrong, in a sentence" }
+steps:
+  # two that only read run next to each other
+  - id: where
+    tool: grep_search
+    args: { query: "{{inputs.symbol}}" }
+  - id: changes
+    tool: git_status
+    needs: []
+  - id: test
+    needs: [where, changes]
+    do: >-
+      Find the test file for {{inputs.symbol}} and add one test that shows this bug: {{inputs.bug}}.
+      Use the fixtures that are there. The edit is approved by the user as always.
+      Report the path of the test file as the result, and nothing else.
+  - id: may-run
+    ask: "Run the new test in {{steps.test}} now?"
+    needs: [test]
+  - id: run
+    tool: run_tests
+    args: { files: ["{{steps.test}}"] }
+    needs: [may-run, test]
+  - id: explain
+    when: { step: run, is: failed }
+    do: >-
+      The test run did not go through. Say whether the test shows the bug, its set-up failed, or the
+      test is wrong. Change nothing.

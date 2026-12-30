@@ -1,3 +1,4 @@
+import { readText } from "./readText";
 import { ToolImpl } from ".";
 import { ToolExtras } from "../..";
 import { throwIfFileIsSecurityConcern } from "../../indexing/ignore";
@@ -66,7 +67,7 @@ async function loadFile(
   throwIfFileIsSecurityConcern(resolved.displayPath);
   let content: string;
   try {
-    content = await extras.ide.readFile(resolved.uri);
+    content = await readText(extras.ide, resolved.uri, resolved.displayPath);
   } catch (e) {
     symbolIndex.invalidate(resolved.uri);
     throw new ContinueError(
@@ -265,6 +266,19 @@ export const readSymbolImpl: ToolImpl = async (args, extras) => {
   const index = file.index;
   const notes: string[] = [];
   const resolution = resolveSymbol(index, symbol, index.imports);
+
+  const count =
+    resolution.status === "found"
+      ? 1
+      : resolution.status === "ambiguous"
+        ? resolution.matches.length
+        : 0;
+  if (pick !== undefined && count > 0 && (pick < 1 || pick > count)) {
+    throw new ContinueError(
+      ContinueErrorReason.InvalidArguments,
+      `There is no match ${pick} of "${symbol}" in ${resolved.displayPath}: it has ${count}. Pass index 1${count > 1 ? `-${count}` : " or none"}.`,
+    );
+  }
 
   if (resolution.status === "found") {
     if (resolution.note) notes.push(`[${resolution.note}]`);

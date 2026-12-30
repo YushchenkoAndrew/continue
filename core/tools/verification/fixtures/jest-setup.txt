@@ -1,0 +1,112 @@
+FAIL test/requests.e2e.spec.js
+  ● RequestsController (e2e) › should build requests test application
+
+    connect ECONNREFUSED 127.0.0.1:5439
+
+
+
+  ● RequestsController (e2e) › returns the output field
+
+    connect ECONNREFUSED 127.0.0.1:5439
+
+
+
+FAIL test/swallowed.spec.js
+  ● Console
+
+    console.error
+      Error: Nest can't resolve dependencies of the RequestsService (?). Please make sure that the argument DataSource at index [0] is available
+          at Object.<anonymous> (/work/shop/test/swallowed.spec.js:3:39)
+          at Promise.then.completed (/work/shop/node_modules/jest-circus/build/utils.js:298:28)
+          at new Promise (<anonymous>)
+          at callAsyncCircusFn (/work/shop/node_modules/jest-circus/build/utils.js:231:10)
+          at _callCircusHook (/work/shop/node_modules/jest-circus/build/run.js:281:40)
+          at _runTestsForDescribeBlock (/work/shop/node_modules/jest-circus/build/run.js:95:7)
+          at _runTestsForDescribeBlock (/work/shop/node_modules/jest-circus/build/run.js:121:9)
+          at run (/work/shop/node_modules/jest-circus/build/run.js:71:3)
+          at runAndTransformResultsToJestFormat (/work/shop/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapterInit.js:122:21)
+          at jestAdapter (/work/shop/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapter.js:79:19)
+          at runTestInternal (/work/shop/node_modules/jest-runner/build/runTest.js:367:16)
+          at runTest (/work/shop/node_modules/jest-runner/build/runTest.js:444:34)
+
+      1 | describe("Swallowed (e2e)", () => {
+      2 |   let app;
+    > 3 |   beforeAll(async () => { try { throw new Error("Nest can't resolve dependencies of the RequestsService (?). Please make sure that the argument DataSource at index [0] is available"); } catch (e) { console.error(e); } });
+        |                                                                                                                                                                                                               ^
+      4 |   it("should build requests test application", () => { expect(app).toBeDefined(); });
+      5 | });
+      6 |
+
+      at Object.error (test/swallowed.spec.js:3:207)
+
+  ● Swallowed (e2e) › should build requests test application
+
+    expect(received).toBeDefined()
+
+    Received: undefined
+
+      2 |   let app;
+      3 |   beforeAll(async () => { try { throw new Error("Nest can't resolve dependencies of the RequestsService (?). Please make sure that the argument DataSource at index [0] is available"); } catch (e) { console.error(e); } });
+    > 4 |   it("should build requests test application", () => { expect(app).toBeDefined(); });
+        |                                                                    ^
+      5 | });
+      6 |
+
+      at Object.toBeDefined (test/swallowed.spec.js:4:68)
+
+FAIL test/hook.spec.js
+  ● Hook › a
+
+    thrown: "Exceeded timeout of 300 ms for a hook.
+    Add a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout."
+
+    > 1 | describe("Hook", () => { beforeAll(() => new Promise(() => {}), 300); it("a", () => {}); it("b", () => {}); });
+        |                          ^
+      2 |
+
+      at beforeAll (test/hook.spec.js:1:26)
+      at Object.<anonymous> (test/hook.spec.js:1:24)
+
+  ● Hook › b
+
+    thrown: "Exceeded timeout of 300 ms for a hook.
+    Add a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout."
+
+    > 1 | describe("Hook", () => { beforeAll(() => new Promise(() => {}), 300); it("a", () => {}); it("b", () => {}); });
+        |                          ^
+      2 |
+
+      at beforeAll (test/hook.spec.js:1:26)
+      at Object.<anonymous> (test/hook.spec.js:1:24)
+
+FAIL test/plain.spec.js
+  ● a real difference
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 1
+
+    > 1 | it("a real difference", () => { expect(1).toBe(2); }); test.todo("later");
+        |                                           ^
+      2 |
+
+      at Object.toBe (test/plain.spec.js:1:43)
+
+FAIL test/bad.spec.js
+  ● Test suite failed to run
+
+    Cannot find module './nope' from 'test/bad.spec.js'
+
+    > 1 | const x = require("./nope"); it("x", () => {});
+        |                            ^
+      2 |
+
+      at Resolver._throwModNotFoundError (node_modules/jest-resolve/build/resolver.js:427:11)
+      at Object.<anonymous> (test/bad.spec.js:1:28)
+
+Test Suites: 5 failed, 5 total
+Tests:       6 failed, 1 todo, 7 total
+Snapshots:   0 total
+Time:        0.798 s
+Ran all test suites.

@@ -1,4 +1,8 @@
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  CallToolResultSchema,
+  ErrorCode,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { ContextItem, McpUiState, Tool, ToolCall, ToolExtras } from "..";
 import { MCPManagerSingleton } from "../context/mcp/MCPManagerSingleton";
 import { ContinueError, ContinueErrorReason } from "../util/errors";
@@ -42,6 +46,12 @@ import {
 import { fetchUrlImpl, webSearchImpl } from "./implementations/webResearch";
 
 import { readFileRangeImpl } from "./implementations/readFileRange";
+import {
+  changeCapabilityImpl,
+  draftCapabilityImpl,
+  findCapabilitiesImpl,
+  runWorkflowImpl,
+} from "./implementations/capabilities";
 import { readSkillImpl } from "./implementations/readSkill";
 import { requestRuleImpl } from "./implementations/requestRule";
 import { runTerminalCommandImpl } from "./implementations/runTerminalCommand";
@@ -59,7 +69,9 @@ import {
 import { viewDiffImpl } from "./implementations/viewDiff";
 import { viewRepoMapImpl } from "./implementations/viewRepoMap";
 import { viewSubdirectoryImpl } from "./implementations/viewSubdirectory";
-import { coerceArgsToSchema, safeParseToolCallArgs } from "./parseArgs";
+import { coerceArgsToSchema, parseToolCallArgs } from "./parseArgs";
+import { noteFacts } from "./callFacts";
+import { checkArgs, ignoredNote } from "./toolArgs";
 
 async function callHttpTool(
   url: string,
@@ -74,16 +86,39 @@ async function callHttpTool(
     body: JSON.stringify({
       arguments: args,
     }),
+    signal: signalOf(extras) as any,
   });
 
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(`Failed to call tool at ${url}:\n${JSON.stringify(data)}`);
+  const text = await response.text();
+  if (!response.ok)
+    throw new Error(
+      `Failed to call tool at ${url} (${response.status}):\n${text}`,
+    );
+  let output: unknown;
+  try {
+    output = JSON.parse(text)?.output;
+  } catch {
+    // said below
   }
-
-  return data.output;
+  if (!Array.isArray(output))
+    throw new Error(
+      `The tool at ${url} answered, but not with { "output": [...] }.`,
+    );
+  return output;
 }
+
+/** Calls to a server that are not answered yet, to give them up when the user stops. */
+const waiting = new Map<string, AbortController>();
+
+/** The user stopped: the server is told where it can be, and its answer is not waited for. */
+export function cancelRemoteCall(toolCallId: string): boolean {
+  const call = waiting.get(toolCallId);
+  call?.abort(new Error("cancelled by the user"));
+  return !!call;
+}
+
+const signalOf = (extras: ToolExtras) =>
+  extras.toolCallId ? waiting.get(extras.toolCallId)?.signal : undefined;
 
 export function encodeMCPToolUri(mcpId: string, toolName: string): string {
   return `mcp://${encodeURIComponent(mcpId)}/${encodeURIComponent(toolName)}`;
@@ -98,6 +133,71 @@ export function decodeMCPToolUri(uri: string): [string, string] | null {
     decodeURIComponent(url.hostname),
     decodeURIComponent(url.pathname).slice(1), // to remove leading '/'
   ];
+}
+
+async function callRemote(uri: string, args: any, extras: ToolExtras) {
+  const id = extras.toolCallId;
+  if (!id) return callToolFromUri(uri, args, extras);
+  const abort = new AbortController();
+  waiting.set(id, abort);
+  try {
+    return await callToolFromUri(uri, args, extras);
+  } catch (e) {
+    if (abort.signal.aborted)
+      throw new ContinueError(
+        ContinueErrorReason.Cancelled,
+        "Cancelled by the user. The server may have carried it out all the same.",
+      );
+    if (e instanceof McpError && e.code === ErrorCode.RequestTimeout) {
+      noteFacts(id, { timedOut: true });
+      throw new ContinueError(
+        ContinueErrorReason.TimedOut,
+        `The MCP server has not answered in time.${extras.tool.readonly ? "" : " It may have carried the call out all the same: look at what is there before you repeat it."}`,
+      );
+    }
+    throw e;
+  } finally {
+    waiting.delete(id);
+  }
+}
+
+/** What an MCP server sent, as text for the model. What cannot be shown is named, not left out. */
+export function mcpItems(
+  response: { content?: unknown; structuredContent?: unknown },
+  extras: Pick<ToolExtras, "tool">,
+): ContextItem[] {
+  const item = (content: string, description = "Tool output"): ContextItem => ({
+    name: extras.tool.displayTitle,
+    description,
+    content,
+    icon: extras.tool.faviconUrl,
+  });
+  const notShown = (what: string) =>
+    item(
+      `[The tool also returned ${what}, which cannot be shown here.]`,
+      "Not shown",
+    );
+  const items = (Array.isArray(response.content) ? response.content : []).map(
+    (c: any) => {
+      if (c?.type === "text") return item(String(c.text ?? ""));
+      if (c?.type === "resource" && typeof c.resource?.text === "string")
+        return item(c.resource.text);
+      if (c?.type === "resource")
+        return notShown(
+          `a file that is not text${c.resource?.uri ? ` (${c.resource.uri})` : ""}`,
+        );
+      if (c?.type === "resource_link")
+        return item(
+          `${c.name ?? "Resource"}: ${c.uri}${c.description ? `\n${c.description}` : ""}`,
+        );
+      return notShown(`content of the type "${c?.type}"`);
+    },
+  );
+  if (items.length === 0 && response.structuredContent !== undefined)
+    items.push(item(JSON.stringify(response.structuredContent)));
+  if (items.length === 0)
+    items.push(item("The tool finished and returned nothing."));
+  return items;
 }
 
 async function callToolFromUri(
@@ -141,12 +241,15 @@ async function callToolFromUri(
           arguments: coercedArgs,
         },
         CallToolResultSchema,
-        { timeout: client.options.timeout },
+        { timeout: client.options.timeout, signal: signalOf(extras) },
       );
 
-      if (response.isError === true) {
-        throw new Error(JSON.stringify(response.content));
-      }
+      const contextItems = mcpItems(response as { content?: unknown }, extras);
+      if (response.isError === true)
+        throw new Error(
+          contextItems.map((i) => i.content).join("\n") ||
+            "The MCP server says the call failed, without a reason.",
+        );
 
       let mcpUiState: McpUiState | undefined = undefined;
       const uiResourceUri =
@@ -177,43 +280,6 @@ async function callToolFromUri(
         }
       }
 
-      const contextItems: ContextItem[] = [];
-      (response.content as any).forEach((item: any) => {
-        if (item.type === "text") {
-          contextItems.push({
-            name: extras.tool.displayTitle,
-            description: "Tool output",
-            content: item.text,
-            icon: extras.tool.faviconUrl,
-          });
-        } else if (item.type === "resource") {
-          // TODO resource change subscribers https://modelcontextprotocol.io/docs/concepts/resources
-          if (item.resource?.blob) {
-            contextItems.push({
-              name: extras.tool.displayTitle,
-              description: "MCP Item Error",
-              content:
-                "Error: tool call received unsupported blob resource item",
-              icon: extras.tool.faviconUrl,
-            });
-          }
-          // TODO account for mimetype? // const mimeType = item.resource.mimeType
-          // const uri = item.resource.uri;
-          contextItems.push({
-            name: extras.tool.displayTitle,
-            description: "Tool output",
-            content: item.resource.text,
-            icon: extras.tool.faviconUrl,
-          });
-        } else {
-          contextItems.push({
-            name: extras.tool.displayTitle,
-            description: "MCP Item Error",
-            content: `Error: tool call received unsupported item of type "${item.type}"`,
-            icon: extras.tool.faviconUrl,
-          });
-        }
-      });
       return { contextItems, mcpUiState };
     case "custom:":
       return {
@@ -266,6 +332,14 @@ export async function callBuiltInTool(
       return await codebaseToolImpl(args, extras);
     case BuiltInToolNames.ReadSkill:
       return await readSkillImpl(args, extras);
+    case BuiltInToolNames.FindCapabilities:
+      return await findCapabilitiesImpl(args, extras);
+    case BuiltInToolNames.DraftCapability:
+      return await draftCapabilityImpl(args, extras);
+    case BuiltInToolNames.ChangeCapability:
+      return await changeCapabilityImpl(args, extras);
+    case BuiltInToolNames.RunWorkflow:
+      return await runWorkflowImpl(args, extras);
     case BuiltInToolNames.ViewRepoMap:
       return await viewRepoMapImpl(args, extras);
     case BuiltInToolNames.ViewSubdirectory:
@@ -349,12 +423,18 @@ export async function callTool(
   mcpUiState?: McpUiState;
 }> {
   try {
-    const args = safeParseToolCallArgs(toolCall);
+    const { args, ignored } = checkArgs(tool, parseToolCallArgs(toolCall));
     const { contextItems, mcpUiState } = tool.uri
-      ? await callToolFromUri(tool.uri, args, extras)
+      ? await callRemote(tool.uri, args, extras)
       : {
           contextItems: await callBuiltInTool(tool.function.name, args, extras),
         };
+    if (ignored.length > 0)
+      contextItems.push({
+        name: "Note",
+        description: "Ignored arguments",
+        content: ignoredNote(tool.function.name, ignored),
+      });
     if (tool.faviconUrl) {
       contextItems.forEach((item) => {
         item.icon = tool.faviconUrl;

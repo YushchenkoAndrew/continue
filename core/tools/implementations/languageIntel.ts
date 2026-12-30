@@ -1,3 +1,4 @@
+import { readText } from "./readText";
 import { ToolImpl } from ".";
 import {
   LanguageQuery,
@@ -50,12 +51,16 @@ class LineReader {
   }
 }
 
+/** Nothing was looked up: not a result that says there is nothing. */
+const notSupported = (message?: string) =>
+  new ContinueError(
+    ContinueErrorReason.NotSupported,
+    `${message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
+  );
+
 async function prepare(args: any, extras: ToolExtras) {
   if (!extras.ide.languageQuery) {
-    throw new ContinueError(
-      ContinueErrorReason.Unspecified,
-      `Language intelligence is not available in this IDE. ${NO_PROVIDER_HINT}`,
-    );
+    throw notSupported("Language intelligence is not available in this IDE.");
   }
   const filepath = getStringArg(args, "filepath");
   const resolved = await resolveInputPath(extras.ide, filepath);
@@ -66,7 +71,11 @@ async function prepare(args: any, extras: ToolExtras) {
     );
   }
   throwIfFileIsSecurityConcern(resolved.displayPath);
-  const content = await extras.ide.readFile(resolved.uri);
+  const content = await readText(
+    extras.ide,
+    resolved.uri,
+    resolved.displayPath,
+  );
   const pos = await resolvePosition(extras.ide, resolved.uri, content, args);
   return {
     uri: resolved.uri,
@@ -126,13 +135,7 @@ function makeLocationTool(
       line: pos.line,
       character: pos.character,
     });
-    if (!res.supported) {
-      return result(
-        label,
-        `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
-        note,
-      );
-    }
+    if (!res.supported) throw notSupported(res.message);
     const locs = res.locations ?? [];
     if (locs.length === 0) {
       return result(
@@ -170,13 +173,7 @@ export const getHoverInfoImpl: ToolImpl = async (args, extras) => {
     line: pos.line,
     character: pos.character,
   });
-  if (!res.supported) {
-    return result(
-      "Hover",
-      `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
-      note,
-    );
-  }
+  if (!res.supported) throw notSupported(res.message);
   const text = res.hover ?? res.message ?? "No hover information.";
   return result(
     "Hover",
@@ -190,9 +187,12 @@ async function formatCalls(
   arrow: string,
   extras: ToolExtras,
   limit: number,
+  offset: number,
 ): Promise<string> {
+  if (offset >= calls.length) return `(none after the first ${calls.length})`;
   const rows: string[] = [];
-  for (const c of calls.slice(0, limit)) {
+  const end = Math.min(calls.length, offset + limit);
+  for (const c of calls.slice(offset, end)) {
     const where = `${await relPath(c.location.filepath, extras)}:${c.location.line + 1}`;
     const sites = c.callSites
       .slice(0, 4)
@@ -202,8 +202,8 @@ async function formatCalls(
       `${arrow} ${c.name} (${c.kind}) ${where}${sites ? ` [call lines: ${sites}]` : ""}`,
     );
   }
-  if (calls.length > limit)
-    rows.push(`[${calls.length - limit} more not shown; pass a larger limit]`);
+  if (end < calls.length)
+    rows.push(`[${calls.length - end} more not shown; pass offset=${end}]`);
   return rows.join("\n");
 }
 
@@ -214,6 +214,7 @@ export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
       ? args.direction
       : "both";
   const limit = clampInt(args.limit, DEFAULT_LIMIT, 1, MAX_LIMIT);
+  const offset = clampInt(args.offset, 0, 0, 100000);
   const sections: string[] = [];
   for (const dir of ["incoming", "outgoing"] as const) {
     if (direction !== "both" && direction !== dir) continue;
@@ -223,13 +224,7 @@ export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
       line: pos.line,
       character: pos.character,
     });
-    if (!res.supported) {
-      return result(
-        "Call hierarchy",
-        `${res.message ?? "Not supported."} ${NO_PROVIDER_HINT}`,
-        note,
-      );
-    }
+    if (!res.supported) throw notSupported(res.message);
     const calls = res.calls ?? [];
     sections.push(
       `${dir === "incoming" ? "Callers" : "Callees"} (${calls.length}):\n` +
@@ -239,6 +234,7 @@ export const getCallHierarchyImpl: ToolImpl = async (args, extras) => {
               dir === "incoming" ? "←" : "→",
               extras,
               limit,
+              offset,
             )
           : "(none)"),
     );

@@ -1,3 +1,4 @@
+import { offeredTools } from "../../../util/test/tools";
 import { act } from "@testing-library/react";
 import { ChatMessage } from "core";
 import { renderWithProviders } from "../../../util/test/render";
@@ -21,7 +22,7 @@ describe("Parallel Tool Calls - Actions", () => {
           id: "tool-call-1",
           type: "function",
           function: {
-            name: "read_file",
+            name: "make_file",
             arguments: JSON.stringify({ filepath: "test.js" }),
           },
         },
@@ -54,6 +55,7 @@ describe("Parallel Tool Calls - Actions", () => {
     store.dispatch(
       updateConfig({
         ...currentConfig,
+        tools: offeredTools(),
         selectedModelByRole: {
           ...currentConfig.selectedModelByRole,
           chat: {

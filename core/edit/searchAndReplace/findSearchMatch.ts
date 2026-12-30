@@ -365,8 +365,15 @@ export function findSearchMatches(
   let remainingContent = fileContent;
   let currentOffset = 0;
 
+  // The way the text was found first is the only one used for the rest: next to an exact match,
+  // the same letters in another case or with other spaces are other text.
+  const first = findSearchMatch(fileContent, searchContent);
+  const used = matchingStrategies.find((s) => s.name === first?.strategyName);
+  if (!used) return matches;
+
   while (remainingContent.length > 0) {
-    const match = findSearchMatch(remainingContent, searchContent);
+    const range = used.strategy(remainingContent, searchContent);
+    const match = range && { ...range, strategyName: used.name };
 
     if (match === null) {
       break;

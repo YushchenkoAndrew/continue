@@ -157,11 +157,36 @@ export class VerticalDiffHandler implements vscode.Disposable {
     options?: { undoStopAfter: boolean; undoStopBefore: boolean },
   ) {
     this.editingOurselves++;
+    const { version } = this.editor.document;
     try {
-      return await this.editor.edit(build, options);
+      const taken = await this.editor.edit(build, options).then(
+        (ok) => ok,
+        () => false,
+      );
+      if (taken) return;
+      // The editor object is gone when its tab was left or closed. The places in `build` are those
+      // of the text as it was, so once more only if that is still the same.
+      await this.ensureCurrentFileIsFocused();
+      if (
+        this.editor.document.version !== version ||
+        !(await this.editor.edit(build, options))
+      )
+        throw new Error("the editor did not take the change");
     } finally {
       this.editingOurselves--;
     }
+  }
+
+  /** Without the editor, for a decision that has been made and must not get lost. */
+  private async writeWhole(text: string) {
+    const { document } = this.editor;
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(
+      document.uri,
+      new vscode.Range(0, 0, document.lineCount, 0),
+      text,
+    );
+    await vscode.workspace.applyEdit(edit);
   }
 
   private async idle() {
@@ -224,7 +249,15 @@ export class VerticalDiffHandler implements vscode.Disposable {
     const removedRanges = this.removedLineDecorations.ranges;
     if (accept) {
       // Accept all: delete all the red ranges and clear green decorations
-      await this.deleteRangeLines(removedRanges.map((r) => r.range));
+      const accepted = this.proposedText();
+      const decided = this.acceptedBlocks > open || this.rejectedBlocks > 0;
+      try {
+        await this.deleteRangeLines(removedRanges.map((r) => r.range));
+      } catch (e) {
+        // with blocks that were decided on their own, `proposed` is not what the file holds
+        if (decided) throw e;
+        await this.writeWhole(accepted);
+      }
     } else {
       await this.unifiedRejectAll();
     }
@@ -239,6 +272,13 @@ export class VerticalDiffHandler implements vscode.Disposable {
     );
 
     this.refreshCodeLens();
+    this.dispose();
+  }
+
+  /** Ends without a decision: nobody is told, and the text stays to the caller. */
+  abandon() {
+    this.cancelled = true;
+    this.clearDecorations();
     this.dispose();
   }
 
@@ -796,12 +836,16 @@ export class VerticalDiffHandler implements vscode.Disposable {
 
     const finalContent = lines.join("\n");
 
-    await this.ownEdit(
-      (editBuilder) => {
-        const fullRange = new vscode.Range(0, 0, document.lineCount, 0);
-        editBuilder.replace(fullRange, finalContent);
-      },
-      { undoStopAfter: false, undoStopBefore: false },
-    );
+    try {
+      await this.ownEdit(
+        (editBuilder) => {
+          const fullRange = new vscode.Range(0, 0, document.lineCount, 0);
+          editBuilder.replace(fullRange, finalContent);
+        },
+        { undoStopAfter: false, undoStopBefore: false },
+      );
+    } catch {
+      await this.writeWhole(finalContent);
+    }
   }
 }

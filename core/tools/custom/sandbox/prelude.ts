@@ -6,7 +6,7 @@
 export const PRELUDE = String.raw`
 (function () {
   const KNOWN = ["name", "description", "parameters", "permissions", "timeoutMs",
-    "apiVersion", "metadata", "execute"];
+    "apiVersion", "version", "metadata", "execute"];
 
   const show = (v) => {
     if (typeof v === "string") return v;

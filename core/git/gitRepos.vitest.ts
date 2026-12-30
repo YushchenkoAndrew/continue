@@ -364,3 +364,54 @@ describe("a repository that was deleted a moment ago", () => {
     ).rejects.toThrow("does not exist");
   });
 });
+
+describe("what a result leaves out, and what is unfinished", () => {
+  it("a filtered log names its filters, an unfiltered one has none", async () => {
+    const dir = path.join(tmp, "filters");
+    makeRepo(dir, "first");
+    const at = ide([dir]);
+    expect(await gitLog(at, {})).not.toContain("only:");
+    const none = await gitLog(at, { author: "Bob", since: "2 weeks ago" });
+    expect(none).toContain('only: author contains "Bob", since 2 weeks ago');
+    expect(none).toContain("No commits match.");
+    expect(await gitLog(at, { grep: "fir" })).toContain(
+      'only: message contains "fir"',
+    );
+    expect(
+      await gitFileHistory(at, { path: "src/a.ts", until: "2001-01-01" }),
+    ).toContain("only: until 2001-01-01");
+  });
+
+  it("the end of a shallow clone is not the beginning of the history", async () => {
+    const dir = path.join(tmp, "full");
+    makeRepo(dir, "one");
+    git(dir, "commit", "-q", "--allow-empty", "-m", "two");
+    const clone = path.join(tmp, "shallow");
+    git(tmp, "clone", "-q", "--depth", "1", pathToFileURL(dir).href, clone);
+    expect(await gitLog(ide([clone]), {})).toMatch(
+      /two\nshowing 1-1; end of results \(shallow clone: older commits are not/,
+    );
+    expect(await gitLog(ide([dir]), {})).toMatch(/end of results$/);
+  });
+
+  it("a rebase or merge that has stopped is named", async () => {
+    const dir = path.join(tmp, "stopped");
+    makeRepo(dir, "base");
+    const change = (text: string, on: string) => {
+      fs.writeFileSync(path.join(dir, "src", "a.ts"), text);
+      git(dir, "commit", "-qam", on);
+    };
+    git(dir, "checkout", "-q", "-b", "side");
+    change("side\n", "side");
+    git(dir, "checkout", "-q", "main");
+    change("main\n", "main");
+    expect(await gitStatus(ide([dir]), {})).not.toContain("in progress");
+    expect(() => git(dir, "merge", "side")).toThrow();
+    expect(await gitStatus(ide([dir]), {})).toMatch(
+      /in progress: merge, .*conflicts \(1\)/s,
+    );
+    git(dir, "merge", "--abort");
+    expect(() => git(dir, "rebase", "side")).toThrow();
+    expect(await gitStatus(ide([dir]), {})).toContain("in progress: rebase");
+  });
+});

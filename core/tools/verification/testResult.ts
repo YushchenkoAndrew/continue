@@ -477,6 +477,47 @@ function parseJson(
   };
 }
 
+/** Services, modules and configuration that were not there: errors of the surroundings of a test. */
+const SURROUNDINGS =
+  /\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EADDRINUSE|EHOSTUNREACH)\b|Unable to connect to the database|Nest can't resolve dependencies|Nest could not find|password authentication failed|(?:database|role|relation) "[^"]+" does not exist|Cannot connect to the Docker daemon|Cannot find module|environment variables? .{0,40}(?:missing|required|not set)|(?:missing|required) environment variable/i;
+const IN_HOOK =
+  /\bfor a hook\b|\bat (?:before|after)(?:All|Each)\b|\bhook timed out\b/i;
+
+const isCheck = (f: TestFailure) =>
+  /\bexpect\(|\bAssertionError\b/.test(f.message);
+
+/**
+ * Whether what failed is what a test needs, not what it checks: a hook, the start of the
+ * application, a service that does not run. The outcome stays "failed"; this only says where to look.
+ */
+function setupNote(
+  failures: TestFailure[],
+  lines: string[],
+): string | undefined {
+  if (failures.length === 0) return undefined;
+  const line = (s: string) => {
+    const l = s.split("\n").find((x) => SURROUNDINGS.test(x)) ?? s.trim();
+    return cut(l.split("\n")[0].trim(), 240);
+  };
+  const same = (f: TestFailure) =>
+    f.message.trim() !== "" &&
+    failures.filter((x) => x.file === f.file && x.message === f.message)
+      .length > 1;
+  const setup = failures.filter(
+    (f) =>
+      IN_HOOK.test(`${f.message}\n${f.stack ?? ""}`) ||
+      (!isCheck(f) &&
+        (f.name === null || same(f) || SURROUNDINGS.test(f.message))),
+  );
+  if (setup.length > 0)
+    return `${setup.length === failures.length ? "The set-up failed, not a check" : `${setup.length} of ${failures.length} failures are of the set-up, not of a check`} (a hook, the start of the application, or something it needs): ${line(setup[0].message)}`;
+  // caught and only printed: the test then finds nothing to work with
+  const printed = lines.find((l) => SURROUNDINGS.test(l));
+  return printed
+    ? `The output has an error of the set-up, which can be the reason: ${line(printed)}`
+    : undefined;
+}
+
 const NO_TESTS =
   /^(?:No tests? (?:files? )?found|collected 0 items|no tests ran\b)|\bno tests to run\b/im;
 
@@ -530,6 +571,12 @@ export function testResultOf(run: TestRun): TestResult {
         `All tests that ran are reported as passed, but the process ended with ${run.signal ? `signal ${run.signal}` : `exit code ${run.exitCode}`}.`,
       );
   }
+
+  const setup =
+    status === "failed" || status === "timed_out"
+      ? setupNote(failures, lines)
+      : undefined;
+  if (setup) notes.push(setup);
 
   const known = parsed && (counts.total !== null || parsed.files.length > 0);
   const failedTests = failures.filter((f) => f.name !== null).length;
@@ -664,8 +711,11 @@ export function forModel(r: TestResult, maxFailures = 8): string {
     counts ? `Tests: ${counts}` : "",
     ...r.notes.map((n) => `Note: ${n}`),
     ...shown.map((f, i) => {
+      const before = shown.findIndex(
+        (x) => x.file === f.file && x.message === f.message,
+      );
       const at = f.location ? ` (${f.location.file}:${f.location.line})` : "";
-      return `${i + 1}. ${[f.file, ...f.suites, f.name ?? "could not be run"].filter(Boolean).join(" › ")}${at}\n${brief(f.message)}`;
+      return `${i + 1}. ${[f.file, ...f.suites, f.name ?? "could not be run"].filter(Boolean).join(" › ")}${at}\n${before < i ? `   the same as ${before + 1}.` : brief(f.message)}`;
     }),
     more > 0 ? `… ${more} more failures in the log` : "",
     shown.length === 0 && r.status !== "passed" && (r.stderr || r.stdout)

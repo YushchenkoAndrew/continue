@@ -12,7 +12,7 @@ import type {
   TaskSummary,
 } from "core/edit/journal/types";
 import { EditHistory } from "core/edit/proposal/history";
-import { resolveRelativePathInDir } from "core/util/ideUtils";
+import { findInWorkspace } from "core/util/workspacePath";
 import * as vscode from "vscode";
 
 import {
@@ -238,7 +238,12 @@ export class TaskHistoryHandlers {
         ...a,
         uris: (
           await Promise.all(
-            a.files.map((f) => resolveRelativePathInDir(f, this.ide)),
+            a.files.map((f) =>
+              findInWorkspace(f, this.ide).then(
+                (r) => r.uri,
+                () => undefined,
+              ),
+            ),
           )
         ).map((uri, i) => uri ?? a.files[i]),
       })),

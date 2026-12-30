@@ -840,6 +840,7 @@ export class EditEngineService implements vscode.Disposable {
               this.previews,
               title,
               files.map((f) => ({ ...f, uri: vscode.Uri.parse(f.uri) })),
+              change.toolCallId,
             );
             toSave = saveable(); // the user may have typed while the preview was open
             return answer;

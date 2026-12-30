@@ -28,7 +28,7 @@ import {
   safeText,
   short,
 } from "./gitCore";
-import { headOf } from "./head";
+import { headOf, isShallow, operationOf } from "./head";
 import * as path from "node:path";
 
 /**
@@ -208,6 +208,8 @@ async function statusReport(
           ? ""
           : " · no upstream"),
   );
+  const begun = operationOf(repo.root);
+  if (begun) lines.push(`in progress: ${begun}, not finished or aborted yet`);
   lines.push(`HEAD: ${headLine}`);
   const section = (title: string, items: string[]) => {
     if (!items.length) return;
@@ -293,13 +295,28 @@ async function queryLog(
   return { entries: all.slice(0, q.limit), more: all.length > q.limit };
 }
 
+/** What a list leaves out, so that it is not taken for the whole history. */
+function filtersOf(q: LogQuery): string {
+  const f = [
+    q.author && `author contains "${clean(q.author, 60)}"`,
+    q.since && `since ${clean(q.since, 40)}`,
+    q.until && `until ${clean(q.until, 40)}`,
+    q.grep && `message contains "${clean(q.grep, 80)}"`,
+  ].filter(Boolean);
+  return f.length ? ` · only: ${f.join(", ")}` : "";
+}
+
 function renderCommits(
+  repo: GitRepo,
   entries: LogEntry[],
   q: { skip: number; limit: number },
   more: boolean,
 ): string {
+  const shallow = isShallow(repo.root)
+    ? " (shallow clone: older commits are not in this repository)"
+    : "";
   if (!entries.length)
-    return q.skip > 0 ? "No more commits." : "No commits match.";
+    return `${q.skip > 0 ? "No more commits." : "No commits match."}${shallow}`;
   const lines = entries.map(
     (e) =>
       `${short(e.hash)} ${e.date} ${clean(e.author, 40)} | ${clean(e.subject, 160)}${e.parents.length > 1 ? " (merge)" : ""}`,
@@ -307,7 +324,7 @@ function renderCommits(
   lines.push(
     more
       ? `showing ${q.skip + 1}-${q.skip + entries.length}; more available: call again with skip=${q.skip + entries.length}`
-      : `showing ${q.skip + 1}-${q.skip + entries.length}; end of results`,
+      : `showing ${q.skip + 1}-${q.skip + entries.length}; end of results${shallow}`,
   );
   return lines.join("\n");
 }
@@ -342,7 +359,7 @@ export async function gitLog(ide: WorkspaceIde, args: Args): Promise<string> {
     : q.ref
       ? clean(q.ref, 100)
       : await currentBranch(repo);
-  return `${header(repo)}\ncommits of ${which}${q.path ? ` touching ${clean(q.path, 200)}` : ""}, newest first\n${notHeadNote(repo, entries, q)}${renderCommits(entries, q, more)}`;
+  return `${header(repo)}\ncommits of ${which}${q.path ? ` touching ${clean(q.path, 200)}` : ""}, newest first${filtersOf(q)}\n${notHeadNote(repo, entries, q)}${renderCommits(repo, entries, q, more)}`;
 }
 
 export async function gitFileHistory(
@@ -356,7 +373,7 @@ export async function gitFileHistory(
     throw new GitUserError("history of secret-like files is not shown");
   q.follow = true;
   const { entries, more } = await queryLog(repo, q);
-  return `${header(repo)}\nhistory of ${q.path} (follows renames)\n${renderCommits(entries, q, more)}`;
+  return `${header(repo)}\nhistory of ${q.path} (follows renames)${filtersOf(q)}\n${renderCommits(repo, entries, q, more)}`;
 }
 
 export async function gitSearchCommits(
@@ -378,7 +395,7 @@ export async function gitSearchCommits(
     mode === "code"
       ? "commits that added or removed the text"
       : "commits whose message contains";
-  return `${header(repo)}\n${what} "${clean(query, 80)}"${q.all ? " (all branches)" : ""}\n${renderCommits(entries, q, more)}`;
+  return `${header(repo)}\n${what} "${clean(query, 80)}"${q.all ? " (all branches)" : ""}${filtersOf({ ...q, grep: undefined })}\n${renderCommits(repo, entries, q, more)}`;
 }
 
 // ---------------------------------------------------------------------------------------------

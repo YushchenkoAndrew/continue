@@ -1,0 +1,1243 @@
+[
+  {
+    "name": "read_file",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/readFile.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/readFile.ts (readFileImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "startLine", "endLine"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "file_outline",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/fileOutline.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/fileOutline.ts (fileOutlineImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "query", "offset"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "read_symbol",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/fileOutline.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/fileOutline.ts (readSymbolImpl)",
+    "required": ["filepath", "symbol"],
+    "parameters": ["filepath", "symbol", "index"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "codebase",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/codebaseTool.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/codebaseTool.ts (codebaseToolImpl)",
+    "required": ["query"],
+    "parameters": ["query"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "file_glob_search",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/globSearch.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/globSearch.ts (fileGlobSearchImpl)",
+    "required": ["pattern"],
+    "parameters": ["pattern"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "ls",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/ls.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/lsTool.ts (lsToolImpl)",
+    "required": [],
+    "parameters": ["dirPath", "recursive"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "read_currently_open_file",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/readCurrentlyOpenFile.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/readCurrentlyOpenFile.ts (readCurrentlyOpenFileImpl)",
+    "required": [],
+    "parameters": [],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "view_diff",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/viewDiff.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/viewDiff.ts (viewDiffImpl)",
+    "required": [],
+    "parameters": [],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "find_definition",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (findDefinitionImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "symbol", "line", "column"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "find_references",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (findReferencesImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "symbol", "line", "column", "limit", "offset"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_type_definition",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (getTypeDefinitionImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "symbol", "line", "column"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_implementations",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (getImplementationsImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "symbol", "line", "column", "limit", "offset"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_hover_info",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (getHoverInfoImpl)",
+    "required": ["filepath"],
+    "parameters": ["filepath", "symbol", "line", "column"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_call_hierarchy",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/languageIntel.ts (getCallHierarchyImpl)",
+    "required": ["filepath"],
+    "parameters": [
+      "filepath",
+      "symbol",
+      "line",
+      "column",
+      "direction",
+      "limit",
+      "offset"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "project_map",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectContext.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectMap.ts (projectMapImpl)",
+    "required": [],
+    "parameters": ["path"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "dependency_graph",
+    "category": "read",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectContext.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/dependencyGraph.ts (dependencyGraphImpl)",
+    "required": ["target"],
+    "parameters": ["target", "direction", "depth", "symbol", "limit"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "prepare_context",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectContext.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/prepareContext.ts (prepareContextImpl)",
+    "required": ["task"],
+    "parameters": ["task", "files", "symbols"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "multi_edit",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/multiEdit.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/multiEditImpl.ts (multiEditImpl)",
+    "required": ["filepath", "edits"],
+    "parameters": ["filepath", "edits"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "replace_lines",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/lineEdit.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/lineEditImpls.ts (replaceLinesImpl)",
+    "required": ["filepath", "startLine", "endLine", "newText"],
+    "parameters": ["filepath", "startLine", "endLine", "newText"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "insert_lines",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/lineEdit.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/lineEditImpls.ts (insertLinesImpl)",
+    "required": ["filepath", "afterLine", "newText"],
+    "parameters": ["filepath", "afterLine", "newText"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "apply_patch",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/applyPatch.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/applyPatchImpl.ts (applyPatchImpl)",
+    "required": ["patch"],
+    "parameters": ["patch"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "rename_symbol",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/languageIntel.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/renameSymbolImpl.ts (renameSymbolImpl)",
+    "required": ["filepath", "newName"],
+    "parameters": ["filepath", "symbol", "line", "column", "newName"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "create_new_file",
+    "category": "edit",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/createNewFile.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/createNewFile.ts (createNewFileImpl)",
+    "required": ["filepath", "contents"],
+    "parameters": ["filepath", "contents"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "web_search",
+    "category": "network",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/webResearch.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/webResearch.ts (webSearchImpl)",
+    "required": ["query"],
+    "parameters": ["query", "domains", "library", "limit"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "10 s per request",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "fetch_url",
+    "category": "network",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/webResearch.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/webResearch.ts (fetchUrlImpl)",
+    "required": ["url"],
+    "parameters": ["url", "offset"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per page",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "find_tests",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/verification.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/verification.ts (findTestsImpl)",
+    "required": [],
+    "parameters": ["files", "symbols"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "run_tests",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/verification.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/verification.ts (runTestsImpl)",
+    "required": [],
+    "parameters": ["files", "name", "purpose", "logId", "offset"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": true
+    },
+    "stop": "ends the process and all below it",
+    "limit": "5 min, then the process and all below it are ended",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "run_checks",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/verification.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/verification.ts (runChecksImpl)",
+    "required": [],
+    "parameters": ["kind", "files", "purpose", "logId", "offset"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": true
+    },
+    "stop": "ends the process and all below it",
+    "limit": "5 min, then the process and all below it are ended",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_project_memory",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectMemory.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectMemory.ts (getProjectMemoryImpl)",
+    "required": [],
+    "parameters": ["section"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "update_project_memory",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectMemory.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectMemory.ts (updateProjectMemoryImpl)",
+    "required": ["section"],
+    "parameters": ["op", "section", "text", "status", "match"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "save_task_state",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectMemory.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectMemory.ts (saveTaskStateImpl)",
+    "required": [],
+    "parameters": [
+      "objective",
+      "done",
+      "findings",
+      "files",
+      "decisions",
+      "dead_ends",
+      "unknowns",
+      "hypotheses",
+      "remaining"
+    ],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "get_task_state",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/projectMemory.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectMemory.ts (getTaskStateImpl)",
+    "required": [],
+    "parameters": [
+      "task",
+      "evidence",
+      "part",
+      "find",
+      "review",
+      "facts",
+      "refresh",
+      "activity"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "update_plan",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/planning.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/plan.ts (updatePlanImpl)",
+    "required": [],
+    "parameters": [
+      "objective",
+      "approach",
+      "files",
+      "steps",
+      "set",
+      "risks",
+      "done_when"
+    ],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "ask_user",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/planning.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/askUserImpl.ts (askUserImpl)",
+    "required": ["questions"],
+    "parameters": ["questions"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "find_capabilities",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/capabilities.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/capabilities.ts (findCapabilitiesImpl)",
+    "required": [],
+    "parameters": ["query", "name", "kind", "guide"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "draft_capability",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/capabilities.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/capabilities.ts (draftCapabilityImpl)",
+    "required": ["kind", "name", "files"],
+    "parameters": ["kind", "name", "files", "update"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "change_capability",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/capabilities.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/capabilities.ts (changeCapabilityImpl)",
+    "required": ["action", "kind", "name"],
+    "parameters": ["action", "kind", "name", "scope", "version", "purpose"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "run_workflow",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/capabilities.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/capabilities.ts (runWorkflowImpl)",
+    "required": [],
+    "parameters": [
+      "name",
+      "inputs",
+      "step",
+      "ok",
+      "result",
+      "resume",
+      "purpose"
+    ],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "ends the process and all below it",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_status",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitStatusImpl)",
+    "required": [],
+    "parameters": ["repo"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_branches",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitBranchesImpl)",
+    "required": [],
+    "parameters": ["repo", "limit"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_log",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitLogImpl)",
+    "required": [],
+    "parameters": [
+      "repo",
+      "limit",
+      "skip",
+      "ref",
+      "all_branches",
+      "since",
+      "until",
+      "author",
+      "grep",
+      "path"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_show",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitShowImpl)",
+    "required": [],
+    "parameters": ["repo", "rev", "patch", "path"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_diff",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitDiffImpl)",
+    "required": [],
+    "parameters": [
+      "repo",
+      "staged",
+      "unstaged",
+      "from",
+      "to",
+      "merge_base",
+      "path",
+      "patch"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_changed_files",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitChangedFilesImpl)",
+    "required": [],
+    "parameters": ["repo", "from", "to", "merge_base", "path"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_file_history",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitFileHistoryImpl)",
+    "required": ["path"],
+    "parameters": ["repo", "path", "limit", "skip", "since", "until"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_blame",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitBlameImpl)",
+    "required": ["path", "start_line"],
+    "parameters": ["repo", "path", "start_line", "end_line", "rev"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_search_commits",
+    "category": "git",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/git.ts (gitSearchCommitsImpl)",
+    "required": ["query"],
+    "parameters": [
+      "repo",
+      "query",
+      "mode",
+      "all_branches",
+      "path",
+      "since",
+      "until",
+      "author",
+      "limit",
+      "skip"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "15 s per git process",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "run_terminal_command",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/runTerminalCommand.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/runTerminalCommand.ts (runTerminalCommandImpl)",
+    "required": ["command"],
+    "parameters": ["command", "purpose", "waitForCompletion"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "ends the process and all below it",
+    "limit": "10 min, then the process and all below it are ended",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "create_rule_block",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/createRuleBlock.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/createRuleBlock.ts (createRuleBlockImpl)",
+    "required": ["name", "rule"],
+    "parameters": [
+      "name",
+      "rule",
+      "description",
+      "globs",
+      "regex",
+      "alwaysApply"
+    ],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "request_rule",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/requestRule.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/requestRule.ts (requestRuleImpl)",
+    "required": ["name"],
+    "parameters": ["name"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "read_skill",
+    "category": "task",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/readSkill.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/readSkill.ts (readSkillImpl)",
+    "required": ["skillName"],
+    "parameters": ["skillName", "file", "refresh"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "view_repo_map",
+    "category": "read",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/viewRepoMap.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/viewRepoMap.ts (viewRepoMapImpl)",
+    "required": [],
+    "parameters": [],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "view_subdirectory",
+    "category": "read",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/viewSubdirectory.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/viewSubdirectory.ts (viewSubdirectoryImpl)",
+    "required": ["directory_path"],
+    "parameters": ["directory_path"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "read_file_range",
+    "category": "read",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/readFileRange.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/readFileRange.ts (readFileRangeImpl)",
+    "required": ["filepath", "startLine", "endLine"],
+    "parameters": ["filepath", "startLine", "endLine"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "edit_existing_file",
+    "category": "edit",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/editFile.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/editImpl.ts (editToolImpl)",
+    "required": ["filepath", "changes"],
+    "parameters": ["filepath", "changes"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "single_find_and_replace",
+    "category": "edit",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/singleFindAndReplace.ts",
+    "dispatcher": "gui/src/util/clientTools/callClientTool.ts",
+    "implementation": "gui/src/util/clientTools/singleFindAndReplaceImpl.ts (singleFindAndReplaceImpl)",
+    "required": ["filepath", "old_string", "new_string"],
+    "parameters": ["filepath", "old_string", "new_string", "replace_all"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "fetch_url_content",
+    "category": "network",
+    "offered": "enableExperimentalTools",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/fetchUrlContent.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/fetchUrlContent.ts (fetchUrlContentImpl)",
+    "required": ["url"],
+    "parameters": ["url"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "per request",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "grep_search",
+    "category": "read",
+    "offered": "local workspaces",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/grepSearch.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/grepSearch.ts (grepSearchImpl)",
+    "required": ["query"],
+    "parameters": ["query"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the result is not used",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  }
+]

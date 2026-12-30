@@ -35,7 +35,8 @@ export function addToolCallDeltaToState(
   if (nameDelta.startsWith(currentName)) {
     // Case where model progresssively streams name but full name each time e.g. "readFi" -> "readFil" -> "readFile"
     mergedName = nameDelta;
-  } else if (!currentName.startsWith(nameDelta)) {
+  } else if (nameDelta && nameDelta !== currentName) {
+    // the next piece, also when it happens to be how the name begins ("git_lo" + "g")
     mergedName = currentName + nameDelta;
   }
 

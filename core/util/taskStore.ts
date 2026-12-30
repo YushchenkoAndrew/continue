@@ -1,3 +1,4 @@
+import { redactSecretText } from "../tools/memory/memoryStore";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -110,6 +111,17 @@ function writeAtomically(file: string, text: string) {
   fs.renameSync(tmp, file);
 }
 
+/**
+ * The key of a call is its arguments. A command or an address can hold a password, which has no
+ * place on the disk; such a call is not recognised after a restart, and is simply made again.
+ */
+const forDisk = (t: TaskLedger): TaskLedger => ({
+  ...t,
+  ops: t.ops.map((o) =>
+    /^git_/.test(o.tool) ? o : { ...o, key: redactSecretText(o.key) },
+  ),
+});
+
 export function saveTask(ledger: TaskLedger): { saved: boolean } {
   const valid = readLedger(ledger);
   if (!valid) return { saved: false };
@@ -126,7 +138,7 @@ export function saveTask(ledger: TaskLedger): { saved: boolean } {
     if (stored.rev < valid.rev) fs.copyFileSync(file, `${file}${BEFORE}`);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeAtomically(file, JSON.stringify(valid));
+  writeAtomically(file, JSON.stringify(forDisk(valid)));
   return { saved: true };
 }
 

@@ -35,15 +35,10 @@ async function applyLineEdit(
 
 export const replaceLinesImpl: ClientToolImpl = (args, toolCallId, extras) =>
   applyLineEdit(args, toolCallId, extras, (current) =>
-    applyReplaceLines(
-      current,
-      args.startLine,
-      args.endLine,
-      String(args.newText ?? ""),
-    ),
+    applyReplaceLines(current, args.startLine, args.endLine, args.newText),
   );
 
 export const insertLinesImpl: ClientToolImpl = (args, toolCallId, extras) =>
   applyLineEdit(args, toolCallId, extras, (current) =>
-    applyInsertLines(current, args.afterLine, String(args.newText ?? "")),
+    applyInsertLines(current, args.afterLine, args.newText),
   );

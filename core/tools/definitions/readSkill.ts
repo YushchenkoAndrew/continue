@@ -1,9 +1,23 @@
-import { GetTool } from "../..";
-import { loadMarkdownSkills } from "../../config/markdown/loadMarkdownSkills";
+import type { GetTool } from "../..";
+import { CapabilityManager } from "../../capabilities/manager";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 
+/** The names stand at the beginning of every request: enough to choose from, and no more. */
+const MAX_LISTED = 25;
+const MAX_ABOUT = 110;
+
 export const readSkillTool: GetTool = async (params) => {
-  const { skills } = await loadMarkdownSkills(params.ide);
+  // a folder that cannot be read costs the skills, not all the other tools as well
+  const skills = await CapabilityManager.getInstance()
+    .skills(params.ide)
+    .catch((e) => {
+      console.error("Skills could not be read:", e);
+      return [];
+    });
+  const listed = skills.slice(0, MAX_LISTED).map((s) => {
+    const about = s.description.replace(/\s+/g, " ");
+    return `- ${s.name}: ${about.length > MAX_ABOUT ? `${about.slice(0, MAX_ABOUT)}…` : about}`;
+  });
   return {
     type: "function",
     displayTitle: "Read Skill",
@@ -15,17 +29,28 @@ export const readSkillTool: GetTool = async (params) => {
     group: BUILT_IN_GROUP_NAME,
     function: {
       name: BuiltInToolNames.ReadSkill,
-      description: `
-Use this tool to read the content of a skill by its name. Skills contain detailed instructions for specific tasks. The skill name should match one of the available skills listed below: 
-${skills.map((skill) => `\nname: ${skill.name}\ndescription: ${skill.description}\n`)}`,
+      description: [
+        "Read a skill: instructions for a kind of task. Read one when it fits the task, once.",
+        listed.length > 0 ? `Skills:\n${listed.join("\n")}` : "No skills yet.",
+        ...(skills.length > MAX_LISTED
+          ? [
+              `${skills.length - MAX_LISTED} more; search them with find_capabilities.`,
+            ]
+          : []),
+      ].join("\n"),
       parameters: {
         type: "object",
         required: ["skillName"],
         properties: {
-          skillName: {
+          skillName: { type: "string" },
+          file: {
             type: "string",
+            description: "One of the files it names, e.g. references/x.md",
+          },
+          refresh: {
+            type: "boolean",
             description:
-              "The name of the skill to read. This should match the name from the available skills.",
+              "Take a version that is newer than the one of this task",
           },
         },
       },

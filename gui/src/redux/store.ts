@@ -17,6 +17,7 @@ import storage from "redux-persist/lib/storage";
 import { IdeMessenger, IIdeMessenger } from "../context/IdeMessenger";
 import { initRuntimePersistence } from "../util/runtimePersistence";
 import { initTaskExecution } from "../util/taskExecution";
+import { toolHealthMiddleware } from "../util/toolHealthMiddleware";
 import configReducer from "./slices/configSlice";
 import councilReducer from "./slices/councilSlice";
 import editModeStateReducer from "./slices/editState";
@@ -132,7 +133,7 @@ export function setupStore(options: { ideMessenger?: IIdeMessenger }) {
             ideMessenger,
           },
         },
-      }),
+      }).concat(toolHealthMiddleware),
     // This can be uncommented to get detailed Redux logs
     // .concat(logger),
   });

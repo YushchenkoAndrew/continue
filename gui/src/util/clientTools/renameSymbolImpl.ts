@@ -5,6 +5,7 @@ import { extractWithLanguageServer } from "core/tools/symbols/lspProvider";
 import { emptyIndex } from "core/tools/symbols/types";
 import { applyTextEdits } from "core/tools/languageIntel/textEdits";
 import { applyForEditTool } from "../../redux/thunks/handleApplyStateUpdate";
+import { noteProposal } from "../proposedEdits";
 import { ClientToolImpl } from "./callClientTool";
 import { applyAsTransaction, startMultiFileApply } from "./multiFileApply";
 
@@ -86,9 +87,25 @@ export const renameSymbolImpl: ClientToolImpl = async (
     );
   }
 
+  const dirs = await ide.getWorkspaceDirs();
+  const isInside = (uri: string) =>
+    dirs.some((d) => uri.startsWith(d.endsWith("/") ? d : `${d}/`));
   const files = [];
   for (const fileEdit of res.edits) {
-    const current = await ide.readFile(fileEdit.filepath);
+    const name = fileEdit.filepath;
+    // a declaration in a library or another project is not ours to change
+    if (!isInside(name) || /\/(node_modules|\.git)\//.test(name))
+      throw new ContinueError(
+        ContinueErrorReason.Unspecified,
+        `The rename would also change ${name}, which is not part of the project. Nothing was changed.`,
+      );
+    const current = await ide.readFile(name);
+    // empty is what the editor says of a file it cannot read or finds too large
+    if (current === "" || /[\0\uFFFD]/.test(current))
+      throw new ContinueError(
+        ContinueErrorReason.Unspecified,
+        `The rename would also change ${name}, which cannot be read as text. Nothing was changed. Rename in the editor (F2).`,
+      );
     files.push({
       filepath: fileEdit.filepath,
       text: applyTextEdits(current, fileEdit.edits),
@@ -103,6 +120,8 @@ export const renameSymbolImpl: ClientToolImpl = async (
     extras,
   );
   if (together) return together;
+  // reviewed one after the other: the card still names all of them
+  await noteProposal(toolCallId, files, { isWhole: true }, extras);
   void extras.dispatch(
     applyForEditTool(startMultiFileApply(toolCallId, files)),
   );

@@ -20,6 +20,8 @@ const tool = (over: Partial<CustomToolInfo>): CustomToolInfo => ({
   newPermissions: [],
   timeoutMs: 10000,
   changedSinceApproval: false,
+  pinned: true,
+  hash: "h1",
   runs: 0,
   failures: 0,
   ...over,
@@ -89,6 +91,7 @@ describe("the question about a new tool", () => {
           path: "/w/.continue/tools/deploy.js",
           approve: true,
           permissions: ["network:api.example.com", "read"],
+          hash: "h1",
         },
       ],
     ]);

@@ -1,4 +1,3 @@
-import * as child_process from "node:child_process";
 import { exec } from "node:child_process";
 
 import { Range } from "core";
@@ -16,6 +15,7 @@ import {
 import { runLanguageQuery } from "./languageQuery";
 import { Repository } from "./otherExtensions/git";
 import { SecretStorage } from "./stubs/SecretStorage";
+import { listFiles, searchText } from "./util/ripgrep";
 import { VsCodeIdeUtils } from "./util/ideUtils";
 import { getExtensionVersion, isExtensionPrerelease } from "./util/util";
 import { getExtensionUri, openEditorAndRevealRange } from "./util/vscode";
@@ -367,7 +367,7 @@ class VsCodeIde implements IDE {
     await this.ideUtils.saveFile(vscode.Uri.parse(fileUri));
   }
 
-  private static MAX_BYTES = 100000;
+  private static MAX_BYTES = 1_000_000;
 
   async readFile(fileUri: string): Promise<string> {
     try {
@@ -398,7 +398,7 @@ class VsCodeIde implements IDE {
       }
 
       const fileStats = await this.ideUtils.stat(uri);
-      if (fileStats === null || fileStats.size > 10 * VsCodeIde.MAX_BYTES) {
+      if (fileStats === null || fileStats.size > VsCodeIde.MAX_BYTES) {
         return "";
       }
 
@@ -407,10 +407,8 @@ class VsCodeIde implements IDE {
         return "";
       }
 
-      // Truncate the buffer to the first MAX_BYTES
-      const truncatedBytes = bytes.slice(0, VsCodeIde.MAX_BYTES);
-      const contents = new TextDecoder().decode(truncatedBytes);
-      return contents;
+      // All of it or, above, nothing: a part looks to every caller like the whole file
+      return new TextDecoder().decode(bytes);
     } catch (e) {
       return "";
     }
@@ -449,36 +447,16 @@ class VsCodeIde implements IDE {
       .map((t) => (t.input as vscode.TabInputText).uri.toString());
   }
 
-  runRipgrepQuery(dirUri: string, args: string[]) {
-    const relativeDir = vscode.Uri.parse(dirUri).fsPath;
-    const ripGrepUri = vscode.Uri.joinPath(
+  private get ripgrep(): string {
+    return vscode.Uri.joinPath(
       getExtensionUri(),
       "out/node_modules/@vscode/ripgrep/bin/rg",
-    );
-    const p = child_process.spawn(ripGrepUri.fsPath, args, {
-      cwd: relativeDir,
-    });
-    let output = "";
-
-    p.stdout.on("data", (data) => {
-      output += data.toString();
-    });
-
-    return new Promise<string>((resolve, reject) => {
-      p.on("error", reject);
-      p.on("close", (code) => {
-        if (code === 0) {
-          resolve(output);
-        } else if (code === 1) {
-          // No matches
-          resolve(
-            "No matches found. Build, secrets, etc. dirs and files are not included.",
-          );
-        } else {
-          reject(new Error(`Process exited with code ${code}`));
-        }
-      });
-    });
+    ).fsPath;
+  }
+  private async searchFolders() {
+    return (await this.getWorkspaceDirs()).map((d) => ({
+      dir: vscode.Uri.parse(d).fsPath,
+    }));
   }
 
   async getFileResults(
@@ -562,33 +540,13 @@ class VsCodeIde implements IDE {
       );
       return results.map((result) => vscode.workspace.asRelativePath(result));
     } else {
-      const results: string[] = [];
-      // Create a single combined ignore pattern using glob brace expansion
-      for (const dir of await this.getWorkspaceDirs()) {
-        const dirResults = await this.runRipgrepQuery(dir, [
-          "--files",
-          "--iglob",
-          pattern,
-          "--ignore-file",
-          ".continueignore",
-          "--ignore-file",
-          ".gitignore",
-          "--glob",
-          defaultIgnoresGlob,
-          ...(maxResults ? ["--max-count", String(maxResults)] : []),
-        ]);
-
-        results.push(dirResults);
-      }
-
-      const allResults = results.join("\n").split("\n");
-      if (maxResults) {
-        // In the case of multiple workspaces, maxResults will be applied to each workspace
-        // And then the combined results will also be truncated
-        return allResults.slice(0, maxResults);
-      } else {
-        return allResults;
-      }
+      return listFiles(
+        this.ripgrep,
+        await this.searchFolders(),
+        pattern,
+        defaultIgnoresGlob,
+        maxResults,
+      );
     }
   }
 
@@ -600,48 +558,14 @@ class VsCodeIde implements IDE {
     if (vscode.env.remoteName) {
       throw new Error("Ripgrep not supported, this workspace is remote");
     }
-    const results: string[] = [];
-
-    for (const dir of await this.getWorkspaceDirs()) {
-      const dirResults = await this.runRipgrepQuery(dir, [
-        "-i", // Case-insensitive search
-        "--ignore-file",
-        ".continueignore",
-        "--ignore-file",
-        ".gitignore",
-        "-C",
-        "2", // Show 2 lines of context
-        "--heading", // Only show filepath once per result
-        // a minified file must not fill the result with one line
-        ...(lineNumbers
-          ? ["-n", "--max-columns", "400", "--max-columns-preview"]
-          : []),
-        // Use a single glob with all default ignores
-        "--glob",
-        defaultIgnoresGlob,
-        ...(maxResults ? ["-m", maxResults.toString()] : []),
-        "-e",
-        query, // Pattern to search for
-        ".", // Directory to search in
-      ]);
-
-      results.push(dirResults);
-    }
-
-    const allResults = results.join("\n");
-    if (maxResults) {
-      // In case of multiple workspaces, do max results per workspace and then truncate to maxResults
-      // Will prioritize first workspace results, fine for now
-      // Results are separated by either ./ or --
-      const matches = Array.from(allResults.matchAll(/(\n--|\n\.\/)/g));
-      if (matches.length > maxResults) {
-        return allResults.substring(0, matches[maxResults].index);
-      } else {
-        return allResults;
-      }
-    } else {
-      return allResults;
-    }
+    return searchText(
+      this.ripgrep,
+      await this.searchFolders(),
+      query,
+      defaultIgnoresGlob,
+      maxResults,
+      lineNumbers,
+    );
   }
 
   async getProblems(fileUri?: string | undefined): Promise<Problem[]> {

@@ -29,6 +29,7 @@ import * as YAML from "yaml";
 import { convertJsonToYamlConfig } from "../../../packages/config-yaml/dist";
 
 import { generateCommitMessage } from "./commitMessage";
+import { decisions } from "./editEngine/decisions";
 import {
   getAutocompleteStatusBarDescription,
   getAutocompleteStatusBarTitle,
@@ -180,8 +181,15 @@ const getCommandsMap: (
     });
   }
 
+  /** The shortcuts mean the diff in front of the user, if there is one. */
+  const diffInEditor = () => {
+    const uri = vscode.window.activeTextEditor?.document.uri.toString();
+    return !!uri && !!verticalDiffManager.pendingReview(uri);
+  };
+
   return {
     "continue.acceptDiff": async (newFileUri?: string, streamId?: string) => {
+      if (!newFileUri && !diffInEditor() && decisions.decideOnly(true)) return;
       void processDiff(
         "accept",
         sidebar,
@@ -194,6 +202,7 @@ const getCommandsMap: (
     },
 
     "continue.rejectDiff": async (newFileUri?: string, streamId?: string) => {
+      if (!newFileUri && !diffInEditor() && decisions.decideOnly(false)) return;
       void processDiff(
         "reject",
         sidebar,

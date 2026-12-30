@@ -225,6 +225,9 @@ export function constructMessages(
             );
           } else if (toolCallState.status === "errored") {
             content = ERRORED_TOOL_CALL_OUTPUT_MESSAGE;
+          } else if (status === "calling") {
+            // the user wrote before it ended: not the same as a call that returned nothing
+            content = "Still running: there is no result yet.";
           }
 
           // Superseded reads: same message, shorter content (pairing is unchanged).

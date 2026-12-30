@@ -1,4 +1,5 @@
 import { completion } from "core/util/taskLedger";
+import { toolHealth } from "core/util/toolHealth";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +18,7 @@ const tmp = vi.hoisted(() => {
 
 import { Call, createReplay, SPEC } from "../../util/test/replayHarness";
 import type { WireBody } from "../../util/test/wireModel";
+import { answerAgentQuestion } from "./answerAgentQuestion";
 import { cancelStream } from "./cancelStream";
 import { callToolById } from "./callToolById";
 import { saveCurrentSession } from "./session";
@@ -286,6 +288,214 @@ describe("the calls run", () => {
     ]);
     expect(one.outputs().join("\n")).not.toContain("not complete");
     expect(calls(one).filter((c) => c.status === "errored")).toEqual([]);
+  });
+});
+
+/** Same numbers for the same seed. */
+const random = (seed: number) => () => {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 2 ** 32;
+};
+
+describe("any mix of calls", () => {
+  it("ends as if they had run one after the other, each with one result of its own", async () => {
+    const seeds = Number(process.env.MIX_CASES ?? 6);
+    for (let seed = 1; seed <= seeds; seed++) {
+      reset();
+      const r = random(seed);
+      const pick = <T>(of: T[]) => of[Math.floor(r() * of.length)];
+      const names = files.slice(0, 3);
+      const text = Object.fromEntries(
+        names.map((n) => [
+          n,
+          Array.from({ length: 6 }, (_, i) => `export const ${n}${i} = 0;\n`),
+        ]),
+      );
+      for (const n of names)
+        fs.writeFileSync(path.join(repo, file(n)), text[n].join(""));
+      const plan: { call: Call }[] = [];
+      const used = new Set<string>();
+      for (let i = 0; i < 3 + Math.floor(r() * 6); i++) {
+        const n = pick(names);
+        const line = Math.floor(r() * 6);
+        const kind = pick(["read", "edit", "edit", "missing"]);
+        if (kind === "read") {
+          plan.push({ call: read(n) });
+        } else if (kind === "missing") {
+          plan.push({
+            call: ["read_file", { filepath: `src/none${i}.ts` }],
+          });
+        } else if (!used.has(`${n}${line}`)) {
+          used.add(`${n}${line}`);
+          plan.push({
+            call: edit(n, `${n}${line} = 0;`, `${n}${line} = ${i + 1};`),
+          });
+          text[n][line] = `export const ${n}${line} = ${i + 1};\n`;
+        }
+      }
+      world.delay = () => later(r() * 12);
+      const one = start(`mix-${seed}`);
+      await one.say(TASK, [
+        names.map(read),
+        plan.map((p) => p.call),
+        "Done.",
+        "Done.",
+        "Done.",
+      ]);
+      // an edit goes on by itself after the diff was accepted
+      await vi.waitFor(
+        () =>
+          expect(calls(one).map((c) => c.status)).not.toEqual(
+            expect.arrayContaining(["calling"]),
+          ),
+        15_000,
+      );
+      const what = `seed ${seed}: ${JSON.stringify(plan.map((p) => p.call))}`;
+      for (const n of names) expect(onDisk(n), what).toBe(text[n].join(""));
+      const mine = calls(one).slice(names.length, names.length + plan.length);
+      expect(mine, what).toHaveLength(plan.length);
+      mine.forEach((c, i) => {
+        expect(["done", "errored"], what).toContain(c.status);
+        expect(c.toolCall.function.name, what).toBe(plan[i].call[0]);
+      });
+      const report = toolHealth.report(one.session().id);
+      expect(report.counts.requested, what).toBe(names.length + plan.length);
+      for (const c of report.calls)
+        expect(["asked", "running"], what).not.toContain(c.status);
+    }
+  }, 600_000);
+});
+
+describe("what became of the calls is counted", () => {
+  it("run, failed, refused, together; without arguments or output", async () => {
+    world.delay = () => later(20);
+    const one = start("counted");
+    await one.say(TASK, [
+      [read("one"), read("two"), ["read_file", { filepath: "src/SECRET.ts" }]],
+      [
+        ["no_such_tool", { q: "SECRET" }],
+        ["read_file", {}],
+      ],
+      "Done.",
+      "Done.",
+      "Done.",
+    ]);
+    const { counts, calls: records } = toolHealth.report(one.session().id);
+    expect(records.map((c) => [c.tool, c.status, c.category])).toEqual([
+      ["read_file", "done", undefined],
+      ["read_file", "done", undefined],
+      ["read_file", "failed", "missing"],
+      ["(not offered)", "refused", "not-offered"],
+      ["read_file", "refused", "invalid-arguments"],
+    ]);
+    expect(counts).toMatchObject({
+      requested: 5,
+      validated: 3,
+      executed: 3,
+      failed: 1,
+      refused: 2,
+      readsTogether: 2,
+    });
+    expect(JSON.stringify(toolHealth.report(one.session().id))).not.toMatch(
+      /SECRET|src\//,
+    );
+  });
+
+  it("stopped while it ran, and asked for twice", async () => {
+    let running = () => {};
+    const started = new Promise<void>((r) => (running = r));
+    world.delay = async () => {
+      running();
+      await later(150);
+    };
+    const one = start("stopped");
+    const said = one.say(QUESTION, [[read("one")], "Done."]);
+    await started;
+    const [call] = calls(one);
+    await one.store.dispatch(
+      callToolById({ toolCallId: call.toolCallId }) as any,
+    );
+    await one.store.dispatch(cancelStream() as any);
+    await said;
+    await later(200);
+    const { counts, calls: records } = toolHealth.report(one.session().id);
+    expect(counts).toMatchObject({
+      requested: 1,
+      executed: 1,
+      cancelled: 1,
+      duplicatesPrevented: 1,
+    });
+    expect(records[0]).toMatchObject({
+      status: "cancelled",
+      category: "cancelled",
+    });
+  });
+});
+
+describe("tools that only the chat can run", () => {
+  it("insert_lines puts lines where it says", async () => {
+    fs.writeFileSync(path.join(repo, file("one")), "a\r\nb\r\n");
+    const one = start("insert");
+    await one.say(TASK, [
+      [read("one")],
+      [
+        [
+          "insert_lines",
+          { filepath: file("one"), afterLine: 1, newText: "x\ny" },
+        ],
+      ],
+      "Done.",
+      "Done.",
+    ]);
+    expect(onDisk("one")).toBe("a\r\nx\r\ny\r\nb\r\n");
+  });
+
+  it("ask_user waits for the answer, which goes to the model once", async () => {
+    const one = start("asks");
+    const said = one.say(TASK, [
+      [
+        [
+          "ask_user",
+          { questions: [{ question: "Which one?", options: ["A", "B"] }] },
+        ],
+      ],
+      "Then B.",
+      "Done.",
+    ]);
+    await vi.waitFor(() => expect(calls(one)[0]?.status).toBe("calling"), 9000);
+    await later(100);
+    expect(one.bodies).toHaveLength(1);
+    const answer = () =>
+      one.store.dispatch(
+        answerAgentQuestion({
+          toolCallId: calls(one)[0].toolCallId,
+          answers: ["B"],
+        }) as any,
+      );
+    await Promise.all([answer(), answer()]);
+    await said;
+    expect(calls(one)[0].status).toBe("done");
+    const [result] = resultsBelong(one.bodies[1]);
+    expect(result.content).toMatch(/Which one\?[\s\S]*B/);
+  });
+});
+
+describe("the messenger fails, not the tool", () => {
+  it("the call ends as failed, its neighbours keep their results, and the model goes on", async () => {
+    world.delay = async (_n, a) => {
+      if (a.filepath === file("two")) throw new Error("core went away");
+    };
+    const one = start("gone");
+    await one
+      .say(QUESTION, [[read("one"), read("two"), read("three")], "Done."])
+      .catch(() => {});
+    expect(calls(one).map((c) => c.status)).toEqual([
+      "done",
+      "errored",
+      "done",
+    ]);
+    expect(one.bodies).toHaveLength(2);
+    expect(resultsBelong(one.bodies[1])[1].content).toContain("core went away");
   });
 });
 

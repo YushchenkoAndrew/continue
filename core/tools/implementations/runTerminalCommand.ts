@@ -1,54 +1,20 @@
-import iconv from "iconv-lite";
-import childProcess from "node:child_process";
 import os from "node:os";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 
-// Default timeout for terminal commands (2 minutes)
-const DEFAULT_TOOL_TIMEOUT_MS = 600_000;
-const BACKGROUND_NOTE =
-  "[Started in the background and NOT finished. The output above is partial and the final output will never be returned to you. Do not analyze or conclude from it. Tell the user the command is still running and ask them to paste the result when it finishes.]";
-const TIMEOUT_NOTE =
-  "[Timeout: process killed after 10 minutes. The command did NOT finish; this output is incomplete. Do not treat it as a result. Re-run a narrower command or with waitForCompletion:false.]";
-
-// Automatically decode the buffer according to the platform to avoid garbled Chinese
-function getDecodedOutput(data: Buffer): string {
-  if (process.platform === "win32") {
-    try {
-      let out = iconv.decode(data, "utf-8");
-      if (/�/.test(out)) {
-        out = iconv.decode(data, "gbk");
-      }
-      return out;
-    } catch {
-      return iconv.decode(data, "gbk");
-    }
-  } else {
-    return data.toString();
-  }
-} // Simple helper function to use login shell on Unix/macOS and PowerShell on Windows
-function getShellCommand(command: string): { shell: string; args: string[] } {
-  if (process.platform === "win32") {
-    // Windows: Use PowerShell
-    return {
-      shell: "powershell.exe",
-      args: ["-NoLogo", "-ExecutionPolicy", "Bypass", "-Command", command],
-    };
-  } else {
-    // Unix/macOS: Use login shell to source .bashrc/.zshrc etc.
-    const userShell = process.env.SHELL || "/bin/bash";
-    return { shell: userShell, args: ["-l", "-c", command] };
-  }
-}
-
+import { readdir, readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ToolImpl } from ".";
-import {
-  isProcessBackgrounded,
-  markProcessAsRunning,
-  removeBackgroundedProcess,
-  removeRunningProcess,
-  updateProcessOutput,
-} from "../../util/processTerminalStates";
+import type { IDE } from "../..";
+import { maskSecrets, shownFolder } from "../approval/plan";
+import type { PlanDraft } from "../approval/registry";
+import { gitFacts } from "../approval/gitFacts";
+import { installFacts, type ProjectFolder } from "../approval/installFacts";
+import { startedScripts, type StartedScript } from "../approval/packageScripts";
+import { shellEffects } from "../approval/shellEffects";
+import { shellSteps, withoutCd } from "../approval/shellWords";
+import { BuiltInToolNames } from "../builtIn";
+import { runShell } from "./runShell";
 import { getBooleanArg, getStringArg } from "../parseArgs";
 import { shellReadGuardMessage } from "./shellReadGuard";
 
@@ -92,16 +58,6 @@ function resolveWorkingDirectory(workspaceDirs: string[]): string {
   }
 }
 
-// Add color-supporting environment variables
-const getColorEnv = () => ({
-  ...process.env,
-  FORCE_COLOR: "1",
-  COLORTERM: "truecolor",
-  TERM: "xterm-256color",
-  CLICOLOR: "1",
-  CLICOLOR_FORCE: "1",
-});
-
 // Only spawn processes locally when there is no remote workspace.
 // With extensionKind: ["ui", "workspace"], the extension host almost always
 // runs on the local machine. childProcess.spawn() executes on the extension
@@ -111,7 +67,11 @@ const getColorEnv = () => ({
 // integrated terminal and executes in the correct remote environment.
 const LOCAL_ONLY = ["", "local"];
 
-export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
+/** What `run_terminal_command` with these arguments starts. Nothing is started here. */
+export async function planShellCommand(
+  args: any,
+  ide: IDE,
+): Promise<PlanDraft> {
   const command = getStringArg(args, "command");
   const steer = shellReadGuardMessage(command);
   if (steer) {
@@ -120,458 +80,123 @@ export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
   // Default to waiting for completion if not specified
   const waitForCompletion =
     getBooleanArg(args, "waitForCompletion", false) ?? true;
+  const cwd = resolveWorkingDirectory(await ide.getWorkspaceDirs());
+  const { text, masked } = maskSecrets(command);
+  const notes = waitForCompletion
+    ? []
+    : ["It goes on running after the answer, until it ends by itself."];
+  const base = {
+    tool: BuiltInToolNames.RunTerminalCommand,
+    run: { by: "shell" as const, command, cwd, waitForCompletion },
+  };
+  const shown = {
+    command: text,
+    ...(masked ? { masked } : {}),
+    cwd: shownFolder(cwd, cwd),
+    effectsKnown: false,
+    notes,
+  };
+
+  let scripts: StartedScript[] = [];
+  const all = shellSteps(command);
+  // what a substitution puts into the command is not known
+  if (all && !/\$\(|`|<</.test(command)) {
+    const { steps, dir } = withoutCd(all);
+    const local = LOCAL_ONLY.includes((await ide.getIdeInfo()).remoteName);
+    const at = local && dir !== undefined ? resolve(cwd, dir) : undefined;
+
+    const git = await gitFacts(steps, at);
+    if (git)
+      return {
+        ...base,
+        kind: "git",
+        title: "Git operation",
+        approve: "Approve & Run",
+        shown: { ...shown, effects: git.effects, git: git.facts },
+      };
+
+    const install = await installFacts(steps, () => projectFolder(at));
+    if (install) {
+      return {
+        ...base,
+        kind: "install",
+        title: install.facts.packages.length
+          ? `Install ${install.facts.packages.length === 1 ? "dependency" : "dependencies"}`
+          : "Install all dependencies",
+        approve: "Approve & Install",
+        shown: {
+          ...shown,
+          ...(install.scripts.length
+            ? {
+                scripts: install.scripts.map((x) => ({
+                  name: x.name,
+                  text: maskSecrets(x.text).text,
+                })),
+              }
+            : {}),
+          effects: install.effects,
+          install: install.facts,
+        },
+      };
+    }
+    scripts = await startedScripts(
+      steps,
+      async () => (await projectFolder(at)).scripts,
+    );
+  }
+
+  const { effects: direct, known } = shellEffects(command);
+  // what a script says beyond doubt is as true as what the command says
+  const effects = [
+    ...new Set([
+      ...direct,
+      ...scripts.flatMap((s) => shellEffects(s.raw).effects),
+    ]),
+  ];
+  return {
+    ...base,
+    kind: "shell",
+    title: waitForCompletion
+      ? "Execute command"
+      : "Start command in the background",
+    approve: waitForCompletion ? "Approve & Run" : "Approve & Start",
+    shown: {
+      ...shown,
+      ...(scripts.length
+        ? { scripts: scripts.map(({ raw: _, ...s }) => s) }
+        : {}),
+      effects: known ? ["Only prints something"] : effects,
+      effectsKnown: known,
+    },
+  };
+}
+
+/** What an installation in this folder would change. */
+async function projectFolder(dir: string | undefined): Promise<ProjectFolder> {
+  if (!dir) return {};
+  try {
+    const names = new Set(await readdir(dir));
+    if (!names.has("package.json")) return { names };
+    const { scripts } = JSON.parse(
+      await readFile(join(dir, "package.json"), "utf8"),
+    );
+    return { names, scripts };
+  } catch {
+    return {};
+  }
+}
+
+export const runTerminalCommandImpl: ToolImpl = async (args, extras) => {
+  // the approved plan, or for a call that nobody was asked about, one made now
+  const { run } = extras.plan ?? (await planShellCommand(args, extras.ide));
+  if (run.by !== "shell") throw new Error("There is nothing to run.");
+  const { command, cwd, waitForCompletion } = run;
 
   const ideInfo = await extras.ide.getIdeInfo();
   const toolCallId = extras.toolCallId || "";
 
-  if (LOCAL_ONLY.includes(ideInfo.remoteName)) {
-    // For streaming output
-    if (extras.onPartialOutput) {
-      try {
-        const workspaceDirs = await extras.ide.getWorkspaceDirs();
-        const cwd = resolveWorkingDirectory(workspaceDirs);
-
-        return new Promise((resolve, reject) => {
-          let terminalOutput = "";
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-          let sigkillTimeoutId: ReturnType<typeof setTimeout> | undefined;
-          let timedOut = false;
-
-          if (!waitForCompletion) {
-            const status = "Command is running in the background...";
-            if (extras.onPartialOutput) {
-              extras.onPartialOutput({
-                toolCallId,
-                contextItems: [
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: "",
-                    status: status,
-                  },
-                ],
-              });
-            }
-          }
-
-          // Use spawn with color environment
-          const { shell, args } = getShellCommand(command);
-          const childProc = childProcess.spawn(shell, args, {
-            cwd,
-            env: getColorEnv(), // Add enhanced environment for colors
-          });
-
-          // Track this process for foreground cancellation
-          if (toolCallId && waitForCompletion) {
-            markProcessAsRunning(
-              toolCallId,
-              childProc,
-              extras.onPartialOutput,
-              terminalOutput,
-            );
-          }
-
-          // Check if the child process is still running.
-          // `childProc.killed` only indicates that kill() was called,
-          // not that the process has actually exited.
-          const isRunning = () =>
-            childProc.exitCode === null && childProc.signalCode === null;
-
-          // Set up timeout for waitForCompletion mode
-          if (waitForCompletion) {
-            timeoutId = setTimeout(() => {
-              if (isRunning()) {
-                timedOut = true;
-                terminalOutput += `\n${TIMEOUT_NOTE}\n`;
-
-                // Update UI with timeout message
-                if (extras.onPartialOutput) {
-                  extras.onPartialOutput({
-                    toolCallId,
-                    contextItems: [
-                      {
-                        name: "Terminal",
-                        description: "Terminal command output",
-                        content: terminalOutput,
-                        status: "Command timed out",
-                      },
-                    ],
-                  });
-                }
-
-                // Try graceful termination first
-                childProc.kill("SIGTERM");
-
-                // Force kill after 5 seconds if still running
-                sigkillTimeoutId = setTimeout(() => {
-                  if (isRunning()) {
-                    childProc.kill("SIGKILL");
-                  }
-                }, 5_000);
-              }
-            }, DEFAULT_TOOL_TIMEOUT_MS);
-          }
-
-          childProc.stdout?.on("data", (data) => {
-            // Skip if this process has been backgrounded
-            if (isProcessBackgrounded(toolCallId)) return;
-
-            const newOutput = getDecodedOutput(data);
-            terminalOutput += newOutput;
-
-            // Update the tracked output for potential cancellation notifications
-            if (toolCallId && waitForCompletion) {
-              updateProcessOutput(toolCallId, terminalOutput);
-            }
-
-            // Send partial output to UI
-            if (extras.onPartialOutput) {
-              const status = waitForCompletion
-                ? ""
-                : "Command is running in the background...";
-              extras.onPartialOutput({
-                toolCallId,
-                contextItems: [
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: terminalOutput,
-                    status: status,
-                  },
-                ],
-              });
-            }
-          });
-
-          childProc.stderr?.on("data", (data) => {
-            // Skip if this process has been backgrounded
-            if (isProcessBackgrounded(toolCallId)) return;
-
-            const newOutput = getDecodedOutput(data);
-            terminalOutput += newOutput;
-
-            // Update the tracked output for potential cancellation notifications
-            if (toolCallId && waitForCompletion) {
-              updateProcessOutput(toolCallId, terminalOutput);
-            }
-
-            // Send partial output to UI, status is not required
-            if (extras.onPartialOutput) {
-              extras.onPartialOutput({
-                toolCallId,
-                contextItems: [
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: terminalOutput,
-                  },
-                ],
-              });
-            }
-          });
-
-          // If we don't need to wait for completion, resolve immediately
-          if (!waitForCompletion) {
-            const status = "Command is running in the background...";
-            resolve([
-              {
-                name: "Terminal",
-                description: "Terminal command output",
-                content: `${terminalOutput}\n${BACKGROUND_NOTE}`,
-                status: status,
-              },
-            ]);
-          }
-
-          childProc.on("close", (code) => {
-            // Clear timeout on normal completion
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-
-            // Clear inner SIGKILL timeout if process exits before grace period
-            if (sigkillTimeoutId) {
-              clearTimeout(sigkillTimeoutId);
-            }
-
-            // Clean up process tracking
-            if (toolCallId) {
-              if (isProcessBackgrounded(toolCallId)) {
-                removeBackgroundedProcess(toolCallId);
-                return;
-              }
-              // Remove from foreground tracking if it was tracked
-              removeRunningProcess(toolCallId);
-            }
-
-            if (waitForCompletion) {
-              // Normal completion, resolve now
-              if (timedOut) {
-                resolve([
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: terminalOutput,
-                    status:
-                      "Command timed out and was killed (output incomplete)",
-                  },
-                ]);
-              } else if (!code || code === 0) {
-                const status = "Command completed";
-                resolve([
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: terminalOutput,
-                    status: status,
-                  },
-                ]);
-              } else {
-                const status = `Command failed with exit code ${code}`;
-                resolve([
-                  {
-                    name: "Terminal",
-                    description: "Terminal command output",
-                    content: terminalOutput,
-                    status: status,
-                  },
-                ]);
-              }
-            } else {
-              // Already resolved, just update the UI with final output
-              if (extras.onPartialOutput) {
-                const status =
-                  code === 0 || !code
-                    ? "\nBackground command completed"
-                    : `\nBackground command failed with exit code ${code}`;
-                extras.onPartialOutput({
-                  toolCallId,
-                  contextItems: [
-                    {
-                      name: "Terminal",
-                      description: "Terminal command output",
-                      content: terminalOutput,
-                      status: status,
-                    },
-                  ],
-                });
-              }
-            }
-          });
-
-          childProc.on("error", (error) => {
-            // Clear timeout on error
-            if (timeoutId) {
-              clearTimeout(timeoutId);
-            }
-
-            // Clear SIGKILL timeout to prevent delayed kill after rejection
-            if (sigkillTimeoutId) {
-              clearTimeout(sigkillTimeoutId);
-            }
-
-            // Clean up process tracking
-            if (toolCallId) {
-              if (isProcessBackgrounded(toolCallId)) {
-                removeBackgroundedProcess(toolCallId);
-                return;
-              }
-              // Remove from foreground tracking if it was tracked
-              removeRunningProcess(toolCallId);
-            }
-
-            reject(error);
-          });
-        });
-      } catch (error: any) {
-        throw error;
-      }
-    } else {
-      // Fallback to non-streaming for older clients
-      const workspaceDirs = await extras.ide.getWorkspaceDirs();
-      const cwd = resolveWorkingDirectory(workspaceDirs);
-
-      if (waitForCompletion) {
-        // Standard execution, waiting for completion
-        try {
-          // Use spawn approach for consistency with streaming version
-          const { shell: nonStreamingShell, args: nonStreamingArgs } =
-            getShellCommand(command);
-          const output = await new Promise<{ stdout: string; stderr: string }>(
-            (resolve, reject) => {
-              let timeoutId: ReturnType<typeof setTimeout> | undefined;
-              let sigkillTimeoutId: ReturnType<typeof setTimeout> | undefined;
-
-              const childProc = childProcess.spawn(
-                nonStreamingShell,
-                nonStreamingArgs,
-                {
-                  cwd,
-                  env: getColorEnv(),
-                },
-              );
-
-              // Track this process for foreground cancellation
-              if (toolCallId) {
-                markProcessAsRunning(toolCallId, childProc, undefined, "");
-              }
-
-              let stdout = "";
-              let stderr = "";
-
-              // Check if the child process is still running.
-              // `childProc.killed` only indicates that kill() was called,
-              // not that the process has actually exited.
-              const isRunning = () =>
-                childProc.exitCode === null && childProc.signalCode === null;
-
-              // Set up timeout
-              timeoutId = setTimeout(() => {
-                if (isRunning()) {
-                  stderr += `\n${TIMEOUT_NOTE}\n`;
-
-                  // Try graceful termination first
-                  childProc.kill("SIGTERM");
-
-                  // Force kill after 5 seconds if still running
-                  sigkillTimeoutId = setTimeout(() => {
-                    if (isRunning()) {
-                      childProc.kill("SIGKILL");
-                    }
-                  }, 5_000);
-                }
-              }, DEFAULT_TOOL_TIMEOUT_MS);
-
-              childProc.stdout?.on("data", (data) => {
-                stdout += getDecodedOutput(data);
-              });
-
-              childProc.stderr?.on("data", (data) => {
-                stderr += getDecodedOutput(data);
-              });
-
-              childProc.on("close", (code) => {
-                // Clear outer timeout
-                if (timeoutId) {
-                  clearTimeout(timeoutId);
-                }
-
-                // Clear inner SIGKILL timeout if process exits before grace period
-                if (sigkillTimeoutId) {
-                  clearTimeout(sigkillTimeoutId);
-                }
-
-                // Clean up process tracking
-                if (toolCallId) {
-                  removeRunningProcess(toolCallId);
-                }
-
-                if (code === 0) {
-                  resolve({ stdout, stderr });
-                } else {
-                  const error = new ContinueError(
-                    ContinueErrorReason.CommandExecutionFailed,
-                    `Command failed with exit code ${code}`,
-                  );
-                  (error as any).stderr = stderr;
-                  reject(error);
-                }
-              });
-
-              childProc.on("error", (error) => {
-                // Clear timeout on error
-                if (timeoutId) {
-                  clearTimeout(timeoutId);
-                }
-
-                // Clear SIGKILL timeout to prevent delayed kill after rejection
-                if (sigkillTimeoutId) {
-                  clearTimeout(sigkillTimeoutId);
-                }
-
-                // Clean up process tracking
-                if (toolCallId) {
-                  removeRunningProcess(toolCallId);
-                }
-                reject(error);
-              });
-            },
-          );
-
-          const status = "Command completed";
-          return [
-            {
-              name: "Terminal",
-              description: "Terminal command output",
-              content: output.stdout ?? "",
-              status: status,
-            },
-          ];
-        } catch (error: any) {
-          const status = `Command failed with: ${error.message || error.toString()}`;
-          return [
-            {
-              name: "Terminal",
-              description: "Terminal command output",
-              content: error.stderr ?? error.toString(),
-              status: status,
-            },
-          ];
-        }
-      } else {
-        // For non-streaming but also not waiting for completion, use spawn
-        // but don't attach any listeners other than error
-        try {
-          // Use spawn with color environment
-          const { shell: detachedShell, args: detachedArgs } =
-            getShellCommand(command);
-          const childProc = childProcess.spawn(detachedShell, detachedArgs, {
-            cwd,
-            env: getColorEnv(), // Add color environment
-            // Detach the process so it's not tied to the parent
-            detached: true,
-            // Redirect to /dev/null equivalent (works cross-platform)
-            stdio: "ignore",
-          });
-
-          // Even for detached processes, add event handlers to clean up the background process map
-          childProc.on("close", () => {
-            if (isProcessBackgrounded(toolCallId)) {
-              removeBackgroundedProcess(toolCallId);
-            }
-          });
-
-          childProc.on("error", () => {
-            if (isProcessBackgrounded(toolCallId)) {
-              removeBackgroundedProcess(toolCallId);
-            }
-          });
-
-          // Unref the child to allow the Node.js process to exit
-          childProc.unref();
-          const status = "Command is running in the background...";
-          return [
-            {
-              name: "Terminal",
-              description: "Terminal command output",
-              content: `${status}\n${BACKGROUND_NOTE}`,
-              status: status,
-            },
-          ];
-        } catch (error: any) {
-          const status = `Command failed with: ${error.message || error.toString()}`;
-          return [
-            {
-              name: "Terminal",
-              description: "Terminal command output",
-              content: status,
-              status: status,
-            },
-          ];
-        }
-      }
-    }
-  }
+  if (LOCAL_ONLY.includes(ideInfo.remoteName))
+    return runShell({ command, cwd, waitForCompletion }, extras, toolCallId);
 
   // For remote environments (SSH, WSL, Dev Container, Codespaces, etc.),
   // delegate to VS Code's integrated terminal which handles remote execution.

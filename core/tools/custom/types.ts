@@ -54,7 +54,12 @@ export interface CustomToolInfo {
   /** The permissions that still have to be approved. */
   newPermissions: Permission[];
   timeoutMs: number;
-  /** The code is not the one that was approved (its permissions are). */
+  /** Of the code as it is now; an approval is for this. */
+  hash: string;
+  version?: string;
+  /** Other code than the approved one does not run. Not so for the user's own scripts. */
+  pinned: boolean;
+  /** The code is not the one that was approved. */
   changedSinceApproval: boolean;
   metadata?: Record<string, unknown>;
   runs: number;

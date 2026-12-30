@@ -23,7 +23,9 @@ import {
   ActivityStatus,
   describeActivity,
 } from "../../../util/toolSummary";
+import { planOf } from "../../../util/executionPlan";
 import { formatElapsed, useToolElapsed } from "../../../util/toolTiming";
+import { PlanDetails } from "./ApprovalCard";
 import { ToolTruncateHistoryIcon } from "./ToolTruncateHistoryIcon";
 import { toolCallStateToContextItems } from "./utils";
 
@@ -99,7 +101,13 @@ function ArgList({ args }: { args: Record<string, unknown> }) {
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       {entries.map(([k, v]) => {
-        const text = typeof v === "string" ? v : JSON.stringify(v);
+        // a list of words is a list, not JSON
+        const text =
+          typeof v === "string"
+            ? v
+            : Array.isArray(v) && v.every((x) => typeof x !== "object")
+              ? v.join("\n")
+              : JSON.stringify(v);
         const shown = text.length > 240 ? `${text.slice(0, 239)}…` : text;
         return (
           <div key={k} className="flex min-w-0 gap-2">
@@ -157,9 +165,15 @@ export function ActivityItem({
   );
 
   const args = (toolCallState.parsedArgs ?? {}) as Record<string, unknown>;
-  const hasArgs = !children && Object.keys(args).length > 0;
+  // a command is described by what was made of the arguments
+  const plan = planOf(toolCallState);
+  const hasArgs = !children && !plan && Object.keys(args).length > 0;
   const expandable =
-    !!children || hasArgs || shownItems.length > 0 || !!activity.error;
+    !!children ||
+    hasArgs ||
+    !!plan ||
+    shownItems.length > 0 ||
+    !!activity.error;
   const Icon = KIND_ICON[activity.kind];
   const failed = activity.status === "failed";
 
@@ -233,6 +247,7 @@ export function ActivityItem({
       {open && expandable && (
         <div className="mt-1.5 flex min-w-0 flex-col gap-2 pl-5">
           {children}
+          {plan && <PlanDetails plan={plan} />}
           {hasArgs && <ArgList args={args} />}
           {failed && toolCallState.output?.[0]?.content && (
             <pre className="bg-chat-fill m-0 max-h-40 max-w-full overflow-auto whitespace-pre-wrap rounded p-2 [overflow-wrap:anywhere]">

@@ -1,4 +1,5 @@
 import { ChatHistoryItem, ToolCallState } from "..";
+import { patchPaths } from "../edit/applyPatch/parse";
 import { BuiltInToolNames } from "../tools/builtIn";
 import { latestPlanFromHistory, parseChecklist } from "../tools/memory/plan";
 
@@ -23,10 +24,7 @@ const EDIT_TOOLS = new Set<string>([
 /** Paths an edit tool call targets (empty for other tools). */
 export function editedPathsOf(name: string, args: any): string[] {
   if (name === BuiltInToolNames.ApplyPatch) {
-    const patch = typeof args?.patch === "string" ? args.patch : "";
-    return [
-      ...patch.matchAll(/^\*\*\* (?:Update|Add) File:\s*(.+?)\s*$/gm),
-    ].map((m) => m[1]);
+    return patchPaths(args?.patch);
   }
   const p = args?.filepath;
   return EDIT_TOOLS.has(name) && typeof p === "string" && p.trim()
@@ -54,7 +52,7 @@ function changedFiles(states: ToolCallState[]): string[] {
 export function errorMessage(st: ToolCallState): string {
   const raw = (st.output ?? []).map((o) => o.content).join("\n");
   const m = raw.match(
-    /^[^\n]*? failed with the message:\s*([\s\S]*?)(?:\n\nPlease try something else[\s\S]*)?$/,
+    /^[^\n]*? failed with the message:\s*([\s\S]*?)(?:\n\n(?:Please try something else|Correct the arguments and)[\s\S]*)?$/,
   );
   const text = (m ? m[1] : raw).replace(/\s+/g, " ").trim();
   return text.length > MAX_ERROR_CHARS

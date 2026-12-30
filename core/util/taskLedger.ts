@@ -1,3 +1,4 @@
+import { type Counts, renderCounts } from "./toolHealth";
 import { redactSecretText, similarity } from "../tools/memory/memoryStore";
 import { BuiltInToolNames } from "../tools/builtIn";
 import { PlanStep } from "../tools/memory/plan";
@@ -227,6 +228,8 @@ export interface LedgerMetrics {
   answers?: number;
   answersWithSeveral?: number;
   callsAsked?: number;
+  /** What became of the calls (see toolHealth.ts). */
+  calls?: Counts;
   mostCalls?: number;
   /** What the extension read before the first step. */
   start?: { refs: string[]; considered: number; ms: number };
@@ -1866,6 +1869,7 @@ export function renderMetrics(t: TaskLedger): string[] {
   const m = t.metrics;
   return [
     `Tool calls: ${m.toolCalls} (${m.unique} different, ${m.failed} failed)`,
+    ...(renderCounts(m.calls) ? [renderCounts(m.calls)!] : []),
     `Repeats answered from known results: ${m.reused}; repeats refused: ${m.prevented}; file lines not read again: ${m.linesNotReread}`,
     `Results that became out of date: ${m.invalidated}; known calls made again for a reason: ${m.retries}; handed back after leaving the conversation: ${m.restored}`,
     `Requests to the model: ${m.requests}, largest ${m.maxTokens} tokens, latest ${m.lastTokens}; results shortened: ${m.condensed}; compactions: ${m.compactions}`,

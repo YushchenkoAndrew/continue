@@ -49,6 +49,7 @@ export enum ContinueErrorReason {
   ParentDirectoryNotFound = "parent_directory_not_found",
   FileTooLarge = "file_too_large",
   PathResolutionFailed = "path_resolution_failed",
+  AmbiguousPath = "ambiguous_path",
   InvalidLineNumber = "invalid_line_number",
   DirectoryNotFound = "directory_not_found",
 
@@ -64,6 +65,12 @@ export enum ContinueErrorReason {
 
   // Skills
   SkillNotFound = "skill_not_found",
+
+  // Any tool
+  InvalidArguments = "invalid_arguments",
+  NotSupported = "not_supported",
+  TimedOut = "timed_out",
+  Cancelled = "cancelled",
 
   // Other
   Unspecified = "unspecified", // I.e. a known error but no specific code for it

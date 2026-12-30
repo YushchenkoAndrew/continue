@@ -11,20 +11,25 @@ import type { ContextItem, Tool, ToolExtras } from "../..";
 import { throwIfFileIsSecurityConcern } from "../../indexing/ignore";
 import { walkDirAsync } from "../../indexing/walkDir";
 import { writeAsAi } from "../implementations/aiWrite";
+import { readText, refuseUnreadableText } from "../implementations/readText";
 import { CLIENT_TOOLS_IMPLS } from "../builtIn";
+import { noteFacts } from "../callFacts";
+import { realOf } from "../policies/realPath";
+import { checkArgs } from "../toolArgs";
+import { killTree } from "../verification/processTree";
 import { hostAllowed } from "./permissions";
 import { HostCall } from "./sandbox/sandbox";
 import { Permission } from "./types";
 
 const MAX_FILE_BYTES = 1_000_000;
-/** What the editor hands out in full for a file that is not open. */
-const EDITOR_READ_BYTES = 90_000;
 const MAX_LIST = 5000;
 const MAX_WRITES = 50;
 const MAX_CALLS = 2000;
 const MAX_BODY = 1_000_000;
 const MAX_OUTPUT = 200_000;
 const MAX_REDIRECTS = 5;
+/** How long the output of a program that has ended is waited for. */
+const LEFT_OPEN_MS = 1000;
 
 /** Places a script may not write to: they decide what runs, itself included. */
 const PROTECTED = /(^|\/)(\.git|\.continue)(\/|$)/i;
@@ -76,7 +81,7 @@ export function createHost(options: HostOptions): HostCall {
       notSecret(relative, real);
       if (!(await extras.ide.fileExists(uri)))
         throw new Error(`${relative} does not exist`);
-      const text = await readText(extras, uri, relative);
+      const text = await textOf(extras, uri, relative);
       const { startLine, endLine } = (range ?? {}) as Record<string, number>;
       return startLine || endLine
         ? text
@@ -115,7 +120,7 @@ export function createHost(options: HostOptions): HostCall {
       }
       return files.sort();
     },
-    async writeFile([p, content]) {
+    async writeFile([p, content], signal) {
       need("write", "write: true");
       if (typeof content !== "string")
         throw new Error("content must be a string");
@@ -129,9 +134,12 @@ export function createHost(options: HostOptions): HostCall {
         throw new Error(
           `${relative}: custom tools may not write to .git or .continue`,
         );
-      const base = (await extras.ide.fileExists(uri))
-        ? await readText(extras, uri, relative)
-        : undefined;
+      let base: string | undefined;
+      if (await extras.ide.fileExists(uri)) {
+        await refuseUnreadableText(extras.ide, uri, relative);
+        base = await textOf(extras, uri, relative);
+      }
+      if (signal.aborted) return; // stopped in the meantime: nobody waits for this any more
       // through the same transaction as every other AI write: checked, saved, in the task history
       await writeAsAi(extras, uri, content, {
         description: `${toolName}: ${base === undefined ? "create" : "change"} ${relative}`,
@@ -182,13 +190,11 @@ export function createHost(options: HostOptions): HostCall {
           url = next; // checked again above
           continue;
         }
-        const text = await res.text();
         return {
           status: res.status,
           ok: res.ok,
           headers: Object.fromEntries(res.headers as any),
-          body: text.slice(0, MAX_BODY),
-          truncated: text.length > MAX_BODY,
+          ...(await readBody(res)),
         };
       }
     },
@@ -200,11 +206,13 @@ export function createHost(options: HostOptions): HostCall {
       const root = (await extras.ide.getWorkspaceDirs())[0];
       if (!root?.startsWith("file:"))
         throw new Error("programs can only run in a local workspace");
+      if (signal.aborted) throw new Error("the tool was stopped");
       return runProgram(
         program,
         (rawArgs ?? []).map(String),
         fileURLToPath(root),
         signal,
+        extras.toolCallId,
       );
     },
     async callTool([rawName, rawArgs]) {
@@ -221,7 +229,7 @@ export function createHost(options: HostOptions): HostCall {
         throw new Error(
           `${name} cannot be used from a custom tool; only built-in read-only tools can`,
         );
-      const args = (rawArgs ?? {}) as Record<string, unknown>;
+      const { args } = checkArgs(tool, rawArgs ?? {});
       const setting =
         extras.toolPolicies?.[name] ??
         tool.defaultToolPolicy ??
@@ -267,16 +275,12 @@ export function createHost(options: HostOptions): HostCall {
   };
 }
 
-/** The editor's text, so unsaved changes count; large files that are not open come from disk. */
-async function readText(extras: ToolExtras, uri: string, relative: string) {
-  if (uri.startsWith("file:")) {
-    const file = fileURLToPath(uri);
-    const { size } = fs.statSync(file);
-    if (size > MAX_FILE_BYTES)
-      throw new Error(`${relative} is larger than ${MAX_FILE_BYTES} bytes`);
-    if (size > EDITOR_READ_BYTES) return fs.readFileSync(file, "utf8");
-  }
-  return extras.ide.readFile(uri);
+/** The editor's text, so unsaved changes count. What is not text, or too large, is an error. */
+async function textOf(extras: ToolExtras, uri: string, relative: string) {
+  const text = await readText(extras.ide, uri, relative);
+  if (text.length > MAX_FILE_BYTES)
+    throw new Error(`${relative} is larger than ${MAX_FILE_BYTES} bytes`);
+  return text;
 }
 
 interface Place {
@@ -305,8 +309,9 @@ async function resolveInWorkspace(
     const base = fileURLToPath(root);
     const file = path.resolve(base, plain);
     const realBase = fs.realpathSync(base);
-    const realFile = realPath(file);
-    if (!isInside(base, file) || !isInside(realBase, realFile)) return [];
+    const realFile = realOf(file);
+    if (!realFile || !isInside(base, file) || !isInside(realBase, realFile))
+      return [];
     const from = (a: string, b: string) =>
       path.relative(a, b).split(path.sep).join("/") || ".";
     return [
@@ -319,7 +324,12 @@ async function resolveInWorkspace(
     ];
   });
   // with several folders open, the one that has the file
-  const place = places.find((x) => x.exists) ?? places[0];
+  const have = places.filter((x) => x.exists);
+  if (new Set(have.map((x) => x.uri)).size > 1 && have[0].relative !== ".")
+    throw new Error(
+      `${given} is in several workspace folders; use its full path`,
+    );
+  const place = have[0] ?? places[0];
   if (!place)
     throw new Error(
       `${given} is outside the workspace, which custom tools cannot reach`,
@@ -332,20 +342,19 @@ const isInside = (dir: string, file: string) => {
   return r === "" || (!r.startsWith("..") && !path.isAbsolute(r));
 };
 
-/** realpath of a file that may not exist yet: of the part that does. */
-function realPath(file: string): string {
-  let existing = file;
-  const rest: string[] = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync(existing), ...rest);
-    } catch {
-      const parent = path.dirname(existing);
-      if (parent === existing) return file;
-      rest.unshift(path.basename(existing));
-      existing = parent;
-    }
+/** As much of an answer as a script may have; what a server sends beyond that is not waited for. */
+async function readBody(
+  res: any,
+): Promise<{ body: string; truncated: boolean }> {
+  if (!res.body) return { body: "", truncated: false };
+  const decoder = new TextDecoder();
+  let body = "";
+  for await (const chunk of res.body) {
+    body += decoder.decode(chunk, { stream: true });
+    if (body.length > MAX_BODY)
+      return { body: body.slice(0, MAX_BODY), truncated: true };
   }
+  return { body: body + decoder.decode(), truncated: false };
 }
 
 /** Without a shell and without our environment; killed with everything it started. */
@@ -354,6 +363,7 @@ function runProgram(
   args: string[],
   cwd: string,
   signal: AbortSignal,
+  callId: string | undefined,
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const posix = process.platform !== "win32";
@@ -369,7 +379,8 @@ function runProgram(
     });
     const kill = () => {
       try {
-        if (posix && child.pid) process.kill(-child.pid, "SIGKILL");
+        if (child.pid)
+          noteFacts(callId, { processesEnded: killTree(child.pid) });
         else child.kill("SIGKILL");
       } catch {
         /* already gone */
@@ -392,9 +403,19 @@ function runProgram(
           : e,
       );
     });
-    child.on("close", (exitCode) => {
+    const done = () => {
       signal.removeEventListener("abort", kill);
-      resolve({ exitCode, ...out });
-    });
+      // what it has left running in its group ends with it
+      if (posix && child.pid)
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          /* nothing left */
+        }
+      resolve({ exitCode: child.exitCode, ...out });
+    };
+    // something it has started may hold the output open for good
+    child.on("exit", () => setTimeout(done, LEFT_OPEN_MS).unref());
+    child.on("close", done);
   });
 }

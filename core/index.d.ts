@@ -544,6 +544,8 @@ export interface ContextItem {
   status?: string;
   /** Of a test run, for the chat only: what the model gets is `content`. */
   testResult?: import("./tools/verification/testResult").TestResult;
+  /** Of the call that began a workflow: all that the chat needs to go through its steps. */
+  workflow?: import("./capabilities/types").WorkflowRun;
 }
 
 export interface ContextItemWithId extends ContextItem {
@@ -599,6 +601,8 @@ interface ToolCallState {
   status: ToolStatus;
   parsedArgs: any;
   processedArgs?: Record<string, any>; // Added in preprocesing step
+  /** Why the model wants it, in its words, when the call said so (see tools/approval). */
+  purpose?: string;
   output?: ContextItem[];
   tool?: Tool;
   mcpUiState?: McpUiState;
@@ -1223,6 +1227,8 @@ export interface ToolExtras {
   task?: import("./edit/journal/types").TaskRef;
   /** the task ledger this call belongs to (see util/taskLedger.ts) */
   ledgerId?: string;
+  /** what the user approved, to be run as it is (see tools/approval) */
+  plan?: import("./tools/approval/plan").ExecutionPlan;
   /** the user's tool settings, for tools that call other tools (see tools/custom) */
   toolPolicies?: Record<string, ToolPolicy>;
 }
@@ -1696,6 +1702,8 @@ export interface ApplyToFilePayload {
   base?: string;
   task?: import("./edit/journal/types").TaskRef;
   tool?: string;
+  /** the tool is allowed without asking: a review that is only for the user is left out */
+  autoAccept?: boolean;
 }
 
 export interface RangeInFileWithContents {
@@ -2147,15 +2155,6 @@ export interface RuleMetadata {
 }
 export interface RuleWithSource extends RuleMetadata {
   rule: string;
-}
-
-export interface Skill {
-  name: string;
-  description: string;
-  path: string;
-  content: string;
-  files: string[];
-  license?: string;
 }
 
 export interface CompleteOnboardingPayload {

@@ -1,6 +1,8 @@
 import { PreviewInfo } from "core/edit/proposal/engine";
 import * as vscode from "vscode";
 
+import { decisions } from "./decisions";
+
 export const PREVIEW_SCHEME = "continue-edit-preview";
 
 const MAX_PREVIEWS = 120;
@@ -157,12 +159,14 @@ let previewCount = 0;
 
 /**
  * Show every file an operation would modify, create or delete, and ask. Nothing is written
- * anywhere before the answer; dismissing the question counts as "no".
+ * anywhere before the answer; dismissing the question counts as "no". A change of the agent
+ * (`toolCallId`) is decided in the chat, where its card is.
  */
 export async function confirmFiles(
   provider: PreviewContentProvider,
   title: string,
   files: FileChangePreview[],
+  toolCallId?: string,
 ): Promise<boolean> {
   const sides = files.map((f) => {
     const name = f.uri.path.split("/").pop() ?? "file";
@@ -177,7 +181,7 @@ export async function confirmFiles(
     sides.length === 1
       ? `${title}: ${sides[0].name}${note(sides[0].file)}`
       : `${title}: ${sides.length} files (#${++previewCount})`;
-  try {
+  const show = async () => {
     if (sides.length === 1) {
       await vscode.commands.executeCommand(
         "vscode.diff",
@@ -197,6 +201,9 @@ export async function confirmFiles(
         sides.map((s) => [s.file.uri, s.left, s.right]),
       );
     }
+  };
+  try {
+    await show();
     const count = (type: FileChangePreview["type"]) =>
       files.filter((f) => f.type === type).length;
     const detail = [
@@ -207,12 +214,23 @@ export async function confirmFiles(
     ]
       .filter(Boolean)
       .join(", ");
+    const what = `${title}: ${
+      sides.length === 1
+        ? `${sides[0].name}${note(sides[0].file)}`
+        : `${sides.length} files (${detail})`
+    }`;
+    const chat = toolCallId
+      ? await decisions.ask(toolCallId, () => void show())
+      : undefined;
+    if (chat) {
+      try {
+        return await askedInChat(what, chat.answer);
+      } finally {
+        chat.done();
+      }
+    }
     const answer = await vscode.window.showInformationMessage(
-      `${title}: ${
-        sides.length === 1
-          ? `${sides[0].name}${note(sides[0].file)}`
-          : `${sides.length} files (${detail})`
-      }`,
+      what,
       "Apply",
       "Cancel",
     );
@@ -221,6 +239,26 @@ export async function confirmFiles(
     await closeTabsLabelled(label);
     for (const s of sides) provider.release(s.left, s.right);
   }
+}
+
+/** Says where the question is, and goes away by itself with the answer. Its button is a "no". */
+function askedInChat(what: string, answer: Promise<boolean>): Promise<boolean> {
+  return Promise.resolve(
+    vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `${what}. Accept or reject it in the chat.`,
+        cancellable: true,
+      },
+      (_progress, token) =>
+        Promise.race([
+          answer,
+          new Promise<boolean>((resolve) =>
+            token.onCancellationRequested(() => resolve(false)),
+          ),
+        ]),
+    ),
+  );
 }
 
 function note(file: FileChangePreview): string {

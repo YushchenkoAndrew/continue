@@ -1,9 +1,13 @@
-import { fileURLToPath, pathToFileURL } from "node:url";
-import * as path from "path";
+import { fileURLToPath } from "node:url";
 import untildify from "untildify";
 import { IDE } from "..";
-import { resolveRelativePathInDir } from "./ideUtils";
-import { findUriInDirs } from "./uri";
+import { leadsOutOfWorkspace } from "../tools/policies/realPath";
+import {
+  absoluteUri,
+  findInWorkspace,
+  isAbsolutePath,
+  plainPath,
+} from "./workspacePath";
 
 export interface ResolvedPath {
   uri: string;
@@ -13,76 +17,32 @@ export interface ResolvedPath {
 }
 
 /**
- * Checks if a URI is within any of the workspace directories
- * Also verifies the file actually exists, matching the behavior of resolveRelativePathInDir
+ * The file or folder a reading tool was asked for. `isWithinWorkspace` decides whether the user is
+ * asked: it is false for a path that leaves the workspace, whatever way it is written, and for one
+ * that leads out of it over a link. Null for a relative path that does not exist.
  */
-async function isUriWithinWorkspace(ide: IDE, uri: string): Promise<boolean> {
-  const workspaceDirs = await ide.getWorkspaceDirs();
-  const { foundInDir } = findUriInDirs(uri, workspaceDirs);
-
-  // Check both: within workspace path AND file exists
-  if (foundInDir !== null) {
-    return await ide.fileExists(uri);
-  }
-
-  return false;
-}
-
 export async function resolveInputPath(
   ide: IDE,
   inputPath: string,
 ): Promise<ResolvedPath | null> {
-  const trimmedPath = inputPath.trim();
-
-  // Handle file:// URIs
-  if (trimmedPath.startsWith("file://")) {
-    const displayPath = fileURLToPath(trimmedPath);
-    const isWithinWorkspace = await isUriWithinWorkspace(ide, trimmedPath);
+  // "~/" and "~user/"
+  const given = untildify(plainPath(inputPath));
+  const { path, uri, outside } = await findInWorkspace(given, ide);
+  if (isAbsolutePath(given)) {
+    const at = uri ?? (await absoluteUri(given, ide));
     return {
-      uri: trimmedPath,
-      displayPath,
+      uri: at,
+      displayPath: given.startsWith("file://") ? fileURLToPath(given) : given,
       isAbsolute: true,
-      isWithinWorkspace,
+      isWithinWorkspace:
+        !outside && !!uri && !(await leadsOutOfWorkspace(uri, ide)),
     };
   }
-
-  // Expand tilde paths (handles ~/ and ~username/); `./src/a.ts` is `src/a.ts` (ignore rules only
-  // accept the latter and throw otherwise)
-  const expandedPath = untildify(trimmedPath).replace(
-    /^(?:\.\/+)+(?=[^/])/,
-    "",
-  );
-
-  // Check if it's an absolute path (including Windows paths)
-  const isAbsolute =
-    path.isAbsolute(expandedPath) ||
-    // Windows network paths
-    expandedPath.startsWith("\\\\") ||
-    // Windows drive letters
-    /^[a-zA-Z]:/.test(expandedPath);
-
-  if (isAbsolute) {
-    // Convert to file:// URI format
-    const uri = pathToFileURL(expandedPath).href;
-    const isWithinWorkspace = await isUriWithinWorkspace(ide, uri);
-    return {
-      uri,
-      displayPath: expandedPath,
-      isAbsolute: true,
-      isWithinWorkspace,
-    };
-  }
-
-  // Handle relative paths...
-  const workspaceUri = await resolveRelativePathInDir(expandedPath, ide);
-  if (workspaceUri) {
-    return {
-      uri: workspaceUri,
-      displayPath: expandedPath,
-      isAbsolute: false,
-      isWithinWorkspace: true,
-    };
-  }
-
-  return null;
+  if (!uri) return null;
+  return {
+    uri,
+    displayPath: path,
+    isAbsolute: false,
+    isWithinWorkspace: !outside && !(await leadsOutOfWorkspace(uri, ide)),
+  };
 }

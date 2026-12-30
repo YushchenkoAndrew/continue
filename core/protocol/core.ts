@@ -16,6 +16,8 @@ import {
 import { ProfileDescription } from "../config/ProfileLifecycleManager";
 import { SharedConfigSchema } from "../config/sharedConfig";
 import { GlobalContextModelSelections } from "../util/GlobalContext";
+import type { ExecutionPlan } from "../tools/approval/plan";
+import type { Approval } from "../tools/approval/registry";
 import type { CustomToolList, CustomToolSource } from "../tools/custom/types";
 import type { ChangeToInspect, InspectedChange } from "../edit/journal/inspect";
 import type { EvidenceVersion } from "../util/evidence";
@@ -55,7 +57,15 @@ import { GetLspDefinitionsFunction } from "../autocomplete/types";
 import { ConfigHandler } from "../config/ConfigHandler";
 import { ProcessedItem } from "../nextEdit/NextEditPrefetchQueue";
 import { NextEditOutcome } from "../nextEdit/types";
+import type { ChangeRequest } from "../capabilities/manager";
+import type {
+  CapabilityFacts,
+  CapabilityList,
+  Check,
+  Kind,
+} from "../capabilities/types";
 import { ContinueErrorReason } from "../util/errors";
+import type { CallFacts } from "../util/toolHealth";
 import type { TaskRef } from "../edit/journal/types";
 
 export enum OnboardingModes {
@@ -364,24 +374,36 @@ export type ToCoreFromIdeOrWebviewProtocol = {
       ledgerId?: string;
       /** The user's tool settings, sent with calls of tools that use other tools. */
       policies?: Record<string, ToolPolicy>;
+      /** For calls that start a command: what the user saw and approved. */
+      approval?: Approval;
     },
     {
       contextItems: ContextItem[];
+      /** Nothing was run: it is not what was approved. This is what would run now. */
+      ask?: ExecutionPlan;
       errorMessage?: string;
       errorReason?: ContinueErrorReason;
       mcpUiState?: McpUiState;
       /** Time the tool took in core (diagnostics only) */
       durationMs?: number;
+      /** What the call did besides its result (diagnostics only) */
+      facts?: CallFacts;
     },
   ];
   /** Ends a custom tool that is still running. */
-  "tools/cancel": [{ toolCallId: string }, void];
+  "tools/cancel": [{ toolCallId: string; rejected?: boolean }, void];
   /** The complete output of a test run; undefined when it is not kept any more. */
   "tests/rawOutput": [{ logId: string }, string | undefined];
+  "capabilities/list": [undefined, CapabilityList];
+  /** What the user does in the settings. The model has no way to send this. */
+  "capabilities/plan": [ChangeRequest, CapabilityFacts & { hash: string }];
+  "capabilities/apply": [ChangeRequest & { hash: string }, string];
+  "capabilities/validate": [{ kind: Kind; name: string }, Check[]];
+  "capabilities/dropDraft": [{ kind: Kind; name: string }, void];
   "customTools/list": [undefined, CustomToolList];
   /** `permissions` are the ones the user was shown. */
   "customTools/decide": [
-    { path: string; approve: boolean; permissions: string[] },
+    { path: string; approve: boolean; permissions: string[]; hash?: string },
     void,
   ];
   "customTools/setEnabled": [{ path: string; enabled: boolean }, void];
@@ -400,7 +422,7 @@ export type ToCoreFromIdeOrWebviewProtocol = {
     { policy: ToolPolicy; displayValue?: string },
   ];
   "tools/preprocessArgs": [
-    { toolName: string; args: Record<string, unknown> },
+    { toolName: string; args: Record<string, unknown>; toolCallId?: string },
     {
       preprocessedArgs?: Record<string, unknown>;
       errorReason?: ContinueErrorReason;

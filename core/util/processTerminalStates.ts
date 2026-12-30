@@ -1,4 +1,6 @@
 import { ChildProcess } from "child_process";
+import { noteFacts } from "../tools/callFacts";
+import { endTree } from "../tools/verification/processTree";
 
 // Track which processes have been backgrounded
 const processTerminalBackgroundStates = new Map<string, boolean>();
@@ -11,6 +13,7 @@ interface RunningProcessInfo {
     contextItems: any[];
   }) => void;
   currentOutput: string;
+  cancelled?: boolean;
 }
 
 const processTerminalForegroundStates = new Map<string, RunningProcessInfo>();
@@ -69,20 +72,17 @@ export function removeRunningProcess(toolCallId: string): void {
 
 export async function killTerminalProcess(toolCallId: string): Promise<void> {
   const processInfo = processTerminalForegroundStates.get(toolCallId);
-  if (processInfo && !processInfo.process.killed) {
-    const { process } = processInfo;
-
-    process.kill("SIGTERM");
-
-    // Force kill after 5 seconds if still running
-    setTimeout(() => {
-      if (!process.killed) {
-        process.kill("SIGKILL");
-      }
-    }, 5000);
-
+  if (processInfo) {
+    processInfo.cancelled = true;
+    noteFacts(toolCallId, { processesEnded: endTree(processInfo.process) });
     processTerminalForegroundStates.delete(toolCallId);
   }
+}
+
+/** Whether the user has stopped this process: then it has not completed, however it ends. */
+export function onProcessCancelled(toolCallId: string): () => boolean {
+  const info = processTerminalForegroundStates.get(toolCallId);
+  return () => !!info?.cancelled;
 }
 
 // Function to cancel multiple terminal commands at once

@@ -45,20 +45,23 @@ export function CustomToolApproval() {
   const { m, list, error, decide } = useCustomTools();
   const [later, setLater] = useState<string[]>([]);
   const waiting = (list?.tools ?? []).filter(
-    (t) =>
-      t.status === "needs-approval" &&
-      !later.includes(t.path + t.permissions.join()),
+    (t) => t.status === "needs-approval" && !later.includes(t.path + t.hash),
   );
   const tool = waiting[0];
   if (!tool) return null;
   const again = tool.newPermissions.length < tool.permissions.length;
+  const changed = tool.changedSinceApproval && tool.newPermissions.length === 0;
   return (
     <div
       className="border-chat-border bg-chat-fill rounded-chat mx-2 mb-1.5 min-w-0 border border-solid px-3 py-2 text-xs"
       data-testid="custom-tool-approval"
     >
       <div className="text-foreground font-medium">
-        {again ? "Custom tool asks for more: " : "New custom tool: "}
+        {changed
+          ? "The code of a custom tool changed: "
+          : again
+            ? "Custom tool asks for more: "
+            : "New custom tool: "}
         {tool.name}
         {waiting.length > 1 && (
           <span className="text-description font-normal">
@@ -85,9 +88,7 @@ export function CustomToolApproval() {
         </button>
         <button
           className={button}
-          onClick={() =>
-            setLater((l) => [...l, tool.path + tool.permissions.join()])
-          }
+          onClick={() => setLater((l) => [...l, tool.path + tool.hash])}
         >
           Later
         </button>

@@ -1,3 +1,5 @@
+import { redactSecretText } from "../tools/memory/memoryStore";
+import { patchPaths } from "../edit/applyPatch/parse";
 import { BuiltInToolNames } from "../tools/builtIn";
 import { ContextFile, ContextGroup, FileRole, inferRole } from "./contextMap";
 import { PlanStep, planProgress, renderChecklist } from "../tools/memory/plan";
@@ -275,10 +277,12 @@ export function digestArgs(tool: string, args: any): string {
     a.symbol ??
     a.url;
   if (typeof pick === "string" && pick.trim()) {
-    return clip(pick.replace(/\s+/g, " ").trim(), MAX_DIGEST_CHARS);
+    // kept on the disk: a command or an address can hold a password
+    const said = tool.startsWith("git_") ? pick : redactSecretText(pick);
+    return clip(said.replace(/\s+/g, " ").trim(), MAX_DIGEST_CHARS);
   }
   if (tool === BuiltInToolNames.ApplyPatch && typeof a.patch === "string") {
-    const n = (a.patch.match(/^\*\*\* (?:Update|Add) File:/gm) ?? []).length;
+    const n = patchPaths(a.patch).length;
     return `${n} file${n === 1 ? "" : "s"}`;
   }
   return "";

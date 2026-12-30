@@ -13,6 +13,7 @@ import type { ContextItem, IDE, Tool, ToolExtras } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { getContinueGlobalPath } from "../../util/paths";
 import { BuiltInToolNames } from "../builtIn";
+import { noteFacts } from "../callFacts";
 import { readBudgetChars } from "../implementations/readBudget";
 import { createHost, HostOptions } from "./host";
 import {
@@ -20,7 +21,13 @@ import {
   missingPermissions,
   parsePermissions,
 } from "./permissions";
-import { describeScript, logsOf, runScript } from "./sandbox/sandbox";
+import {
+  describeScript,
+  logsOf,
+  runScript,
+  ToolCancelled,
+  ToolTimeout,
+} from "./sandbox/sandbox";
 import { checkArguments, schemaProblems } from "./schema";
 import { starterScript } from "./template";
 import { readTrust, writeTrust } from "./trustStore";
@@ -45,16 +52,18 @@ const MAX_TIMEOUT_MS = 300_000;
 const DEBOUNCE_MS = 150;
 const LOADING_AT_ONCE = 4;
 const NAME = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+export const VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/;
 const SCRIPT = /\.m?js$/;
 /** Files somebody may expect to work; they are listed with the reason why they do not. */
 const NOT_SUPPORTED = /\.(lua|ts|mts|cjs|py)$/;
 
-interface Definition {
+export interface Definition {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
   permissions: Permission[];
   timeoutMs: number;
+  version?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -95,12 +104,13 @@ export class CustomToolManager {
   }
 
   /** The offered tools changed outside a config load: the config has to be loaded again. */
-  onChange: (() => void) | undefined;
+  onChange: (() => void | Promise<unknown>) | undefined;
 
   private directories: CustomToolDirectory[] = [];
   private scripts = new Map<string, Script>();
   private stats = new Map<string, Stats>();
   private running = new Map<string, AbortController>();
+  private runningFile = new Map<string, string>();
   private watchers = new Map<string, fs.FSWatcher>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private queue: Promise<unknown> = Promise.resolve();
@@ -312,6 +322,10 @@ export class CustomToolManager {
           ? missingPermissions(d.permissions, granted)
           : d.permissions
         : [];
+      // The code of a workspace changes with every `git pull`, and what the agent has written was
+      // approved as it was shown: there other code is approved again. A script that the user keeps
+      // in their own folder is theirs to change; only more permissions are asked about.
+      const pinned = s.source === "workspace" || !!entry?.pinned;
       let status: CustomToolStatus = "ready";
       let problem = s.problem;
       const owner = d && names.get(d.name);
@@ -325,11 +339,17 @@ export class CustomToolManager {
       } else if (entry?.disabled) status = "disabled";
       else if (
         entry?.decision === "rejected" &&
-        // asked again only if it wants something else now
-        missingPermissions(d.permissions, entry.permissions).length === 0
+        // asked again only if it is something else now
+        (pinned
+          ? entry.hash === s.hash
+          : missingPermissions(d.permissions, entry.permissions).length === 0)
       )
         status = "rejected";
-      else if (entry?.decision !== "approved" || newPermissions.length > 0)
+      else if (
+        entry?.decision !== "approved" ||
+        newPermissions.length > 0 ||
+        (pinned && entry.hash !== s.hash)
+      )
         status = "needs-approval";
       if (d && status !== "conflict") names.set(d.name, s.path);
       const stats = this.stats.get(s.path);
@@ -346,8 +366,11 @@ export class CustomToolManager {
         permissions: d?.permissions ?? [],
         newPermissions,
         timeoutMs: d?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        hash: s.hash,
+        version: d?.version,
         changedSinceApproval:
           entry?.decision === "approved" && entry.hash !== s.hash,
+        pinned,
         metadata: d?.metadata,
         runs: stats?.runs ?? 0,
         failures: stats?.failures ?? 0,
@@ -404,26 +427,38 @@ export class CustomToolManager {
 
   /**
    * The user's answer. `seen` are the permissions that were shown to them: if the script asks for
-   * others by now, nothing is approved.
+   * others by now, or is not the code of that moment, nothing is approved.
    */
   async decide(
     file: string,
     approve: boolean,
     seen: Permission[],
+    hash?: string,
+    pin?: boolean,
   ): Promise<void> {
     await this.refresh();
     const s = this.script(file);
-    if (approve && missingPermissions(s.definition.permissions, seen).length)
-      throw new Error(
-        "The script changed and asks for other permissions now. Review it again.",
-      );
+    if (
+      approve &&
+      (missingPermissions(s.definition.permissions, seen).length > 0 ||
+        (hash !== undefined && hash !== s.hash))
+    )
+      throw new Error("The script has changed since. Review it again.");
     writeTrust(file, {
       decision: approve ? "approved" : "rejected",
       permissions: s.definition.permissions,
       hash: s.hash,
+      ...((pin ?? readTrust()[file]?.pinned) && { pinned: true }),
       at: Date.now(),
     });
     this.onChange?.();
+  }
+
+  /** The script is being taken away or replaced: what still runs of it ends, its approval is void. */
+  forget(file: string): void {
+    for (const [id, of] of this.runningFile)
+      if (of === file) this.running.get(id)?.abort();
+    writeTrust(file, undefined);
   }
 
   setEnabled(file: string, enabled: boolean): void {
@@ -488,17 +523,19 @@ export class CustomToolManager {
     const { args, problems } = checkArguments(definition.parameters, given);
     if (problems.length > 0)
       throw new ContinueError(
-        ContinueErrorReason.Unspecified,
+        ContinueErrorReason.InvalidArguments,
         `${name} was not run, its arguments are wrong: ${problems.join("; ")}.`,
       );
 
     const abort = new AbortController();
     const id = extras.toolCallId ?? `run-${Date.now()}`;
     this.running.set(id, abort);
+    this.runningFile.set(id, file);
     const startedAt = Date.now();
     const written = new Set<string>();
     const finish = (error: string | undefined, logs: string[]) => {
       this.running.delete(id);
+      this.runningFile.delete(id);
       const s = this.stats.get(file) ?? { runs: 0, failures: 0 };
       this.stats.set(file, {
         runs: s.runs + 1,
@@ -555,8 +592,13 @@ export class CustomToolManager {
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       finish(message, logsOf(e));
+      if (e instanceof ToolTimeout) noteFacts(id, { timedOut: true });
       throw new ContinueError(
-        ContinueErrorReason.Unspecified,
+        e instanceof ToolTimeout
+          ? ContinueErrorReason.TimedOut
+          : e instanceof ToolCancelled
+            ? ContinueErrorReason.Cancelled
+            : ContinueErrorReason.Unspecified,
         `The custom tool ${name} failed: ${message}${written.size > 0 ? `\nBefore that it had written ${[...written].join(", ")}.` : ""}`,
       );
     }
@@ -627,8 +669,16 @@ async function loadScript(
       ...script,
       problem: "Custom tools are written in JavaScript, in a .js file.",
     };
+  return { ...script, ...(await understandScript(text, path.basename(file))) };
+}
+
+/** What a script defines, or everything that is wrong with it. Nothing of it is run. */
+export async function understandScript(
+  text: string,
+  file: string,
+): Promise<{ definition?: Definition; problem?: string }> {
   try {
-    const raw = await describeScript(text, path.basename(file));
+    const raw = await describeScript(text, file);
     const problems: string[] = [];
     if (typeof raw.name !== "string" || !NAME.test(raw.name))
       problems.push(nameProblem(raw.name));
@@ -653,24 +703,25 @@ async function loadScript(
       problems.push(
         `apiVersion ${JSON.stringify(raw.apiVersion)} is not supported; this extension has version ${CUSTOM_TOOL_API_VERSION}`,
       );
+    if (raw.version !== undefined && !VERSION.test(String(raw.version)))
+      problems.push('version must look like "1.0.0"');
     if (raw.unknownKeys.length > 0)
       problems.push(
         `unknown field ${raw.unknownKeys.join(", ")}; put your own data in metadata`,
       );
-    if (problems.length > 0)
-      return { ...script, problem: `${problems.join(". ")}.` };
+    if (problems.length > 0) return { problem: `${problems.join(". ")}.` };
     return {
-      ...script,
       definition: {
         name: raw.name as string,
         description: (raw.description as string).trim(),
         parameters: parameters as Record<string, unknown>,
         permissions,
         timeoutMs: Number(raw.timeoutMs) || DEFAULT_TIMEOUT_MS,
+        version: raw.version === undefined ? undefined : String(raw.version),
         metadata: raw.metadata as Record<string, unknown> | undefined,
       },
     };
   } catch (e) {
-    return { ...script, problem: e instanceof Error ? e.message : String(e) };
+    return { problem: e instanceof Error ? e.message : String(e) };
   }
 }

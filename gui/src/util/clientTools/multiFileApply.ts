@@ -3,6 +3,7 @@ import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { v4 as uuid } from "uuid";
 import { captureBaseline, refreshAfterAccept } from "../contextRefresh";
 import { taskRefOfToolCall } from "../taskRef";
+import { noteProposal, watchQuestion } from "../proposedEdits";
 import { cancelToolCall } from "../../redux/slices/sessionSlice";
 import { ClientToolExtras, ClientToolOutput } from "./callClientTool";
 
@@ -95,28 +96,36 @@ export async function applyAsTransaction(
   const toolName = state.session.history
     .flatMap((h) => h.toolCallStates ?? [])
     .find((t) => t.toolCallId === toolCallId)?.toolCall.function.name;
+  await noteProposal(toolCallId, files, { isWhole: true }, extras);
   // what the editor reports before the edit, to tell new problems from old ones
   for (let i = 0; i < files.length; i++) {
     await captureBaseline(ide, `${toolCallId}-${i}`, files[i].filepath);
   }
-  const response = await extras.ideMessenger.request("applyTransaction", {
-    title,
-    task: taskRefOfToolCall(
-      state.session.id,
-      state.session.history,
-      toolCallId,
-    ),
+  const question = watchQuestion(
     toolCallId,
-    tool: toolName,
-    files: files.map((f) => ({
-      filepath: f.filepath,
-      base: f.base,
-      content: f.text,
-    })),
-    autoAccept:
-      !!toolName &&
-      state.ui.toolSettings[toolName] === "allowedWithoutPermission",
-  });
+    extras.getState,
+    extras.ideMessenger,
+  );
+  const response = await extras.ideMessenger
+    .request("applyTransaction", {
+      title,
+      task: taskRefOfToolCall(
+        state.session.id,
+        state.session.history,
+        toolCallId,
+      ),
+      toolCallId,
+      tool: toolName,
+      files: files.map((f) => ({
+        filepath: f.filepath,
+        base: f.base,
+        content: f.text,
+      })),
+      autoAccept:
+        !!toolName &&
+        state.ui.toolSettings[toolName] === "allowedWithoutPermission",
+    })
+    .finally(question.over);
   if (response.status === "error") {
     throw new ContinueError(ContinueErrorReason.Unspecified, response.error);
   }

@@ -26,10 +26,18 @@ const link =
   "text-description hover:text-foreground cursor-pointer border-none bg-transparent p-0 text-xs underline";
 
 /** The user's own tools: what was found, in which state, and what can be done about it. */
-export function CustomToolsSection() {
+export function CustomToolsSection({
+  extras,
+  fits,
+}: {
+  /** What it has in common with skills and workflows: versions, tests, removal. */
+  extras?: (path: string) => React.ReactNode;
+  fits?: (tool: { name: string; description?: string }) => boolean;
+} = {}) {
   const { m, list, load, error, act, decide } = useCustomTools();
   const [creating, setCreating] = useState(false);
-  const tools = list?.tools ?? [];
+  const all = list?.tools ?? [];
+  const tools = fits ? all.filter(fits) : all;
 
   return (
     <div className="space-y-2">
@@ -55,7 +63,13 @@ export function CustomToolsSection() {
       {error && <div className="text-error px-2 text-xs">{error}</div>}
       <Card>
         {tools.length === 0 ? (
-          <EmptyState message="No custom tools. Click the + button to write one in JavaScript." />
+          <EmptyState
+            message={
+              all.length > 0
+                ? "No tool fits."
+                : "No custom tools. Click the + button to write one in JavaScript."
+            }
+          />
         ) : (
           <div className="divide-chat-border space-y-1">
             {tools.map((t) => (
@@ -76,7 +90,9 @@ export function CustomToolsSection() {
                   )
                 }
                 onExpand={() => void load()}
-              />
+              >
+                {extras?.(t.path)}
+              </ToolRow>
             ))}
           </div>
         )}
@@ -149,6 +165,7 @@ function ToolRow({
   onDecide,
   onToggle,
   onExpand,
+  children,
 }: {
   tool: CustomToolInfo;
   onOpen: () => void;
@@ -156,6 +173,7 @@ function ToolRow({
   onDecide: (approve: boolean) => void;
   onToggle: (enabled: boolean) => void;
   onExpand: () => void;
+  children?: React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const status = STATUS[tool.status];
@@ -165,7 +183,7 @@ function ToolRow({
     <div className="min-w-0 py-1 text-xs" data-testid="custom-tool">
       <div className="flex min-w-0 items-center gap-2">
         <button
-          className="text-foreground flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-none bg-transparent p-0 text-left text-xs"
+          className="text-foreground flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 border-none bg-transparent p-0 text-left text-xs"
           aria-expanded={open}
           onClick={() => {
             if (!open) onExpand();
@@ -175,10 +193,15 @@ function ToolRow({
           <span
             className={`h-2 w-2 flex-shrink-0 rounded-full ${status.color}`}
           />
-          <span className="truncate font-medium">{tool.name}</span>
-          <span className="text-description flex-shrink-0">
-            {status.text} · {tool.language} ·{" "}
-            {tool.source === "workspace" ? "workspace" : "all workspaces"}
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className="font-medium [overflow-wrap:anywhere]">
+              {tool.name}
+            </span>
+            <span className="text-description">
+              {status.text}
+              {tool.version && ` · ${tool.version}`} · {tool.language} ·{" "}
+              {tool.source === "workspace" ? "workspace" : "all workspaces"}
+            </span>
           </span>
         </button>
         {canToggle && (
@@ -208,7 +231,9 @@ function ToolRow({
           )}
           {tool.changedSinceApproval && (
             <div className="text-warning">
-              The code changed since you approved it; its permissions did not.
+              {tool.pinned
+                ? "The code changed since you approved it. It does not run until you approve it again."
+                : "The code changed since you approved it; its permissions did not."}
             </div>
           )}
           <div>Time limit: {tool.timeoutMs / 1000} s</div>
@@ -256,6 +281,7 @@ function ToolRow({
           </button>
         )}
       </div>
+      {children}
     </div>
   );
 }

@@ -51,7 +51,10 @@ export const createRuleBlockImpl: ToolImpl = async (args, extras) => {
         type: "file",
         value: ruleFilePath,
       },
-      content: `Rule created successfully`,
+      content:
+        existing === undefined
+          ? "Rule created successfully"
+          : "A rule of this name existed; it was replaced.",
     },
   ];
 };

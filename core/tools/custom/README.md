@@ -11,7 +11,9 @@ A custom tool is one JavaScript file. Put it into a tools folder and the agent c
 2. The chat shows the tool, its path and what it asks for. Approve it.
 3. Ask for something it can do. The model gets its name, description and parameters with the next request.
 
-Save the file to load it again. Five complete tools are in [`examples/`](examples); copy one to start from it.
+Or ask the agent to write one: it drafts the script with tests, you see both before anything is installed ([how that goes](../../capabilities/README.md)). Such a tool is a folder, `count_project_files/index.js` with `tests.json` next to it.
+
+Save the file to load it again; a script of a workspace, or one you installed from a draft, waits for your approval if its code changed. Five complete tools are in [`examples/`](examples); copy one to start from it.
 
 ## The file
 
@@ -44,8 +46,9 @@ export default {
 | `execute`     | yes    | `(args, context) => result`, may be `async`                             |
 | `permissions` | no     | What it may do, see below. Without it the tool only sees its arguments  |
 | `timeoutMs`   | no     | 1 to 300000, default 10000                                              |
+| `version`     | no     | `1.2.0`. Shown in the settings; needed for a draft of the agent         |
 | `apiVersion`  | no     | `1`. A file that asks for another version is not loaded                 |
-| `metadata`    | no     | Your own data (author, version, …); shown nowhere, checked by nobody    |
+| `metadata`    | no     | Your own data (author, …) ; shown nowhere, checked by nobody            |
 
 Other fields that hold data are an error, so that a typo such as `permission` does not go unnoticed. Functions may be added as helpers (`this.helper()`).
 
@@ -103,7 +106,8 @@ permissions: {
 ```
 
 - Nothing runs before you approved it. The answer is kept in `~/.continue/custom-tools.json`, outside every workspace, so a repository cannot approve its own tools.
-- A script that asks for **more** than you approved is held back until you approve that. Fewer or the same permissions are not asked about again, also if the code changed; the settings then say that it did.
+- A script that asks for **more** than you approved is held back until you approve that.
+- In a workspace, where others can change it, and for tools installed from a draft, the approval is for the code as it was shown: changed code waits for you. Your own scripts in `~/.continue/tools` load as you save them; fewer or the same permissions are not asked about again, and the settings say that the code changed.
 - Tools that only read run on their own. Tools with `write`, `network`, `run` or `env` ask before every call, unless you change that under "When to ask". Plan mode offers only tools that read.
 - `callTool` follows your tool settings: what is switched off or set to "ask" for the agent is not available to a script either. Custom tools cannot call each other.
 
@@ -113,12 +117,16 @@ What cannot be asked for at all: files outside the workspace (links are followed
 
 Scripts run in QuickJS, a JavaScript engine compiled to WebAssembly, in a worker thread that exists for one run. The script has no access to Node, so files, network and processes are reachable only through the functions above, which check the approved permissions on the other side. Memory is limited to 64 MB, stack to 512 kB.
 
+This is a restriction of what a script can call, not a sandbox of the operating system: the worker is a thread of the extension host and has its rights. A script is held by the engine having no other functions to offer. A flaw in QuickJS, in WebAssembly or in the checks of `host.ts` would not be caught by a second wall behind it. The tests try the known ways out (`constructor.constructor`, `import`, changed prototypes, links that lead out, redirects, child processes in groups of their own); that is no proof that there are no others.
+
 Limits to know about:
 
 - A program you allow with `run` is an ordinary process with your rights. Allowing `node`, `bash` or `git` allows whatever these can do.
+- What such a program starts ends with the run, except a daemon that cuts itself off from its parent (`setsid`, `nohup … &` in a shell you allowed).
+- Links are followed when a path is checked. A program running at the same time that swaps a folder for a link between the check and the write is not guarded against.
 - `write` includes files that are executed later by others, such as `package.json` scripts.
 - Whoever may both `read` and use the `network` can send your source to the servers you allowed.
-- Approval is about permissions, not about every line. Read a script from somebody else before you approve it, and look again if the settings say it changed.
+- An approval says that you have seen the script, not that it is harmless. Read one from somebody else, or from the model, before you approve it.
 
 ## Loading, names, conflicts
 

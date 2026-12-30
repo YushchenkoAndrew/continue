@@ -314,3 +314,60 @@ describe("in words", () => {
     expect(r.stdout.length).toBeLessThan(900);
   });
 });
+
+describe("what failed is what the tests need", () => {
+  const all = result({ exitCode: 1, stderr: read("jest-setup.txt") });
+  /** The part of the output that is about one file, as a run of only that file prints it. */
+  const only = (file: string) =>
+    result({
+      exitCode: 1,
+      stderr: `FAIL ${
+        read("jest-setup.txt")
+          .split(/^FAIL /m)
+          .find((p) => p.startsWith(file))!
+          .split("Test Suites:")[0]
+      }`,
+    });
+
+  it("a service that does not run: said with its error, and the counts stay those of the runner", () => {
+    const r = only("test/requests.e2e.spec.js");
+    expect(r.status).toBe("failed");
+    expect(r.notes.join()).toMatch(
+      /The set-up failed, not a check .*: connect ECONNREFUSED 127\.0\.0\.1:5439/,
+    );
+    const text = forModel(r);
+    expect(text).toContain("should build requests test application");
+    expect(text.match(/ECONNREFUSED/g)).toHaveLength(2); // the note and the first of the two
+    expect(text).toContain("the same as 1.");
+  });
+
+  it("an application that did not start, with the error only printed", () => {
+    const r = only("test/swallowed.spec.js");
+    expect(r.failures[0].message).toContain("toBeDefined");
+    expect(r.notes.join()).toMatch(
+      /can be the reason: .*Nest can't resolve dependencies of the RequestsService/,
+    );
+  });
+
+  it("a hook that took too long, and a file that could not be loaded", () => {
+    expect(only("test/hook.spec.js").notes.join()).toContain(
+      "The set-up failed",
+    );
+    expect(only("test/bad.spec.js").notes.join()).toMatch(
+      /The set-up failed.*Cannot find module/,
+    );
+  });
+
+  it("a check that failed is only that", () => {
+    expect(only("test/plain.spec.js").notes).toEqual([]);
+    // two checks, and one file of which nothing could be loaded
+    expect(
+      result({ exitCode: 1, stderr: read("jest-failed.txt") }).notes.join(),
+    ).toMatch(/^1 of 3 failures are of the set-up/);
+  });
+
+  it("some of each: how many", () => {
+    expect(all.counts).toMatchObject({ failed: 6, total: 7 });
+    expect(all.notes.join()).toMatch(/5 of 7 failures are of the set-up/);
+  });
+});

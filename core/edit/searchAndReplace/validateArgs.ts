@@ -1,6 +1,6 @@
 import { IDE } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
-import { resolveRelativePathInDir } from "../../util/ideUtils";
+import { notFoundMessage, resolveEditPath } from "../resolveEditPath";
 
 export async function validateSearchAndReplaceFilepath(
   filepath: unknown,
@@ -12,12 +12,14 @@ export async function validateSearchAndReplaceFilepath(
       "filepath (string) is required",
     );
   }
-  const resolvedFilepath = await resolveRelativePathInDir(filepath, ide);
-  if (!resolvedFilepath) {
+  const { uri, path, outside } = await resolveEditPath(filepath, ide);
+  if (!uri) {
     throw new ContinueError(
       ContinueErrorReason.FileNotFound,
-      `File ${filepath} does not exist`,
+      outside
+        ? `${filepath} is outside of the workspace. Use a path relative to the workspace folder.`
+        : `File ${await notFoundMessage(path, ide)}`,
     );
   }
-  return resolvedFilepath;
+  return uri;
 }

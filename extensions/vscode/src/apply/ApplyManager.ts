@@ -1,5 +1,6 @@
 import { ConfigHandler } from "core/config/ConfigHandler";
 import { APPLY_CONFLICT, APPLY_DECLINED } from "core/edit/constants";
+import { lineChanges } from "core/edit/journal/hunks";
 import { rebaseEdit } from "core/edit/journal/rebase";
 import { applyCodeBlock } from "core/edit/lazy/applyCodeBlock";
 import { getUriPathBasename } from "core/util/uri";
@@ -14,11 +15,19 @@ import { streamDiffLines } from "core/edit/streamDiffLines";
 import { pruneLinesFromBottom, pruneLinesFromTop } from "core/llm/countTokens";
 import { StageTimer } from "core/util/stageTimer";
 import { getMarkdownLanguageTagForFile } from "core/util";
+import { editorQueue } from "../diff/editorQueue";
 import { VerticalDiffManager } from "../diff/vertical/manager";
 import { getEditEngine } from "../editEngine/EditEngineService";
 import { recordChange, currentChange, withTask } from "../taskHistory/context";
 import { VsCodeIde } from "../VsCodeIde";
 import { VsCodeWebviewProtocol } from "../webviewProtocol";
+
+const notRebased = (reason: string) =>
+  `${APPLY_CONFLICT} ${
+    reason === "read-truncated"
+      ? "the file is too large to have been read whole, and the edit reaches the part that was cut off."
+      : `the file was changed after it was read, where this edit goes (${reason}).`
+  } Nothing was changed. Read the file again and send the edit again if it is still needed.`;
 
 /**
  * Handles applying text/code to files including diff generation and streaming
@@ -35,7 +44,14 @@ export class ApplyManager {
     return withTask(
       payload.task,
       { toolCallId: payload.toolCallId, tool: payload.tool },
-      () => this.apply(payload),
+      async () => {
+        const { filepath, streamId, text, toolCallId } = payload;
+        // waits for the user, so it does not hold up the changes to other files
+        if (filepath && !(await this.ide.fileExists(filepath)))
+          return this.createAfterReview(streamId, filepath, text, toolCallId);
+        if (this.wouldBeSaved(payload)) return this.reviewBeside(payload);
+        return editorQueue.run(() => this.apply(payload));
+      },
     );
   }
 
@@ -48,10 +64,6 @@ export class ApplyManager {
     base,
   }: ApplyToFilePayload) {
     const timer = new StageTimer("applyToFile");
-    if (filepath && !(await this.ide.fileExists(filepath))) {
-      await this.createAfterReview(streamId, filepath, text, toolCallId);
-      return;
-    }
     if (filepath) {
       await this.ensureFileOpen(filepath);
     }
@@ -101,13 +113,7 @@ export class ApplyManager {
           after: text,
           note: rebased.reason,
         });
-        throw new Error(
-          `${APPLY_CONFLICT} ${
-            rebased.reason === "read-truncated"
-              ? "the file is too large to have been read whole, and the edit reaches the part that was cut off."
-              : `the file was changed after it was read, where this edit goes (${rebased.reason}).`
-          } Nothing was changed. Read the file again and send the edit again if it is still needed.`,
-        );
+        throw new Error(notRebased(rebased.reason));
       }
       content = rebased.content;
     }
@@ -124,34 +130,180 @@ export class ApplyManager {
 
     // Same check as `.trim()` without copying the whole document again
     const hasExistingDocument = /\S/.test(originalFileContent);
-    if (hasExistingDocument) {
-      // Currently `isSearchAndReplace` will always provide a full file rewrite
-      // as the contents of `text`, so we can just instantly apply
-      if (isSearchAndReplace) {
-        await this.verticalDiffManager.instantApplyDiff(
-          originalFileContent,
-          content,
-          streamId,
-          toolCallId,
-        );
+    try {
+      if (hasExistingDocument) {
+        // Currently `isSearchAndReplace` will always provide a full file rewrite
+        // as the contents of `text`, so we can just instantly apply
+        if (isSearchAndReplace) {
+          await this.verticalDiffManager.instantApplyDiff(
+            originalFileContent,
+            content,
+            streamId,
+            toolCallId,
+            fileUri,
+          );
+        } else {
+          await this.handleExistingDocument(
+            activeTextEditor,
+            text,
+            streamId,
+            toolCallId,
+          );
+        }
       } else {
-        await this.handleExistingDocument(
+        await this.handleEmptyDocument(
           activeTextEditor,
           text,
           streamId,
           toolCallId,
         );
       }
-    } else {
-      await this.handleEmptyDocument(
-        activeTextEditor,
-        text,
-        streamId,
-        toolCallId,
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      if (why.includes(APPLY_CONFLICT)) throw e;
+      // A half-made diff that nobody can decide would lock the file for every later edit
+      const mine =
+        this.verticalDiffManager.pendingReview(fileUri)?.streamId === streamId;
+      const whole = !mine || (await this.verticalDiffManager.abandon(fileUri));
+      throw new Error(
+        `${APPLY_CONFLICT} writing it into the editor failed (${why}). ${
+          whole
+            ? "The file is as it was."
+            : "A part of the edit can be in the file."
+        }`,
       );
     }
     timer.mark("apply");
     timer.end(`${originalFileContent.length} chars`);
+  }
+
+  /**
+   * A diff that waits inside of the file is in the text of the file: with auto save, half of it
+   * would be on the disk before anybody has said yes.
+   */
+  private wouldBeSaved(p: ApplyToFilePayload): boolean {
+    if (!p.toolCallId || !p.filepath) return false;
+    const uri = vscode.Uri.parse(p.filepath);
+    const mode = vscode.workspace
+      .getConfiguration("files", uri)
+      .get<string>("autoSave");
+    return !!mode && mode !== "off";
+  }
+
+  /** The edit is shown next to the file, which is written once, after "Accept". */
+  private async reviewBeside({
+    streamId,
+    filepath,
+    text,
+    toolCallId,
+    isSearchAndReplace,
+    base,
+    autoAccept,
+  }: ApplyToFilePayload) {
+    const uri = filepath!;
+    if (this.verticalDiffManager.pendingReview(uri)) {
+      throw new Error(
+        `${APPLY_CONFLICT} this file has a change that is still being written or waits to be accepted or rejected. Nothing was changed.`,
+      );
+    }
+    const document = await vscode.workspace.openTextDocument(
+      vscode.Uri.parse(uri),
+    );
+    // `edit_existing_file` sends the changed parts of a file, not the file
+    if (!isSearchAndReplace || base === undefined) {
+      base = document.getText();
+      text = await this.wholeFile(document, text);
+    }
+    const before = document.getText();
+    // typing since the file was read must survive
+    const rebased = rebaseEdit(base, text, before);
+    if (!rebased.ok) {
+      recordChange(currentChange("Edit file"), {
+        type: "modify",
+        uri,
+        status: "conflicted",
+        before: base,
+        after: text,
+        note: rebased.reason,
+      });
+      throw new Error(notRebased(rebased.reason));
+    }
+    const result = await getEditEngine(this.ide).applyOperations(
+      [
+        {
+          type: "modify",
+          uri,
+          base: before,
+          changes: lineChanges(before, rebased.content),
+        },
+      ],
+      "Edit file",
+      { confirm: !autoAccept },
+    );
+    if (result.status === "cancelled") throw new Error(APPLY_DECLINED);
+    if (result.status === "conflict" || result.status === "failed") {
+      throw new Error(
+        `${APPLY_CONFLICT} ${
+          result.status === "conflict"
+            ? `the file was changed after it was read, where this edit goes (${result.reason}).`
+            : "the editor could not write it."
+        } Nothing was changed. Read the file again and send the edit again if it is still needed.`,
+      );
+    }
+    await editorQueue.run(() => this.ide.openFile(uri));
+    await this.webviewProtocol.request("updateApplyState", {
+      streamId,
+      status: "closed",
+      numDiffs: 0,
+      filepath: uri,
+      originalFileContent: before,
+      fileContent: document.getText(),
+      toolCallId,
+    });
+  }
+
+  /** The file as it will be when `text`, which can leave parts out, is applied to it. */
+  private async wholeFile(
+    document: vscode.TextDocument,
+    text: string,
+  ): Promise<string> {
+    const current = document.getText();
+    if (!current.trim()) return text;
+    const uri = document.uri.toString();
+    const llm = await this.applyModel();
+    if (!llm) throw new Error("There is no model that can apply the edit.");
+    const abort = ApplyAbortManager.getInstance().get(uri);
+    const { isInstantApply, diffLinesGenerator } = await applyCodeBlock(
+      current,
+      text,
+      getUriPathBasename(uri),
+      llm,
+      abort,
+    );
+    let whole: string | undefined;
+    if (isInstantApply) {
+      const lines: string[] = [];
+      for await (const line of diffLinesGenerator)
+        if (line.type !== "old") lines.push(line.line);
+      whole = lines.join("\n");
+    } else {
+      whole = await this.generateAppliedContent(
+        document,
+        this.getApplyPrompt(text),
+        llm,
+        new vscode.Range(
+          new vscode.Position(0, 0),
+          document.lineAt(document.lineCount - 1).range.end,
+        ),
+        text,
+      );
+    }
+    if (abort.signal.aborted) throw new Error(APPLY_DECLINED);
+    if (!whole?.trim()) throw new Error("The edit could not be worked out.");
+    // the lines come without the end of the file, and with one kind of line break
+    whole = whole.replace(/\r\n/g, "\n");
+    if (/\n$/.test(current) && !whole.endsWith("\n")) whole += "\n";
+    return /\r\n/.test(current) ? whole.replace(/\n/g, "\r\n") : whole;
   }
 
   /** A file that does not exist yet is shown in full and written only after "Apply". */
@@ -166,7 +318,7 @@ export class ApplyManager {
       "Create file",
     );
     if (result.status === "applied") {
-      await this.ide.openFile(filepath);
+      await editorQueue.run(() => this.ide.openFile(filepath));
     } else if (result.status !== "cancelled") {
       throw new Error(`The file was not created (${result.status}).`);
     } else if (toolCallId) {
@@ -226,26 +378,30 @@ export class ApplyManager {
     });
   }
 
-  private async handleExistingDocument(
-    editor: vscode.TextEditor,
-    text: string,
-    streamId: string,
-    toolCallId?: string,
-  ) {
+  private async applyModel() {
     const { config } = await this.configHandler.loadConfig();
     if (!config) {
       void vscode.window.showErrorMessage("Config not loaded");
-      return;
+      return undefined;
     }
-
     const llm =
       config.selectedModelByRole.apply ?? config.selectedModelByRole.chat;
     if (!llm) {
       void vscode.window.showErrorMessage(
         `No model with roles "apply" or "chat" found in config.`,
       );
-      return;
     }
+    return llm ?? undefined;
+  }
+
+  private async handleExistingDocument(
+    editor: vscode.TextEditor,
+    text: string,
+    streamId: string,
+    toolCallId?: string,
+  ) {
+    const llm = await this.applyModel();
+    if (!llm) return;
 
     const fileUri = editor.document.uri.toString();
     const abortManager = ApplyAbortManager.getInstance();
@@ -265,6 +421,7 @@ export class ApplyManager {
         isInstantApply,
         streamId,
         toolCallId,
+        fileUri,
       );
     } else {
       await this.handleNonInstantDiff(
@@ -290,25 +447,22 @@ export class ApplyManager {
    * Calculates prefix and suffix for a given range, shared between streaming and non-streaming modes
    */
   private calculatePrefixSuffix(
-    editor: vscode.TextEditor,
+    document: vscode.TextDocument,
     range: vscode.Range,
     llm: any,
   ): { prefix: string; suffix: string; rangeContent: string } {
-    const rangeContent = editor.document.getText(range);
+    const rangeContent = document.getText(range);
 
     const prefix = pruneLinesFromTop(
-      editor.document.getText(
+      document.getText(
         new vscode.Range(new vscode.Position(0, 0), range.start),
       ),
       llm.contextLength / 4,
       llm.model,
     );
     const suffix = pruneLinesFromBottom(
-      editor.document.getText(
-        new vscode.Range(
-          range.end,
-          new vscode.Position(editor.document.lineCount, 0),
-        ),
+      document.getText(
+        new vscode.Range(range.end, new vscode.Position(document.lineCount, 0)),
       ),
       llm.contextLength / 4,
       llm.model,
@@ -357,7 +511,7 @@ export class ApplyManager {
     } else {
       // Non-streaming: accumulate LLM output, then apply via Myers diff
       const finalContent = await this.generateAppliedContent(
-        editor,
+        editor.document,
         prompt,
         llm,
         rangeToApplyTo,
@@ -374,6 +528,7 @@ export class ApplyManager {
           true, // Apply instantly since we accumulated all content
           streamId,
           toolCallId,
+          editor.document.uri.toString(),
         );
       }
     }
@@ -384,15 +539,15 @@ export class ApplyManager {
    * Similar to streamEdit but collects all output before applying
    */
   private async generateAppliedContent(
-    editor: vscode.TextEditor,
+    document: vscode.TextDocument,
     prompt: string,
     llm: any,
     range: vscode.Range,
     newCode: string,
   ): Promise<string | undefined> {
-    const fileUri = editor.document.uri.toString();
+    const fileUri = document.uri.toString();
     const { prefix, suffix, rangeContent } = this.calculatePrefixSuffix(
-      editor,
+      document,
       range,
       llm,
     );

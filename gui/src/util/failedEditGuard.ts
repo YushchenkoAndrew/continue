@@ -1,6 +1,7 @@
 import type { ChatHistoryItem, IDE } from "core";
 import { editedPathsOf } from "core/util/compactionLedger";
 import { toolCallSignature } from "core/util/repetitionDetector";
+import { BuiltInToolNames as T } from "core/tools/builtIn";
 import { isChangeMade } from "./agentPlan";
 import { fileFingerprint } from "./staleFileGuard";
 
@@ -15,6 +16,7 @@ import { fileFingerprint } from "./staleFileGuard";
 
 interface Failure {
   signature: string;
+  paths: string[];
   toolCallId: string;
   files: string;
 }
@@ -44,6 +46,7 @@ export async function recordFailedEdit(
     const list = failures.get(sessionId) ?? [];
     list.push({
       signature: toolCallSignature(name, args),
+      paths,
       toolCallId,
       files: await filesFingerprint(ide, paths),
     });
@@ -57,6 +60,45 @@ export async function recordFailedEdit(
   } catch {
     // best effort: never break a tool call over bookkeeping
   }
+}
+
+/** Edits of one of these files that failed since the last change that was made. */
+function failuresInARow(
+  sessionId: string,
+  history: ChatHistoryItem[],
+  paths: string[],
+): number {
+  const states = history.flatMap((h) => h.toolCallStates ?? []);
+  const since = states.findLastIndex(isChangeMade);
+  return (failures.get(sessionId) ?? []).filter(
+    (f) =>
+      f.paths.some((p) => paths.includes(p)) &&
+      states.findIndex((s) => s.toolCallId === f.toolCallId) > since,
+  ).length;
+}
+
+/**
+ * What to do instead after several failures on the same file, each with other arguments: a way
+ * that does not depend on quoting the text right. Call it after recordFailedEdit.
+ */
+export function afterRepeatedFailures(
+  sessionId: string,
+  history: ChatHistoryItem[],
+  name: string,
+  args: unknown,
+  tools: string[],
+): string | undefined {
+  const paths = editedPathsOf(name, args);
+  const n = paths.length ? failuresInARow(sessionId, history, paths) : 0;
+  if (n < 2) return undefined;
+  const has = (t: string) => tools.includes(t);
+  const read = [T.ReadFileRange, T.ReadFile].find(has);
+  if (n >= 4) {
+    return `This is failed edit ${n} of ${paths[0]}. Stop trying variants of it. Tell the user which change is needed in which place${has(T.AskUser) ? `, or ask with ${T.AskUser}` : ""}.`;
+  }
+  return has(T.ReplaceLines) && name !== T.ReplaceLines && read
+    ? `This is failed edit ${n} of ${paths[0]}. Use line numbers instead of quoting: ${read} the place, then ${T.ReplaceLines} with startLine and endLine, one place at a time.`
+    : `This is failed edit ${n} of ${paths[0]}. ${read ? `Read the place again with ${read}, then make` : "Make"} one small change at a time, quoting only one or two lines that are there only once.`;
 }
 
 /** A refusal message when this call repeats an earlier failure with nothing changed since. */

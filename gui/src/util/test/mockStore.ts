@@ -1,3 +1,4 @@
+import { toolHealthMiddleware } from "../toolHealthMiddleware";
 import { configureStore } from "@reduxjs/toolkit";
 import { copyOf } from "core/util";
 import { vi } from "vitest";
@@ -90,7 +91,7 @@ export const createMockStore = (
             ideMessenger: mockIdeMessenger,
           },
         },
-      }),
+      }).concat(toolHealthMiddleware),
   });
 
   // Add getActions method for testing

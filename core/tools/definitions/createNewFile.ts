@@ -1,6 +1,8 @@
 import { ToolPolicy } from "@continuedev/terminal-security";
 import { Tool } from "../..";
-import { ResolvedPath, resolveInputPath } from "../../util/pathResolver";
+import type { ResolvedPath } from "../../util/pathResolver";
+import { placeInWorkspace } from "../../util/workspacePath";
+import { leadsOutOfWorkspace } from "../policies/realPath";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 import { evaluateFileAccessPolicy } from "../policies/fileAccess";
 
@@ -43,7 +45,14 @@ export const createNewFileTool: Tool = {
   },
   preprocessArgs: async (args, { ide }) => {
     const filepath = args.filepath as string;
-    const resolvedPath = await resolveInputPath(ide, filepath);
+    // where it goes, not whether it exists: outside of the workspace the user is always asked
+    const { uri, path, outside } = await placeInWorkspace(filepath, ide);
+    const resolvedPath: ResolvedPath = {
+      uri,
+      displayPath: path,
+      isAbsolute: outside,
+      isWithinWorkspace: !outside && !(await leadsOutOfWorkspace(uri, ide)),
+    };
 
     // Store the resolved path info in args for policy evaluation
     return {
@@ -56,9 +65,7 @@ export const createNewFileTool: Tool = {
     processedArgs?: Record<string, unknown>,
   ): ToolPolicy => {
     const resolvedPath = processedArgs?.resolvedPath as
-      | ResolvedPath
-      | null
-      | undefined;
+      ResolvedPath | null | undefined;
     if (!resolvedPath) return basePolicy;
 
     return evaluateFileAccessPolicy(basePolicy, resolvedPath.isWithinWorkspace);

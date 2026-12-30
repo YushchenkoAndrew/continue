@@ -134,7 +134,7 @@ describe("runTerminalCommandImpl", () => {
     const result = await runTerminalCommandImpl(args, extras);
 
     // Verify real command output
-    expect(result).toHaveLength(1);
+    expect(result).toHaveLength(2);
     expect(result[0].name).toBe("Terminal");
     expect(result[0].description).toBe("Terminal command output");
     expect(result[0].content).toContain("real test output");
@@ -298,7 +298,7 @@ describe("runTerminalCommandImpl", () => {
     ).toBe(true);
 
     // Verify status field indicates command failure
-    expect(result[0].status).toContain("Command failed with:");
+    expect(result[0].status).toContain("Command failed with exit code 127");
   });
 
   it("should handle error situations gracefully", async () => {
@@ -310,7 +310,7 @@ describe("runTerminalCommandImpl", () => {
     const result = await runTerminalCommandImpl(args, extras);
 
     // Verify we still get a result with a name and description
-    expect(result).toHaveLength(1);
+    expect(result).toHaveLength(2);
     expect(result[0].name).toBe("Terminal");
     expect(result[0].description).toBe("Terminal command output");
 
@@ -333,7 +333,7 @@ describe("runTerminalCommandImpl", () => {
 
     const result = await runTerminalCommandImpl(args, extras);
 
-    expect(result).toHaveLength(1);
+    expect(result).toHaveLength(2);
     expect(result[0].name).toBe("Terminal");
     expect(result[0].content).toContain("success test");
     // Verify status field for successful command
@@ -395,7 +395,7 @@ describe("runTerminalCommandImpl", () => {
     const result = await runTerminalCommandImpl(args, extras);
 
     // Should still work - falling back to HOME or cwd
-    expect(result).toHaveLength(1);
+    expect(result).toHaveLength(2);
     expect(result[0].name).toBe("Terminal");
     expect(result[0].description).toBe("Terminal command output");
     expect(result[0].content).toContain("no workspace test");
@@ -456,7 +456,7 @@ describe("runTerminalCommandImpl", () => {
       const result = await runTerminalCommandImpl(args, extras);
 
       // Should work using the temp directory as fallback
-      expect(result).toHaveLength(1);
+      expect(result).toHaveLength(2);
       expect(result[0].name).toBe("Terminal");
       expect(result[0].content).toContain("fallback test");
       expect(result[0].status).toBe("Command completed");

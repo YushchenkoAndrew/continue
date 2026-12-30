@@ -2,8 +2,11 @@ import { ToolImpl } from ".";
 import { ContextItem } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { formatGrepSearchResults } from "../../util/grepSearch";
-import { parseSearch } from "../../util/searchResults";
-import { prepareQueryForRipgrep } from "../../util/regexValidator";
+import { hitsOf, parseSearch } from "../../util/searchResults";
+import {
+  escapeLiteralForRegex,
+  prepareQueryForRipgrep,
+} from "../../util/regexValidator";
 import { getStringArg } from "../parseArgs";
 import { budgetOf } from "./readBudget";
 
@@ -15,6 +18,10 @@ const DEFAULT_GREP_SEARCH_CHAR_LIMIT = 7500; // ~1500 tokens, will keep truncati
  */
 const KEPT_RESULTS = 3000;
 const KEPT_CHARS = 400_000;
+
+/** How ripgrep, or an editor that only passes its exit code on, says that a pattern is wrong. */
+const NOT_A_PATTERN =
+  /regex parse error|is not allowed in a regex|PCRE2: error|unrecognized escape|compiled regex|Process exited with code 2/i;
 
 function splitGrepResultsByFile(content: string): ContextItem[] {
   const matches = [...content.matchAll(/^\.\/([^\n]+)$/gm)];
@@ -64,22 +71,30 @@ function counted(
   } catch {
     // ripgrep knows patterns that JavaScript does not; its marks tell the matches anyway
   }
-  const { files, matches } = parseSearch(text, match);
+  const { files, matches, head } = parseSearch(text, match);
+  const unread = /\[\d+ files? or folders could not be read\]/.exec(
+    head.join("\n"),
+  )?.[0];
   if (files.length === 0)
     return [
       {
         name: "Search results",
         description: "Results from grep search",
-        content: "The search returned no results.",
+        content: ["The search returned no results.", warning, unread]
+          .filter(Boolean)
+          .join(" "),
       },
     ];
-  cut ||= files.reduce((n, f) => n + f.blocks.length, 0) >= KEPT_RESULTS;
+  // the limit counts places in all files, and lines in each of them
+  cut ||=
+    files.reduce((n, f) => n + f.blocks.length, 0) >= KEPT_RESULTS ||
+    files.some((f) => hitsOf(f).length >= KEPT_RESULTS);
   return [
     {
       name: "Search results",
       description: "Results from grep search",
       content: [
-        `"${asked}" in the workspace (case ignored; ignored and generated folders left out): ${cut ? "more than " : ""}${matches} match${matches === 1 ? "" : "es"} in ${files.length} file${files.length === 1 ? "" : "s"}.${warning ? ` ${warning}` : ""}`,
+        `"${asked}" in the workspace (case ignored; hidden, ignored and generated files left out): ${cut ? "more than " : ""}${matches} match${matches === 1 ? "" : "es"} in ${files.length} file${files.length === 1 ? "" : "s"}.${warning ? ` ${warning}` : ""}${unread ? ` ${unread}` : ""}`,
         ...files.flatMap((f) => [
           `./${f.path}`,
           ...f.blocks.flatMap((b, i) => [
@@ -109,34 +124,53 @@ function counted(
 export const grepSearchImpl: ToolImpl = async (args, extras) => {
   const rawQuery = getStringArg(args, "query");
 
-  const { query, warning } = prepareQueryForRipgrep(rawQuery);
+  const prepared = prepareQueryForRipgrep(rawQuery);
+  let { query } = prepared;
+  // what was changed about the pattern is said, not what one could think about it
+  let warning = prepared.warning
+    ?.split("; ")
+    .filter((w) => w.startsWith("Fixed:"))
+    .join("; ");
 
   const bounded = budgetOf(extras).on("results");
-  let results: string;
-  try {
-    results = await extras.ide.getSearchResults(
-      query,
+  const search = (q: string) =>
+    extras.ide.getSearchResults(
+      q,
       bounded ? KEPT_RESULTS : DEFAULT_GREP_SEARCH_RESULTS_LIMIT,
       bounded,
     );
+  let results: string;
+  try {
+    results = await search(query);
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-
-    // Helpful error for common ripgrep exit code
-    if (errorMessage.includes("Process exited with code 2")) {
-      return [
-        {
-          name: "Search error",
-          description: "The search query could not be processed",
-          content: `The search failed due to an invalid regex pattern.\n\nOriginal query: ${rawQuery}\nProcessed query: ${query}\n\nError: ${errorMessage}\n\nTip: If you're searching for literal text with special characters, the query was automatically escaped. If you need regex patterns, ensure they use proper regex syntax.`,
-        },
-      ];
+    const problem = error instanceof Error ? error.message : String(error);
+    // a search that failed is not one without results
+    const failed = (e: unknown) =>
+      new ContinueError(
+        ContinueErrorReason.SearchExecutionFailed,
+        `The search for "${rawQuery}" failed, so it is not known whether there are matches: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    if (!NOT_A_PATTERN.test(problem)) throw failed(error);
+    // "foo(" and the like: the text itself is meant
+    query = escapeLiteralForRegex(rawQuery);
+    warning = `That is not a valid regular expression (${problem.split("\n").pop()!.trim()}), so it was searched for as plain text.`;
+    try {
+      results = await search(query);
+    } catch (e) {
+      throw failed(e);
     }
+  }
 
-    throw new ContinueError(
-      ContinueErrorReason.SearchExecutionFailed,
-      errorMessage,
-    );
+  // "// (5998)" or "items[0]": right as a pattern, but the text itself was meant
+  if (/^No matches found/.test(results) && /[()[\]{}|.*+?^$]/.test(query)) {
+    const text = escapeLiteralForRegex(rawQuery);
+    const same = await search(text).catch(() => "");
+    if (text !== query && same && !/^No matches found/.test(same)) {
+      query = text;
+      results = same;
+      warning =
+        "As a regular expression this matches nothing; these are the places with exactly this text.";
+    }
   }
 
   if (bounded) return counted(rawQuery, query, results, warning);

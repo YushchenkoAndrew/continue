@@ -21,6 +21,7 @@ import {
 import { setTTSActive } from "../redux/slices/uiSlice";
 
 import { modelSupportsReasoning } from "core/llm/autodetect";
+import { editAwaiting } from "../util/proposedEdits";
 import { cancelStream } from "../redux/thunks/cancelStream";
 import { handleApplyStateUpdate } from "../redux/thunks/handleApplyStateUpdate";
 import { loadSession, refreshSessionMetadata } from "../redux/thunks/session";
@@ -259,6 +260,13 @@ function ParallelListeners() {
     async (state) => {
       void dispatch(handleApplyStateUpdate(state));
     },
+    [],
+  );
+
+  useWebviewListener(
+    "edit/awaiting",
+    async ({ toolCallId, waiting }) =>
+      dispatch(editAwaiting(toolCallId, waiting)),
     [],
   );
 

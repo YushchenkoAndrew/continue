@@ -9,8 +9,10 @@ export interface TrustEntry {
   decision: "approved" | "rejected";
   /** What was approved, or what was asked for when it was rejected. */
   permissions: Permission[];
-  /** Hash of the code at that time; only to tell the user that it changed. */
+  /** Hash of the code at that time: other code is not approved by it. */
   hash: string;
+  /** Installed through an approval of its content: other code needs a new one. */
+  pinned?: boolean;
   disabled?: boolean;
   at: number;
 }

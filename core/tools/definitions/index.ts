@@ -55,3 +55,9 @@ export {
   gitShowTool,
   gitStatusTool,
 } from "./git";
+export {
+  changeCapabilityTool,
+  draftCapabilityTool,
+  findCapabilitiesTool,
+  runWorkflowTool,
+} from "./capabilities";

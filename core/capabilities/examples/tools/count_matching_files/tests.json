@@ -1,0 +1,25 @@
+[
+  {
+    "name": "counts what matches",
+    "args": { "pattern": "\\.spec\\.ts$" },
+    "files": {
+      "src/a.ts": "",
+      "test/a.spec.ts": "",
+      "test/b.spec.ts": ""
+    },
+    "expect": {
+      "result": { "count": 2, "first": ["test/a.spec.ts", "test/b.spec.ts"] }
+    }
+  },
+  {
+    "name": "looks only in the folder",
+    "args": { "directory": "src", "pattern": "\\.ts$" },
+    "files": { "src/a.ts": "", "test/a.spec.ts": "" },
+    "expect": { "result": { "count": 1, "first": ["src/a.ts"] } }
+  },
+  {
+    "name": "says that the pattern is wrong",
+    "args": { "pattern": "(" },
+    "expect": { "error": "not a regular expression" }
+  }
+]

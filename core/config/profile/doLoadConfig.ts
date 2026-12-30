@@ -25,6 +25,7 @@ import { initSlashCommand } from "../../promptFiles/initPrompt";
 import { BuiltInToolNames } from "../../tools/builtIn";
 import { getConfigDependentToolDefinitions } from "../../tools";
 import { encodeMCPToolUri } from "../../tools/callTool";
+import { CapabilityManager } from "../../capabilities/manager";
 import { CustomToolManager } from "../../tools/custom/manager";
 import { getMCPToolName } from "../../tools/mcpToolName";
 import { GlobalContext } from "../../util/GlobalContext";
@@ -315,6 +316,10 @@ export default async function doLoadConfig(options: {
       message: `Custom tools could not be loaded: ${e instanceof Error ? e.message : e}`,
     });
   }
+
+  CapabilityManager.getInstance().setTools(
+    newConfig.tools.filter((t) => !!t?.function),
+  );
 
   // A tool definition that failed to load (a missing export) must not take the whole config down.
   const missingTools = newConfig.tools.filter((t) => !t?.function).length;

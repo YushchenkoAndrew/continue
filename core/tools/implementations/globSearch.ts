@@ -1,15 +1,48 @@
 import { ToolImpl } from ".";
-import { ContextItem } from "../..";
+import { ContextItem, IDE } from "../..";
+import { ContinueError, ContinueErrorReason } from "../../util/errors";
+import { findInWorkspace, isAbsolutePath } from "../../util/workspacePath";
 import { getStringArg } from "../parseArgs";
 
 const MAX_AGENT_GLOB_RESULTS = 100;
 
+/** Patterns are relative to the workspace folder: "./src/**" and an absolute path fit nothing. */
+async function fromWorkspace(pattern: string, ide: IDE): Promise<string> {
+  let glob = pattern.trim().replace(/^(?:\.[\\/])+/, "");
+  if (isAbsolutePath(glob)) {
+    const fixed = /^[^*?[{]*(?=[\\/])/.exec(glob)?.[0] ?? glob;
+    const { path, outside } = await findInWorkspace(fixed || "/", ide);
+    if (!outside) {
+      const rest = glob.slice(fixed.length).replace(/^[\\/]+/, "");
+      glob = path === "." ? rest : `${path}/${rest}`;
+    }
+  }
+  return glob;
+}
+
 export const fileGlobSearchImpl: ToolImpl = async (args, extras) => {
-  const pattern = getStringArg(args, "pattern");
-  const results = await extras.ide.getFileResults(
-    pattern,
-    MAX_AGENT_GLOB_RESULTS,
+  const pattern = await fromWorkspace(
+    getStringArg(args, "pattern"),
+    extras.ide,
   );
+  let found: string[];
+  try {
+    // one more than is shown tells whether there are more
+    found = await extras.ide.getFileResults(
+      pattern,
+      MAX_AGENT_GLOB_RESULTS + 1,
+    );
+  } catch (e) {
+    throw new ContinueError(
+      ContinueErrorReason.SearchExecutionFailed,
+      `The search for ${pattern} failed, so it is not known whether there are such files: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  // some editors say it in words
+  const all = found.filter(
+    (f) => f.trim() && !f.startsWith("No matches found"),
+  );
+  const results = all.slice(0, MAX_AGENT_GLOB_RESULTS);
 
   if (results.length === 0) {
     return [
@@ -29,7 +62,7 @@ export const fileGlobSearchImpl: ToolImpl = async (args, extras) => {
   ];
 
   // In case of truncation, add a warning
-  if (results.length === MAX_AGENT_GLOB_RESULTS) {
+  if (all.length > MAX_AGENT_GLOB_RESULTS) {
     contextItems.push({
       name: "Truncation warning",
       description: "",

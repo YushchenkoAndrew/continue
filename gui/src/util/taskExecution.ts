@@ -1,3 +1,5 @@
+import { isWorkflowCall } from "core/capabilities/workflowRun";
+import { toolHealth } from "core/util/toolHealth";
 import {
   ChatHistoryItem,
   ChatMessage,
@@ -313,6 +315,10 @@ export function initTaskExecution(ideMessenger: IIdeMessenger) {
   messenger = ideMessenger;
   unsubscribe?.();
   unsubscribe = onRuntimeChange(syncRuntime);
+  toolHealth.onCount = (sessionId, counter, n) => {
+    const m = sessions.get(sessionId)?.ledger?.metrics;
+    if (m) m.calls = { ...m.calls, [counter]: (m.calls?.[counter] ?? 0) + n };
+  };
 }
 
 /** For tests: forget everything that is only in memory, like a restarted extension. */
@@ -1260,6 +1266,8 @@ export async function beforeTool(
     repo: s.registry.get(tool, args)?.repo,
   });
   if (v.key === undefined) return ticket(run, v, done);
+  // a later step of the workflow needs the result itself, not a reference to where it was shown
+  if (isWorkflowCall(call.toolCallId)) return ticket(run, v, done);
 
   const context: CallContext = {
     ...callContext(s, call.toolCallId, now),
@@ -1437,6 +1445,56 @@ function targetOf(tool: string, args: any): string {
  * Called with what the call returned (or its error), also for calls that were answered from what
  * is known. Returns the output to show, with a note when it brought nothing new.
  */
+/** A failure on the record: never kept as a result, so the same call may be made again. */
+function noteFailure(
+  s: Session,
+  call: ToolCallState,
+  key: string,
+  error: string,
+  ms: number,
+  now: number,
+) {
+  const tool = call.toolCall.function.name;
+  const target = targetOf(tool, call.parsedArgs ?? {});
+  const op: OpTrace = {
+    key,
+    outcome: "failed",
+    progress: false,
+    error: error.slice(0, 200),
+    summary: `${tool} ${target} failed: ${error.slice(0, 120)}`,
+    callId: call.toolCallId,
+  };
+  push(s, op, now);
+  if (messenger) void worldOf(messenger).then((world) => (op.world = world));
+  const t = s.ledger;
+  if (t) {
+    const [summary] = error.split("\n");
+    recordOp(
+      t,
+      { key, tool, target, status: "failed", summary, novel: false, ms },
+      now,
+    );
+    addFailure(t, `${tool} ${target}: ${summary}`);
+  }
+  changed(s);
+}
+
+/**
+ * A call whose arguments did not hold: it never ran, but it is a failure like any other. Not
+ * counted, the same broken call could be repeated for as long as the model likes.
+ */
+export function failedBeforeRun(
+  sessionId: string,
+  call: ToolCallState,
+  error: string,
+) {
+  const tool = call.toolCall.function.name;
+  if (BOOKKEEPING.has(tool)) return;
+  const s = sessionFor(sessionId);
+  const key = operationKey(tool, call.parsedArgs ?? {});
+  noteFailure(s, call, key, error, 0, Date.now());
+}
+
 export function afterTool(
   sessionId: string,
   history: ChatHistoryItem[],
@@ -1483,34 +1541,7 @@ export function afterTool(
   const ms = now - ticket.startedAt;
   const t = s.ledger;
   if (error !== undefined) {
-    // never kept as a result: the same call may be made again
-    const op: OpTrace = {
-      key,
-      outcome: "failed",
-      progress: false,
-      error: error.slice(0, 200),
-      summary: `${tool} ${targetOf(tool, args)} failed: ${error.slice(0, 120)}`,
-      callId: call.toolCallId,
-    };
-    push(s, op, now);
-    if (messenger) void worldOf(messenger).then((world) => (op.world = world));
-    if (t) {
-      recordOp(
-        t,
-        {
-          key,
-          tool,
-          target: targetOf(tool, args),
-          status: "failed",
-          summary: error.split("\n")[0],
-          novel: false,
-          ms,
-        },
-        now,
-      );
-      addFailure(t, `${tool} ${targetOf(tool, args)}: ${error.split("\n")[0]}`);
-    }
-    changed(s);
+    noteFailure(s, call, key, error, ms, now);
     return output;
   }
 
@@ -1650,6 +1681,8 @@ export function afterTool(
   if (t) {
     const op = t.ops.find((o) => o.ref === ref);
     if (op) op.partial = s.nextPart.has(ref) || undefined;
+    if (op?.partial)
+      toolHealth.facts(sessionId, call.toolCallId, { partial: true });
     // the first result needs no name: there is nothing to tell it from
     if (
       s.budget.on("results") &&

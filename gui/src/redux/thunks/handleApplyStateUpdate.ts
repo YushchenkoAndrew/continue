@@ -34,6 +34,7 @@ import { findToolCallById, logToolUsage } from "../util";
 import { taskRefOfToolCall } from "../../util/taskRef";
 import { exitEdit } from "./edit";
 import { perf } from "core/util/perfTrace";
+import { noteProposal, watchQuestion } from "../../util/proposedEdits";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
 
 export const handleApplyStateUpdate = createAsyncThunk<
@@ -268,6 +269,20 @@ export const applyForEditTool = createAsyncThunk<
     }),
   );
 
+  if (payload.filepath)
+    await noteProposal(
+      toolCallId,
+      [
+        {
+          filepath: payload.filepath,
+          text: payload.text,
+          base: payload.isSearchAndReplace ? payload.base : undefined,
+        },
+      ],
+      { isWhole: !!payload.isSearchAndReplace },
+      { dispatch, getState, ideMessenger: extra.ideMessenger },
+    );
+
   // what the editor reports for the file before the edit, to tell new problems from old ones
   await captureBaseline(extra.ideMessenger.ide, streamId, payload.filepath);
 
@@ -275,15 +290,21 @@ export const applyForEditTool = createAsyncThunk<
   let declined = false;
   let conflict: string | undefined;
   const session = getState()?.session;
+  const question = watchQuestion(toolCallId, getState, extra.ideMessenger);
   try {
+    const tool = session
+      ? selectToolCallById(getState(), toolCallId)?.toolCall.function.name
+      : undefined;
+    const allowed =
+      !!tool &&
+      getState().ui?.toolSettings?.[tool] === "allowedWithoutPermission";
     const response = await extra.ideMessenger.request("applyToFile", {
       ...payload,
+      ...(allowed ? { autoAccept: true } : {}),
       task: session
         ? taskRefOfToolCall(session.id, session.history, toolCallId)
         : undefined,
-      tool: session
-        ? selectToolCallById(getState(), toolCallId)?.toolCall.function.name
-        : undefined,
+      tool,
     });
     if (response.status === "error") {
       didError = true;
@@ -295,6 +316,8 @@ export const applyForEditTool = createAsyncThunk<
     }
   } catch (e) {
     didError = true;
+  } finally {
+    question.over();
   }
   if (didError) {
     const state = getState();
@@ -333,7 +356,7 @@ export const applyForEditTool = createAsyncThunk<
               name: "Apply Error",
               description: "Failed to apply changes",
               content: conflict
-                ? `The edit was not applied: ${conflict}\n\nNothing was changed. Read the current file and propose the edit again if it is still needed.`
+                ? `The edit was not applied: ${conflict}\n\nRead the current file and propose the edit again if it is still needed.`
                 : `Error editing file: failed to apply changes to file.\n\nPlease try again with correct args or notify the user and request further instructions.`,
               hidden: false,
             },

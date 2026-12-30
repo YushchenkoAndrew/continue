@@ -29,7 +29,7 @@ export function validateSingleEdit(
   if (oldString === newString) {
     throw new ContinueError(
       ContinueErrorReason.FindAndReplaceIdenticalOldAndNewStrings,
-      `${context}old_string and new_string must be different`,
+      `${context}old_string and new_string must be different. If the file is already the way you want it, go on with the next step.`,
     );
   }
   if (replaceAll !== undefined && typeof replaceAll !== "boolean") {

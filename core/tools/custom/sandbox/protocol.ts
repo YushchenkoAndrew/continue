@@ -20,6 +20,7 @@ export interface RawDefinition {
   permissions?: unknown;
   timeoutMs?: unknown;
   apiVersion?: unknown;
+  version?: unknown;
   metadata?: unknown;
   hasExecute: boolean;
   unknownKeys: string[];

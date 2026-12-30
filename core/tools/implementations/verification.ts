@@ -1,12 +1,19 @@
 import { stripAnsi } from "../../util/ansi";
 import { spawn } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ToolImpl } from ".";
 import { IDE, ToolExtras } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
+import type { Execution } from "../approval/plan";
+import type { PlanDraft } from "../approval/registry";
+import { RUN_ENV, showCommand, showTests } from "../approval/showCommand";
+import { BuiltInToolNames as T } from "../builtIn";
 import { getProjectIndex } from "../projectIndex/projectIndex";
+import { noteFacts } from "../callFacts";
 import { OutputBuffer } from "../verification/outputBuffer";
-import { killTree } from "../verification/processTree";
+import { endsWithExtension, killTree } from "../verification/processTree";
 import {
   forModel,
   runningTests,
@@ -52,12 +59,21 @@ async function projectFacts(
 ): Promise<{ facts: ProjectFacts; cwd: string }> {
   const root = (await ide.getWorkspaceDirs())[0];
   if (!root) throw new Error("No workspace folder is open.");
-  const index = await getProjectIndex(ide);
-  const has = new Set(index.files.filter((f) => !f.includes("/")));
-  const read = async (name: string) =>
-    has.has(name)
-      ? ide.readFile(`${root.replace(/\/$/, "")}/${name}`).catch(() => "")
-      : "";
+  // From the disk, now: that is what the command will find. The editor can have another text (not
+  // saved yet, or not noticed yet that the file has changed).
+  const cwd = root.startsWith("file:") ? fileURLToPath(root) : undefined;
+  const names = cwd
+    ? await readdir(cwd)
+    : (await ide.listDir(root)).map(([name]) => name);
+  const has = new Set(names);
+  const read = async (name: string) => {
+    if (!has.has(name)) return "";
+    return (
+      cwd
+        ? readFile(join(cwd, name), "utf8")
+        : ide.readFile(`${root.replace(/\/$/, "")}/${name}`)
+    ).catch(() => "");
+  };
 
   let pkg: ProjectFacts["pkg"];
   const pj = await read("package.json");
@@ -65,6 +81,8 @@ async function projectFacts(
     try {
       const j = JSON.parse(pj);
       pkg = {
+        name: typeof j.name === "string" ? j.name : undefined,
+        jest: j.jest,
         scripts: j.scripts,
         deps: Object.keys({ ...j.dependencies, ...j.devDependencies }),
       };
@@ -81,19 +99,25 @@ async function projectFacts(
   );
   return {
     facts: { pkg, lockfile, has, pythonDeps, goModule: has.has("go.mod") },
-    cwd: fileURLToPath(root),
+    cwd: cwd ?? decodeURIComponent(new URL(root).pathname),
   };
 }
 
+/** So long the streams may stay open once the runner itself has ended. */
+const LEFT_OPEN_MS = 2000;
+
 const running = new Map<string, () => void>();
-/** Of all runs: they must not outlive the extension (a window that is reloaded or closed). */
-const unfinished = new Set<() => void>();
-process.once("exit", () => unfinished.forEach((kill) => kill()));
 
 /** Stops the run of this call, with everything it has started. */
 export function cancelVerification(toolCallId: string): void {
   running.get(toolCallId)?.();
 }
+
+/** What is started, as the approval has it. */
+type Started = Pick<
+  Extract<Execution, { by: "argv" }>,
+  "cmd" | "args" | "label" | "runner"
+>;
 
 interface Finished {
   code: number | null;
@@ -110,7 +134,7 @@ interface Finished {
 }
 
 function run(
-  command: Command,
+  command: Started,
   cwd: string,
   o: {
     toolCallId?: string;
@@ -126,21 +150,23 @@ function run(
     let timedOut = false;
     let cancelled = false;
     // argv spawn, no shell: arguments cannot be interpreted as shell syntax
-    const child = spawn(command.cmd, command.args, {
+    const child = spawn(command.cmd, [...command.args], {
       cwd,
       shell: false,
       // a group of its own: `npx` and `npm run` only start the runner, which has to end with them
       detached: process.platform !== "win32",
-      env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_COLOR: "1" },
+      env: { ...process.env, ...RUN_ENV },
     });
     const kill = () => {
-      if (child.pid !== undefined) killTree(child.pid);
+      if (child.pid !== undefined)
+        noteFacts(o.toolCallId, { processesEnded: killTree(child.pid) });
     };
     const timer = setTimeout(() => {
       timedOut = true;
+      noteFacts(o.toolCallId, { timedOut });
       kill();
     }, o.timeoutMs ?? TIMEOUT_MS);
-    unfinished.add(kill);
+    const over = endsWithExtension(kill);
     if (o.toolCallId)
       running.set(o.toolCallId, () => {
         cancelled = true;
@@ -170,14 +196,19 @@ function run(
     listen(child.stderr, stderr);
     if (o.onOutput) show();
 
+    let done = false;
+    let leftOpen: ReturnType<typeof setTimeout> | undefined;
     const finish = (
       code: number | null,
       signal: string | null,
       startError?: string,
     ) => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
       clearTimeout(waiting);
-      unfinished.delete(kill);
+      clearTimeout(leftOpen);
+      over();
       if (o.toolCallId) running.delete(o.toolCallId);
       resolve({
         code,
@@ -197,11 +228,19 @@ function run(
       output.add(why);
       finish(null, null, why);
     });
+    // The runner has ended, and something it started keeps the streams open (a server of a test):
+    // the result is there, and what is left is ended with the run.
+    child.on("exit", (code, signal) => {
+      leftOpen = setTimeout(() => {
+        finish(code, signal);
+        kill();
+      }, LEFT_OPEN_MS);
+    });
     child.on("close", finish);
   });
 }
 
-async function localOnly(command: Command, ide: IDE) {
+async function localOnly(command: Pick<Command, "label">, ide: IDE) {
   const info = await ide.getIdeInfo();
   if (info.remoteName && info.remoteName !== "local") {
     throw new ContinueError(
@@ -220,7 +259,7 @@ const logNote = (id: string, size: number) =>
 
 /** Tests: a structured result for the chat, and in short what matters of it for the model. */
 async function executeTests(
-  command: Command,
+  command: Started,
   cwd: string,
   maxChars: number,
   extras: Pick<ToolExtras, "ide" | "onPartialOutput" | "toolCallId">,
@@ -288,7 +327,7 @@ async function executeTests(
 }
 
 async function execute(
-  command: Command,
+  command: Started,
   cwd: string,
   maxChars: number,
   extras: Pick<ToolExtras, "ide" | "toolCallId">,
@@ -342,24 +381,110 @@ function readLog(args: any, maxChars: number) {
   return [{ name: "Log", description: `log ${id}`, content: slice + more }];
 }
 
+const CHECK_TITLE: Record<VerifyKind, string> = {
+  typecheck: "Run type check",
+  lint: "Run linter",
+  build: "Run build",
+};
+
+/** What `run_tests` or `run_checks` with these arguments starts. Nothing is started here. */
+export async function planVerification(
+  tool: T.RunTests | T.RunChecks,
+  args: any,
+  ide: IDE,
+): Promise<PlanDraft> {
+  if (args?.logId) {
+    return {
+      tool,
+      kind: "log",
+      title: "Read earlier output",
+      approve: "Approve",
+      run: { by: "none" },
+      shown: {
+        effects: ["Reads what an earlier run has printed. Nothing is started."],
+        effectsKnown: true,
+        notes: [],
+      },
+    };
+  }
+  const files = sanitizeRelativePaths(args?.files);
+  const { facts, cwd } = await projectFacts(ide);
+  let command: Command | undefined;
+  let title: string;
+  const notes: string[] = [];
+  if (tool === T.RunTests) {
+    title = "Run tests";
+    const name =
+      typeof args?.name === "string" &&
+      /^[\w .:\-/\[\]]{1,120}$/.test(args.name)
+        ? args.name
+        : undefined;
+    if (!name && typeof args?.name === "string" && args.name.trim())
+      notes.push(
+        `The filter "${args.name.trim().slice(0, 80)}" is not used: it has characters that are not passed on. All tests of the target run.`,
+      );
+    command = testCommand(facts, files, name);
+    if (!command)
+      throw new ContinueError(
+        ContinueErrorReason.Unspecified,
+        "No test runner detected from the project's manifests. Ask the user for the command.",
+      );
+  } else {
+    const kind = String(args?.kind ?? "") as VerifyKind;
+    if (!["typecheck", "lint", "build"].includes(kind))
+      throw new Error('kind must be "typecheck", "lint" or "build".');
+    title = CHECK_TITLE[kind];
+    command = checkCommand(facts, kind, files);
+    if (!command)
+      throw new ContinueError(
+        ContinueErrorReason.Unspecified,
+        `No ${kind} command found in the project's scripts/config. Ask the user for the command.`,
+      );
+    if (files.length && !command.targets?.length)
+      notes.push("The command takes no files: all of the project is checked.");
+  }
+  await localOnly(command, ide);
+  const run = {
+    by: "argv" as const,
+    cmd: command.cmd,
+    args: command.args,
+    cwd,
+    ...(command.runner ? { runner: command.runner } : {}),
+    label: command.label,
+  };
+  const about = { tool, title, approve: "Approve & Run", run };
+  const said = [...notes, ...(command.leftOut ?? [])];
+  return tool === T.RunTests
+    ? { ...about, kind: "tests", shown: showTests(command, facts, cwd, said) }
+    : {
+        ...about,
+        kind: "checks",
+        shown: {
+          ...showCommand(command, facts, cwd, false, said),
+          ...(command.targets?.length ? { targets: command.targets } : {}),
+        },
+      };
+}
+
+/** The approved plan, or for a call that nobody was asked about, one made now. */
+async function planOf(
+  tool: T.RunTests | T.RunChecks,
+  args: any,
+  extras: ToolExtras,
+): Promise<Extract<Execution, { by: "argv" }>> {
+  const { run } =
+    extras.plan ?? (await planVerification(tool, args, extras.ide));
+  if (run.by !== "argv") throw new Error("There is nothing to run.");
+  return run;
+}
+
 export const runTestsImpl: ToolImpl = async (args, extras) => {
   const max = readBudgetChars(
     extras.config.selectedModelByRole.chat?.contextLength,
   );
   if (args?.logId) return readLog(args, max);
-  const files = sanitizeRelativePaths(args?.files);
-  const name =
-    typeof args?.name === "string" && /^[\w .:\-/\[\]]{1,120}$/.test(args.name)
-      ? args.name
-      : undefined;
-  const { facts, cwd } = await projectFacts(extras.ide);
-  const cmd = testCommand(facts, files, name);
-  if (!cmd)
-    throw new ContinueError(
-      ContinueErrorReason.Unspecified,
-      "No test runner detected from the project's manifests. Ask the user for the command.",
-    );
-  return executeTests(cmd, cwd, max, extras);
+  const plan = await planOf(T.RunTests, args, extras);
+  return executeTests(plan, plan.cwd, max, extras);
 };
 
 export const runChecksImpl: ToolImpl = async (args, extras) => {
@@ -367,18 +492,8 @@ export const runChecksImpl: ToolImpl = async (args, extras) => {
     extras.config.selectedModelByRole.chat?.contextLength,
   );
   if (args?.logId) return readLog(args, max);
-  const kind = String(args?.kind ?? "") as VerifyKind;
-  if (!["typecheck", "lint", "build"].includes(kind))
-    throw new Error('kind must be "typecheck", "lint" or "build".');
-  const files = sanitizeRelativePaths(args?.files);
-  const { facts, cwd } = await projectFacts(extras.ide);
-  const cmd = checkCommand(facts, kind, files);
-  if (!cmd)
-    throw new ContinueError(
-      ContinueErrorReason.Unspecified,
-      `No ${kind} command found in the project's scripts/config. Ask the user for the command.`,
-    );
-  return execute(cmd, cwd, max, extras);
+  const plan = await planOf(T.RunChecks, args, extras);
+  return execute(plan, plan.cwd, max, extras);
 };
 
 const TEST_FILE =

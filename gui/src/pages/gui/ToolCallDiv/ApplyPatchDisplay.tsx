@@ -1,3 +1,4 @@
+import { patchPaths } from "core/edit/applyPatch/parse";
 import { useMemo } from "react";
 import { getStatusIcon } from "./utils";
 import { useAppSelector } from "../../../redux/hooks";
@@ -19,10 +20,7 @@ export function ApplyPatchDisplay({
   const lines = useMemo(() => {
     if (summary?.length) return summary;
     // While streaming, show the files named so far
-    return (patch ?? "")
-      .split("\n")
-      .filter((l) => /^\*\*\* (Update|Add) File:/.test(l))
-      .map((l) => l.replace(/^\*\*\* /, ""));
+    return patchPaths(patch);
   }, [summary, patch]);
 
   return (

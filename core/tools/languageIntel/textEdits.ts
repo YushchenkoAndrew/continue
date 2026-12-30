@@ -1,36 +1,61 @@
 import type { LanguageQueryTextEdit } from "../..";
 
-function offsetAt(
-  lineStarts: number[],
-  text: string,
-  line: number,
-  ch: number,
-) {
-  if (line >= lineStarts.length) return text.length;
-  const start = lineStarts[line];
-  const end = line + 1 < lineStarts.length ? lineStarts[line + 1] : text.length;
-  return Math.min(start + ch, end);
+/** Where each line begins and where its text ends, without the line break. */
+function linesOf(text: string): { start: number; end: number }[] {
+  const lines: { start: number; end: number }[] = [];
+  let start = 0;
+  for (const m of text.matchAll(/\r\n|\n|\r/g)) {
+    lines.push({ start, end: m.index });
+    start = m.index + m[0].length;
+  }
+  lines.push({ start, end: text.length });
+  return lines;
 }
 
-/** Apply provider edits (0-based line/character ranges) to file contents. */
+/**
+ * Apply provider edits (0-based line/character ranges) to file contents, as the protocol defines
+ * them: a column behind the end of a line is its end, several inserts at one place keep their order.
+ * Edits that do not fit the text (another version of the file) or overlap are refused.
+ */
 export function applyTextEdits(
   content: string,
   edits: LanguageQueryTextEdit[],
 ): string {
-  const lineStarts = [0];
-  for (let i = 0; i < content.length; i++) {
-    if (content[i] === "\n") lineStarts.push(i + 1);
-  }
-  const resolved = edits
+  const lines = linesOf(content);
+  const at = (line: number, character: number) => {
+    // "the whole file" is often given as the line after the last one
+    if (line === lines.length && character === 0) return content.length;
+    const l = lines[line];
+    if (!l || character < 0)
+      throw new Error(
+        `The language provider changes line ${line + 1}, and the file has ${lines.length}: it knows another version of the file. Nothing was changed.`,
+      );
+    return Math.min(l.start + character, l.end);
+  };
+  const sorted = edits
     .map((e) => ({
-      start: offsetAt(lineStarts, content, e.line, e.character),
-      end: offsetAt(lineStarts, content, e.endLine, e.endCharacter),
+      start: at(e.line, e.character),
+      end: at(e.endLine, e.endCharacter),
       text: e.newText,
     }))
-    .sort((a, b) => b.start - a.start); // apply back to front
-  let out = content;
-  for (const e of resolved) {
-    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    // the same replacement from two providers is one
+    .filter(
+      (e, i, all) =>
+        e.start === e.end ||
+        all.findIndex(
+          (o) => o.start === e.start && o.end === e.end && o.text === e.text,
+        ) === i,
+    )
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = "";
+  let done = 0;
+  for (const e of sorted) {
+    if (e.start < done || e.end < e.start)
+      throw new Error(
+        "The language provider returned edits that overlap. Nothing was changed.",
+      );
+    out += content.slice(done, e.start) + e.text;
+    done = e.end;
   }
-  return out;
+  return out + content.slice(done);
 }

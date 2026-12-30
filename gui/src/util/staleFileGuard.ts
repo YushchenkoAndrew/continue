@@ -1,5 +1,5 @@
 import type { IDE } from "core";
-import { resolveRelativePathInDir } from "core/util/ideUtils";
+import { findInWorkspace } from "core/util/workspacePath";
 import { joinPathsToUri } from "core/util/uri";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { perf } from "core/util/perfTrace";
@@ -77,11 +77,8 @@ async function resolve(
 ): Promise<string | undefined> {
   if (typeof filepath !== "string" || !filepath.trim()) return undefined;
   try {
-    return await resolveRelativePathInDir(
-      filepath,
-      ide,
-      await workspaceDirs(ide),
-    );
+    // the same file the edit resolves to, also for an absolute path
+    return (await findInWorkspace(filepath, ide, await workspaceDirs(ide))).uri;
   } catch {
     return undefined; // missing file etc.: nothing to guard
   }
@@ -160,7 +157,12 @@ export async function recordFileKnowledge(
       const filepath = args?.filepath;
       if (typeof filepath !== "string" || !filepath.trim()) return;
       const dirs = await workspaceDirs(ide);
-      if (dirs.length === 1) {
+      // written plainly, its place is known without asking for it first
+      if (
+        dirs.length === 1 &&
+        /^[\w-][^\\"'`]*$/.test(filepath) &&
+        !/(^|\/)\.\.?\/|^\w:/.test(filepath)
+      ) {
         const candidate = joinPathsToUri(dirs[0], filepath);
         const [exists, got] = await Promise.all([
           ide.fileExists(candidate),
@@ -171,7 +173,7 @@ export async function recordFileKnowledge(
         uri = candidate;
         pair = got;
       } else {
-        uri = await resolveRelativePathInDir(filepath, ide, dirs);
+        uri = await resolve(ide, filepath);
       }
     }
     if (!uri) return;

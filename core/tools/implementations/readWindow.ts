@@ -5,6 +5,7 @@ import { resolveInputPath } from "../../util/pathResolver";
 import { shortVersion } from "../../util/textHash";
 import { estimateTokens } from "../../util/tokenEstimate";
 import { getUriPathBasename } from "../../util/uri";
+import { readText } from "./readText";
 import { largeFileOutline, toBlockEdges } from "./largeFile";
 import {
   budgetOf,
@@ -45,7 +46,11 @@ export async function readWindowedFile(
   }
   throwIfFileIsSecurityConcern(resolved.displayPath);
 
-  const content = await extras.ide.readFile(resolved.uri);
+  const content = await readText(
+    extras.ide,
+    resolved.uri,
+    resolved.displayPath,
+  );
   const lines = splitLines(content);
   const total = lines.length;
   const budget = budgetOf(extras);

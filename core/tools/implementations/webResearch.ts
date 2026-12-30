@@ -37,6 +37,22 @@ async function withTimeout<T>(
   }
 }
 
+/** As much of a page as is used; the rest is not waited for. */
+async function bodyOf(resp: any): Promise<{ text: string; cut: boolean }> {
+  if (!resp.body?.[Symbol.asyncIterator]) {
+    const text: string = await resp.text();
+    return { text: text.slice(0, MAX_BYTES), cut: text.length > MAX_BYTES };
+  }
+  const decoder = new TextDecoder();
+  let text = "";
+  for await (const chunk of resp.body) {
+    text += decoder.decode(chunk, { stream: true });
+    if (text.length > MAX_BYTES)
+      return { text: text.slice(0, MAX_BYTES), cut: true };
+  }
+  return { text: text + decoder.decode(), cut: false };
+}
+
 function unwrapDdgUrl(href: string): string {
   try {
     const u = new URL(
@@ -79,8 +95,13 @@ export async function searchDuckDuckGo(
       throw new Error(
         `Search failed: HTTP ${resp.status}. Do not retry immediately.`,
       );
-    const text = await resp.text();
-    return text.slice(0, MAX_BYTES);
+    const { text } = await bodyOf(resp);
+    // instead of results: a page that asks whether a person is searching
+    if (resp.status === 202 || /anomaly-modal|anomaly\.js/.test(text))
+      throw new Error(
+        "The search engine did not answer this search (too many requests from this address). It says nothing about whether there are results. Do not retry immediately; fetch_url a known documentation URL, or go on without it.",
+      );
+    return text;
   });
 
   const $ = cheerio.load(html);
@@ -232,7 +253,15 @@ export const fetchUrlImpl: ToolImpl = async (args, extras) => {
       `Unsupported content type "${type}"; only text pages are supported.`,
     );
   }
-  const raw = (await resp.text()).slice(0, MAX_BYTES);
+  // the time limit is for the page, not only for its first byte
+  const { text: raw, cut } = await withTimeout(FETCH_TIMEOUT_MS, (signal) =>
+    Promise.race([
+      bodyOf(resp),
+      new Promise<never>((_, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("timeout"))),
+      ),
+    ]),
+  );
 
   let title = url.pathname;
   let text = raw;
@@ -254,7 +283,9 @@ export const fetchUrlImpl: ToolImpl = async (args, extras) => {
   const more =
     offset + slice.length < text.length
       ? `\n\n[truncated at char ${offset + slice.length} of ${text.length}; pass offset=${offset + slice.length} to continue]`
-      : "";
+      : cut
+        ? `\n\n[The page is longer than ${MAX_BYTES / 1e6} MB; the rest was not loaded.]`
+        : "";
 
   return [
     {

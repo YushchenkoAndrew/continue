@@ -17,6 +17,7 @@ import { reviewOperation } from "core/edit/journal/review";
 import { stripImages } from "core/util/messageContent";
 import { StageTimer } from "core/util/stageTimer";
 import { getLastNPathParts } from "core/util/uri";
+import { editorQueue } from "../editorQueue";
 import { editOutcomeTracker } from "../../extension/EditOutcomeTracker";
 import {
   ChangeContext,
@@ -179,8 +180,49 @@ export class VerticalDiffManager {
     if (!review || !this.fileUriToHandler.has(fileUri)) return undefined;
     return {
       toolCallId: review.change.toolCallId,
+      streamId: review.handler.streamId,
       streaming: review.handler.streaming,
     };
+  }
+
+  /** A model is writing into some file right now: the user has to be able to stop it. */
+  get isStreaming(): boolean {
+    return [...this.fileUriToHandler.values()].some((h) => h.streaming);
+  }
+
+  /**
+   * Drops a diff that could not be drawn, and says nobody that it was decided. Resolves to whether
+   * the file is as it was before.
+   */
+  async abandon(fileUri: string): Promise<boolean> {
+    const review = this.reviews.get(fileUri);
+    const handler = this.fileUriToHandler.get(fileUri);
+    this.reviews.delete(fileUri);
+    this.fileUriToHandler.delete(fileUri);
+    handler?.abandon();
+    const document = vscode.workspace.textDocuments.find((d) =>
+      URI.equal(d.uri.toString(), fileUri),
+    );
+    if (!review || !document) return false;
+    if (document.getText() === review.before) return true;
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(
+      document.uri,
+      new vscode.Range(0, 0, document.lineCount, 0),
+      review.before,
+    );
+    await vscode.workspace.applyEdit(edit);
+    return document.getText() === review.before;
+  }
+
+  /** The editor of this file, active. */
+  private async editorOf(fileUri: string | undefined) {
+    const active = vscode.window.activeTextEditor;
+    if (!fileUri || URI.equal(active?.document.uri.toString() ?? "", fileUri))
+      return active;
+    return vscode.window.showTextDocument(vscode.Uri.parse(fileUri), {
+      preview: false,
+    });
   }
 
   /** Accept or reject what is left of a review. Resolves once the document shows the result. */
@@ -266,6 +308,11 @@ export class VerticalDiffManager {
     fileUri?: string,
     index?: number,
   ) {
+    const decide = () => this.decideBlock(accept, fileUri, index);
+    return this.isStreaming ? decide() : editorQueue.run(decide);
+  }
+
+  private async decideBlock(accept: boolean, fileUri?: string, index?: number) {
     if (!fileUri) {
       const activeEditor = vscode.window.activeTextEditor;
       if (!activeEditor) {
@@ -315,11 +362,13 @@ export class VerticalDiffManager {
     instant: boolean,
     streamId: string,
     toolCallId?: string,
+    /** The file it is for; without it the active one. */
+    target?: string,
   ) {
     vscode.commands.executeCommand("setContext", "continue.diffVisible", true);
 
     // Get the current editor fileUri/range
-    let editor = vscode.window.activeTextEditor;
+    let editor = await this.editorOf(target);
     if (!editor) {
       return;
     }
@@ -404,20 +453,21 @@ export class VerticalDiffManager {
     oldContent: string,
     newContent: string,
     streamId: string,
-    toolCallId?: string,
+    toolCallId: string | undefined,
+    target: string,
   ) {
-    const open = vscode.window.activeTextEditor?.document.uri.toString();
-    if (open && this.getHandlerForFile(open)) {
-      await this.clearForfileUri(open, false);
+    if (this.getHandlerForFile(target)) {
+      await this.clearForfileUri(target, false);
     }
     vscode.commands.executeCommand("setContext", "continue.diffVisible", true);
 
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      return;
-    }
-
-    const fileUri = editor.document.uri.toString();
+    const editor = await this.editorOf(target);
+    const fileUri = editor?.document.uri.toString();
+    if (!editor || !fileUri || !URI.equal(fileUri, target))
+      throw new Error("the file could not be shown in the editor");
+    // read again, as time has passed since the change was worked out
+    if (editor.document.getText() !== oldContent)
+      throw new Error("the file was changed at the same moment");
 
     const timer = new StageTimer("instantApplyDiff");
     const myersDiffs = myersDiff(oldContent, newContent);
@@ -443,10 +493,8 @@ export class VerticalDiffManager {
       },
     );
 
-    if (!diffHandler) {
-      console.warn("Issue occurred while creating vertical diff handler");
-      return;
-    }
+    if (!diffHandler)
+      throw new Error("another file became active at the same moment");
 
     await diffHandler.reapplyWithMyersDiff(myersDiffs);
     timer.mark("edit+decorate");

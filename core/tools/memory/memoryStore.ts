@@ -42,6 +42,10 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{20,}/,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
   /\b(api[_-]?key|secret|token|passw(or)?d|pwd|credential)s?\b\s*[:=]\s*["']?[^\s"']{6,}/i,
+  /\b[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD)=["']?[^\s"']{4,}/,
+  /--?(?:password|passwd|token|secret|api-?key)[ =]["']?[^\s"'-][^\s"']{5,}/i,
+  /\b(?:Bearer|Basic)\s+(?=\S*\d)[A-Za-z0-9._~+/-]{8,}=*/i,
+  /(?<=:\/\/[^\s:@/]+:)[^\s@/]{3,}(?=@)/,
   /\b[A-Fa-f0-9]{40,}\b/,
   /\b[A-Za-z0-9+/]{48,}={0,2}/,
 ];

@@ -24,7 +24,10 @@ export function RunTerminalCommand(props: RunTerminalCommandToolCallProps) {
     "completed";
   if (isRunning) {
     statusType = "running";
-  } else if (isErrored || statusMessage?.includes("failed")) {
+  } else if (
+    isErrored ||
+    /failed|timed out|signal|cancelled/.test(statusMessage)
+  ) {
     statusType = "failed";
   } else if (statusMessage?.includes("background")) {
     statusType = "background";

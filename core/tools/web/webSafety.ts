@@ -33,8 +33,16 @@ export function isPrivateIp(ip: string): boolean {
   if (net.isIPv6(ip)) {
     const l = ip.toLowerCase();
     if (l === "::1" || l === "::") return true;
-    const mapped = l.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    const mapped = l.match(/^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/);
     if (mapped) return isPrivateIp(mapped[1]);
+    // the same the way a URL writes it: ::ffff:127.0.0.1 becomes ::ffff:7f00:1
+    const hex = l.match(
+      /^(?:::ffff:|64:ff9b::|::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+    );
+    if (hex) {
+      const [a, b] = [parseInt(hex[1], 16), parseInt(hex[2], 16)];
+      return isPrivateIp([a >> 8, a & 255, b >> 8, b & 255].join("."));
+    }
     return /^f[cd]/.test(l) || /^fe[89ab]/.test(l);
   }
   return true; // not an IP: caller must resolve first

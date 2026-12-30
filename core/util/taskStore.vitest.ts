@@ -6,7 +6,10 @@ import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { clearRepoCache } from "../git/gitCore";
-import { createLedger, TaskLedger } from "./taskLedger";
+import { validateEntryText } from "../tools/memory/memoryStore";
+import { operationKey } from "./evidence";
+import { digestArgs } from "./runtimeState";
+import { createLedger, recordOp, TaskLedger } from "./taskLedger";
 
 const tmp = fs.realpathSync(
   fs.mkdtempSync(path.join(os.tmpdir(), "taskstore-")),
@@ -54,6 +57,44 @@ describe("task store", () => {
     expect(workspaceIdOf(["file:///b", "file:///a/"])).toBe(
       workspaceIdOf(["file:///a", "file:///b"]),
     );
+  });
+
+  it("a password in a command or an address does not reach the disk", () => {
+    const t = make("secrets");
+    const commands = [
+      `curl -H "Authorization: Bearer s3cr3t.abc123" http://x`,
+      "PGPASSWORD=s3cr3tpw psql",
+      "psql postgres://me:s3cr3tpw@db/x",
+      "mysql --password s3cr3tpw",
+      "API_KEY='s3cr3tpw' npm test",
+    ];
+    for (const command of commands) {
+      recordOp(
+        t,
+        {
+          key: operationKey("run_terminal_command", { command }),
+          tool: "run_terminal_command",
+          target: command,
+          summary: `ran ${command}`,
+          status: "completed",
+        } as any,
+        1,
+      );
+      expect(digestArgs("run_terminal_command", { command })).not.toContain(
+        "s3cr3t",
+      );
+    }
+    saveTask(t);
+    expect(fs.readFileSync(file("secrets"), "utf8")).not.toContain("s3cr3t");
+    // in memory a repeat is still recognised
+    expect(t.ops[1].key).toContain("PGPASSWORD=s3cr3tpw");
+    for (const fine of [
+      "maxTokens: 100000 is the default",
+      "Use Bearer authentication for the API",
+      "npm run test -- --token-limit 5",
+      "http://localhost:11434/v1",
+    ])
+      expect(validateEntryText(fine), fine).toBeUndefined();
   });
 
   it("an older state never replaces a newer one", () => {

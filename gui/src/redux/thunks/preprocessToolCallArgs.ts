@@ -7,14 +7,26 @@ import {
   setProcessedToolCallArgs,
   updateToolCallOutput,
 } from "../slices/sessionSlice";
+import { perf } from "core/util/perfTrace";
+import { categoryOf, toolHealth } from "core/util/toolHealth";
+import {
+  afterRepeatedFailures,
+  recordFailedEdit,
+  repeatedFailedEditRefusal,
+} from "../../util/failedEditGuard";
+import { boundMessage, failedBeforeRun } from "../../util/taskExecution";
+import { failureText, isAlreadyDone } from "../../util/toolFailure";
 import { truncatedArgsMessage } from "../../util/truncatedToolCall";
-import { AppThunkDispatch } from "../store";
+import { selectActiveTools } from "../selectors/selectActiveTools";
+import { AppThunkDispatch, RootState } from "../store";
 
 export async function preprocessToolCalls(
   dispatch: AppThunkDispatch,
   ideMessenger: IIdeMessenger,
   generatedToolCalls: ToolCallState[],
+  getState: () => RootState,
 ): Promise<void> {
+  const { id: sessionId } = getState().session;
   // Tool call pre-processing
   await Promise.all(
     generatedToolCalls.map(async (tcState) => {
@@ -35,14 +47,27 @@ export async function preprocessToolCalls(
             ],
           }),
         );
+        toolHealth.because(sessionId, tcState.toolCallId, "invalid-arguments");
+        failedBeforeRun(sessionId, tcState, truncated.split(".")[0]);
         return;
       }
+      const name = tcState.toolCall.function.name;
+      // the same edit again, with nothing changed since it failed: say that, not the same error
+      const again = await repeatedFailedEditRefusal(
+        ideMessenger.ide,
+        sessionId,
+        getState().session.history,
+        tcState.toolCallId,
+        name,
+        tcState.parsedArgs,
+      );
       let errorReason: ContinueErrorReason | undefined = undefined;
       let errorMessage: string | undefined = undefined;
       let preprocessedArgs: Record<string, unknown> | undefined = undefined;
       const result = await ideMessenger.request("tools/preprocessArgs", {
         toolName: tcState.toolCall.function.name,
         args: tcState.parsedArgs,
+        toolCallId: tcState.toolCallId,
       });
       if (result.status === "success") {
         preprocessedArgs = result.content.preprocessedArgs;
@@ -53,6 +78,31 @@ export async function preprocessToolCalls(
         errorReason = ContinueErrorReason.Unknown;
       }
       if (errorReason) {
+        toolHealth.because(
+          sessionId,
+          tcState.toolCallId,
+          categoryOf(errorReason),
+        );
+        const message = errorMessage ?? "the arguments are not valid";
+        perf.count(sessionId, "toolErrors");
+        failedBeforeRun(sessionId, tcState, message);
+        if (!isAlreadyDone(message))
+          await recordFailedEdit(
+            ideMessenger.ide,
+            sessionId,
+            tcState.toolCallId,
+            name,
+            tcState.parsedArgs,
+          );
+        const instead = isAlreadyDone(message)
+          ? undefined
+          : afterRepeatedFailures(
+              sessionId,
+              getState().session.history,
+              name,
+              tcState.parsedArgs,
+              selectActiveTools(getState()).map((t) => t.function.name),
+            );
         dispatch(
           errorToolCall({
             toolCallId: tcState.toolCallId,
@@ -66,7 +116,13 @@ export async function preprocessToolCalls(
                 icon: "problems",
                 name: "Invalid Tool Call",
                 description: "",
-                content: `${tcState.toolCall.function.name} failed because the arguments were invalid, with the following message: ${errorMessage}\n\nPlease try something else or request further instructions.`,
+                content: failureText(
+                  name,
+                  [boundMessage(sessionId, message), again, instead]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                  categoryOf(errorReason),
+                ),
                 hidden: false,
               },
             ],

@@ -4,12 +4,14 @@ import { memo, useState } from "react";
 import { useAppSelector } from "../../../redux/hooks";
 import { RootState } from "../../../redux/store";
 import { describeActivity } from "../../../util/toolSummary";
+import { ApprovalCard } from "./ApprovalCard";
 import { ActivityItem, ActivityNode } from "./ActivityItem";
 import FunctionSpecificToolCallDiv from "./FunctionSpecificToolCallDiv";
 import { GroupedToolCallHeader } from "./GroupedToolCallHeader";
 import { McpAppRenderer } from "./MCPAppRenderer";
 import { TestResultPanel } from "./TestResultPanel";
 import { ToolCallDisplay } from "./ToolCallDisplay";
+import { useWaitingFor } from "./useWaitingFor";
 import { getStatusIcon } from "./utils";
 
 // Tools whose own UI is the point (a diff, a checklist, a question form): it is the body of
@@ -54,6 +56,8 @@ export const ToolCallDiv = memo(function ToolCallDiv({
     (state: RootState) => state.config.config.tools,
   );
 
+  const waitingFor = useWaitingFor();
+
   if (!toolCallStates?.length) return null;
 
   const isStreamingComplete = toolCallStates.every(
@@ -83,6 +87,19 @@ export const ToolCallDiv = memo(function ToolCallDiv({
           >
             <McpAppRenderer toolCallState={toolCallState} />
           </ToolCallDisplay>
+        </ActivityNode>
+      );
+    }
+
+    const waiting = waitingFor(toolCallState);
+    if (waiting) {
+      return (
+        <ActivityNode status="pending">
+          <ApprovalCard
+            call={toolCallState}
+            historyIndex={historyIndex}
+            waiting={waiting}
+          />
         </ActivityNode>
       );
     }

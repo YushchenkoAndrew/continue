@@ -1,3 +1,4 @@
+import type { ApplyState } from "core";
 import { Core } from "core/core";
 import { DataLogger } from "core/data/log";
 import { myersDiff } from "core/diff/myers";
@@ -6,9 +7,26 @@ import { ContinueGUIWebviewViewProvider } from "../ContinueGUIWebviewViewProvide
 import { editOutcomeTracker } from "../extension/EditOutcomeTracker";
 import { VsCodeIde } from "../VsCodeIde";
 
+import { editorQueue } from "./editorQueue";
 import { recordReview, VerticalDiffManager } from "./vertical/manager";
 
+/** Decides a diff. Waits for a change that is just being written to another file, but not for a model. */
 export async function processDiff(
+  ...args: Parameters<typeof decideDiff>
+): Promise<void> {
+  const [action, sidebar, , core, verticalDiffManager] = args;
+  if (action === "reject") {
+    // this is so that IDE reject diff command can also cancel apply
+    core.invoke("cancelApply", undefined);
+  }
+  const closed = verticalDiffManager.isStreaming
+    ? await decideDiff(...args)
+    : await editorQueue.run(() => decideDiff(...args));
+  // the chat may answer this with the next edit
+  if (closed) await sidebar.webviewProtocol.request("updateApplyState", closed);
+}
+
+async function decideDiff(
   action: "accept" | "reject",
   sidebar: ContinueGUIWebviewViewProvider,
   ide: VsCodeIde,
@@ -17,7 +35,7 @@ export async function processDiff(
   newFileUri?: string,
   streamId?: string,
   toolCallId?: string,
-) {
+): Promise<ApplyState | undefined> {
   let newOrCurrentUri = newFileUri;
   if (!newOrCurrentUri) {
     const currentFile = await ide.getCurrentFile();
@@ -37,10 +55,6 @@ export async function processDiff(
     streamId = verticalDiffManager.getStreamIdForFile(newOrCurrentUri);
   }
 
-  if (action === "reject") {
-    // this is so that IDE reject diff command can also cancel apply
-    core.invoke("cancelApply", undefined);
-  }
   const handler = verticalDiffManager.getHandlerForFile(newOrCurrentUri);
   // Clear vertical diffs depending on action; the history entry is written after saving
   const review = await verticalDiffManager.clearForfileUri(
@@ -91,7 +105,7 @@ export async function processDiff(
         .join("\n");
     }
 
-    await sidebar.webviewProtocol.request("updateApplyState", {
+    return {
       fileContent: postSaveContent, // Use post-save content
       filepath: newOrCurrentUri,
       streamId,
@@ -100,7 +114,7 @@ export async function processDiff(
       toolCallId,
       outcome: handlerOutcome,
       autoFormattingDiff, // Include autoformatting diff
-    });
+    };
   } else {
     // Save the file even if no streamId
     await ide.saveFile(newOrCurrentUri);

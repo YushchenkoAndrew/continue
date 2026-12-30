@@ -140,7 +140,10 @@ export function buildContinuationNote(params: {
   );
 }
 
-/** Remove the "  12| " prefixes added by numbered reads, if the text has them on every line. */
+/**
+ * Remove the "  12| " prefixes added by numbered reads: when every line has one and they count up,
+ * as a read does. Text that only looks like it stays as it is.
+ */
 export function stripLineNumberPrefixes(text: string): string {
   const lines = text.split("\n");
   const prefix = /^\s*\d+\| ?/;
@@ -148,5 +151,7 @@ export function stripLineNumberPrefixes(text: string): string {
   if (nonEmpty.length === 0 || !nonEmpty.every((l) => prefix.test(l))) {
     return text;
   }
+  const numbers = nonEmpty.map((l) => parseInt(l, 10));
+  if (numbers.some((n, i) => i > 0 && n <= numbers[i - 1])) return text;
   return lines.map((l) => l.replace(prefix, "")).join("\n");
 }

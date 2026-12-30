@@ -42,7 +42,7 @@ export const updateProjectMemoryTool: Tool = {
       "Add, update or remove one short fact (never code, secrets or file contents). Mark status verified only if you checked it in the code.",
     parameters: {
       type: "object",
-      required: ["section", "text"],
+      required: ["section"],
       properties: {
         op: {
           type: "string",
@@ -59,7 +59,10 @@ export const updateProjectMemoryTool: Tool = {
             "limitations",
           ],
         },
-        text: { type: "string", description: "The fact (max 300 chars)" },
+        text: {
+          type: "string",
+          description: "The fact (max 300 chars); for add and update",
+        },
         status: { type: "string", enum: ["verified", "assumed"] },
         match: {
           type: "string",

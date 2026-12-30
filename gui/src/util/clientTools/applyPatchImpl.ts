@@ -1,5 +1,6 @@
 import { planPatchFromIde } from "core/edit/applyPatch/planFromIde";
 import { applyForEditTool } from "../../redux/thunks/handleApplyStateUpdate";
+import { noteProposal } from "../proposedEdits";
 import { ClientToolImpl } from "./callClientTool";
 import { applyAsTransaction, startMultiFileApply } from "./multiFileApply";
 
@@ -27,6 +28,8 @@ export const applyPatchImpl: ClientToolImpl = async (
     extras,
   );
   if (together) return together;
+  // reviewed one after the other: the card still names all of them
+  await noteProposal(toolCallId, pending, { isWhole: true }, extras);
   const first = startMultiFileApply(toolCallId, pending);
   void extras.dispatch(applyForEditTool(first));
   return { respondImmediately: false, output: undefined };

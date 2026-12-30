@@ -1,3 +1,4 @@
+import { decisions } from "../editEngine/decisions";
 import { describeTransaction } from "../editEngine/describe";
 import { getEditEngine } from "../editEngine/EditEngineService";
 import { withTask } from "../taskHistory/context";
@@ -149,6 +150,26 @@ export class VsCodeMessenger {
 
       await applyManager.applyToFile(data);
     });
+
+    decisions.notify = async (toolCallId, waiting) => {
+      const told = this.webviewProtocol.webview
+        ? await Promise.race([
+            this.webviewProtocol.request(
+              "edit/awaiting",
+              { toolCallId, waiting },
+              false,
+            ),
+            new Promise<undefined>((r) => setTimeout(r, 2000)),
+          ])
+        : undefined;
+      return told ?? "nobody";
+    };
+    this.onWebview("edit/decide", ({ data }) => {
+      decisions.decide(data.toolCallId, data.accept);
+    });
+    this.onWebview("edit/review", ({ data }) =>
+      decisions.review(data.toolCallId),
+    );
 
     this.onWebview("applyTransaction", async ({ data }) => {
       for (const f of data.files) {

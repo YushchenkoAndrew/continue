@@ -1,4 +1,6 @@
+import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { cancelVerification } from "core/tools/implementations/verification";
+import { testResultOf } from "core/tools/verification/testResult";
 import { startingPoints } from "core/tools/projectIndex/startingPoints";
 import type { ServerSupport } from "core/llm/serverSupport";
 import { getTaskJournal } from "core/edit/journal";
@@ -12,7 +14,8 @@ import {
   Tool,
 } from "core";
 import { getBaseToolDefinitions, serializeTool } from "core/tools";
-import { callTool } from "core/tools/callTool";
+import { checkCall, runCall } from "core/tools/approval/boundary";
+import { claimPlan, dropPlan } from "core/tools/approval/registry";
 import { grepSearchTool } from "core/tools/definitions";
 import {
   loadTask,
@@ -131,6 +134,11 @@ export function createReplay(tmp: string) {
       "export class RequestsService {\n  details(id: number) {\n    return { output: String(id) };\n  }\n}\n",
     );
     fs.writeFileSync(path.join(repo, "a.ts"), "// filler\n");
+    // the project says how its tests are run
+    fs.writeFileSync(
+      path.join(repo, "package.json"),
+      '{ "name": "shop", "devDependencies": { "jest": "29" } }\n',
+    );
     git("init", "-q", "-b", "main");
     git("add", "-A");
     git("commit", "-q", "-m", "feat: request details");
@@ -269,6 +277,8 @@ export function createReplay(tmp: string) {
     callId: undefined as ((n: number) => string) | undefined,
     /** What the test runner prints; a function looks at the repository first. */
     testResult: "Tests: 1 failed, 1 total" as string | (() => string),
+    /** The result of a run as core gives it, next to its text. */
+    structuredTests: false,
     /** `run_tests` starts the project's own runner instead. */
     realTests: false,
     fail: undefined as ((name: string) => string | undefined) | undefined,
@@ -362,16 +372,22 @@ export function createReplay(tmp: string) {
         setWorkspaceWatched(true);
         return evidenceVersion(ide, d?.since);
       },
-      "tools/call": async ({ toolCall, ledgerId, policies }) => {
+      "tools/call": async ({ toolCall, ledgerId, policies, approval }) => {
         const name = toolCall.function.name;
         const args = JSON.parse(toolCall.function.arguments);
+        // the approval is checked as in core also where the run itself is made up
+        const madeUp = name === "run_tests" && !world.realTests;
+        if (madeUp) {
+          const claim = await claimPlan(name, args, ide, toolCall.id, approval);
+          if ("ask" in claim) return { contextItems: [], ask: claim.ask };
+        }
         world.executed.push([name, args]);
         world.timeline.push(["start", name, args]);
         await world.delay?.(name, args);
         world.timeline.push(["end", name, args]);
         const problem = world.fail?.(name);
         if (problem) return { contextItems: [], errorMessage: problem };
-        if (name === "run_tests" && !world.realTests) {
+        if (madeUp) {
           const result =
             typeof world.testResult === "string"
               ? world.testResult
@@ -382,13 +398,26 @@ export function createReplay(tmp: string) {
               {
                 name: "Verification",
                 description: "",
+                ...(world.structuredTests && {
+                  testResult: testResultOf({
+                    command: `npx jest ${args.files}`,
+                    cwd: tmp,
+                    runner: "jest",
+                    exitCode: passed ? 0 : 1,
+                    signal: null,
+                    startedAt: Date.now() - 1000,
+                    finishedAt: Date.now(),
+                    stdout: result,
+                    stderr: "",
+                  }),
+                }),
                 content: `npx jest ${args.files} → ${passed ? "PASSED" : "FAILED (exit 1)"} in 1.0s\n${result}`,
               },
             ],
           };
         }
         const tool = tools.find((t) => t.function.name === name)!;
-        const result = await callTool(tool, toolCall, {
+        const extras = {
           ide,
           tool,
           ledgerId,
@@ -403,22 +432,28 @@ export function createReplay(tmp: string) {
               chat: { contextLength: world.contextLength },
             },
           },
-        } as any);
+        } as any;
+        const result = await runCall(tool, toolCall, extras, approval);
+        if ("ask" in result) return result;
         if (!tool.readonly) await toolChangedWorkspace(ide, name, args);
         return result;
       },
       "context/affected": async () => ({ affected: [], importers: 0 }),
       // as core does it: checks and rewrites the arguments of an edit, or refuses it
-      "tools/preprocessArgs": async ({ toolName, args }) => {
+      "tools/preprocessArgs": async ({ toolName, args, toolCallId }) => {
         const tool = TOOLS.find((t) => t.function.name === toolName);
         try {
           return {
-            preprocessedArgs: await tool?.preprocessArgs?.(args, { ide }),
+            preprocessedArgs:
+              tool && (await checkCall(tool, args, ide, toolCallId)),
           };
         } catch (e) {
           return {
             preprocessedArgs: undefined,
-            errorReason: undefined,
+            errorReason:
+              e instanceof ContinueError
+                ? e.reason
+                : ContinueErrorReason.Unknown,
             errorMessage: e instanceof Error ? e.message : String(e),
           };
         }
@@ -460,15 +495,21 @@ export function createReplay(tmp: string) {
     };
     const original = m.request.bind(m);
     m.request = (async (type: string, data: any) =>
-      handlers[type]
-        ? { status: "success", done: true, content: await handlers[type](data) }
-        : original(type as any, data).catch((e: Error) => ({
-            status: "error",
-            error: e.message,
-          }))) as any;
+      // a handler that throws is an answer with an error, as in the real messenger
+      (handlers[type]
+        ? handlers[type](data).then((content) => ({
+            status: "success",
+            done: true,
+            content,
+          }))
+        : original(type as any, data)
+      ).catch((e: Error) => ({ status: "error", error: e.message }))) as any;
     const post = m.post.bind(m);
     m.post = ((type: any, data: any) => {
-      if (type === "tools/cancel") cancelVerification(data.toolCallId);
+      if (type === "tools/cancel") {
+        cancelVerification(data.toolCallId);
+        dropPlan(data.toolCallId);
+      }
       return post(type, data);
     }) as any;
     initTaskExecution(m);

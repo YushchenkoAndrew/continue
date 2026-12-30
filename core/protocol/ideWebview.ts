@@ -28,6 +28,9 @@ export type ToIdeFromWebviewProtocol = ToIdeFromWebviewOrCoreProtocol & {
   applyToFile: [ApplyToFilePayload, void];
   /** Several files changed as one step: shown together, then applied or not at all. */
   applyTransaction: [ApplyTransactionPayload, ApplyTransactionResponse];
+  /** The answer to "edit/awaiting", and a look at the diff again. */
+  "edit/decide": [{ toolCallId: string; accept: boolean }, void];
+  "edit/review": [{ toolCallId: string }, void];
   "taskHistory/list": [
     { allWorkspaces?: boolean; status?: TaskStatus; query?: string },
     TaskSummary[],
@@ -87,6 +90,14 @@ export type ToIdeFromWebviewProtocol = ToIdeFromWebviewOrCoreProtocol & {
 
 export type ToWebviewFromIdeProtocol = ToWebviewFromIdeOrCoreProtocol & {
   setInactive: [undefined, void];
+  /**
+   * A change of the agent waits for a yes or no, or does not wait any more. The chat answers
+   * whether it can ask: "gone" when the call was stopped or belongs to another chat.
+   */
+  "edit/awaiting": [
+    { toolCallId: string; waiting: boolean },
+    "asked" | "gone" | undefined,
+  ];
   newSessionWithPrompt: [{ prompt: string }, void];
   userInput: [{ input: string }, void];
   focusContinueInput: [undefined, void];

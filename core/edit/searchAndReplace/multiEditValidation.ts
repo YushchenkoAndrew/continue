@@ -14,7 +14,7 @@ export function validateMultiEdit(args: unknown): {
   if (typeof args !== "object" || !args || !("edits" in args)) {
     throw new ContinueError(
       ContinueErrorReason.MultiEditEditsArrayRequired,
-      "invalid multi-edit args",
+      "edits is missing: a list of { old_string, new_string }",
     );
   }
 
@@ -22,7 +22,7 @@ export function validateMultiEdit(args: unknown): {
   if (!Array.isArray(args.edits)) {
     throw new ContinueError(
       ContinueErrorReason.MultiEditEditsArrayRequired,
-      "edits array is required",
+      "edits has to be a list: [{ old_string, new_string }, ...]",
     );
   }
   const { edits } = args;
@@ -34,9 +34,26 @@ export function validateMultiEdit(args: unknown): {
     );
   }
 
+  // an edit that changes nothing does not stop the others
+  const changes = edits.filter(
+    (e) =>
+      typeof e?.old_string !== "string" ||
+      typeof e?.new_string !== "string" ||
+      e.old_string !== e.new_string,
+  );
+  if (changes.length > 0 && changes.length < edits.length) {
+    return validateMultiEdit({ edits: changes });
+  }
+
   // Validate each individual edit
   for (let i = 0; i < edits.length; i++) {
     const edit = edits[i];
+    if (typeof edit !== "object" || !edit) {
+      throw new ContinueError(
+        ContinueErrorReason.MultiEditEditsArrayRequired,
+        `edit at index ${i} has to be an object with old_string and new_string`,
+      );
+    }
 
     // Use existing single edit validation
     validateSingleEdit(edit.old_string, edit.new_string, edit.replace_all, i);

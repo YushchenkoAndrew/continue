@@ -1,6 +1,7 @@
 /** Pure helpers for on-demand verification: intent gate, command selection, output condensing. */
 
 import { stripAnsi } from "../../util/ansi";
+import { commandText } from "../approval/plan";
 import type { TestRunner } from "./testResult";
 
 export type VerifyKind = "typecheck" | "lint" | "build";
@@ -39,13 +40,38 @@ export const NOT_REQUESTED_MESSAGE =
 export interface Command {
   cmd: string;
   args: string[];
+  /** The same as text, as it would be typed. */
   label: string;
   /** Which test runner it starts, if that is known. */
   runner?: TestRunner;
+  /** What of the request is in the command: the files (or packages) and the filter for names. */
+  targets?: string[];
+  filter?: string;
+  /** The script of package.json it goes through. */
+  script?: string;
+  /** What of the request is not in it, in words for the user. */
+  leftOut?: string[];
 }
 
+const command = (
+  cmd: string,
+  args: string[],
+  more: Omit<Command, "cmd" | "args" | "label"> = {},
+): Command => ({
+  cmd,
+  args,
+  label: commandText(cmd, args, process.platform === "win32"),
+  ...more,
+});
+
 export interface ProjectFacts {
-  pkg?: { scripts?: Record<string, string>; deps: string[] };
+  pkg?: {
+    name?: string;
+    scripts?: Record<string, string>;
+    deps: string[];
+    /** The settings of Jest that are in package.json. */
+    jest?: unknown;
+  };
   lockfile?: "pnpm-lock.yaml" | "yarn.lock" | "bun.lockb" | "package-lock.json";
   has: Set<string>; // root file names present
   pythonDeps: string[];
@@ -69,7 +95,7 @@ function scriptCmd(
     runner === "yarn"
       ? [script, ...extra]
       : ["run", script, ...(extra.length ? ["--", ...extra] : [])];
-  return { cmd: runner, args, label: `${runner} ${args.join(" ")}` };
+  return command(runner, args, { script });
 }
 
 function nodeTestRunner(f: ProjectFacts): "vitest" | "jest" | undefined {
@@ -110,29 +136,28 @@ export function testCommand(
   files: string[],
   name?: string,
 ): Command | undefined {
+  const asked = { targets: files, ...(name ? { filter: name } : {}) };
   if (f.pkg) {
     const runner = nodeTestRunner(f);
     if (files.length || name) {
       const script = runner && scriptForKind(f, files, runner);
+      const filter = name ? ["-t", name] : [];
       if (script)
         return {
-          ...scriptCmd(f, script, [...files, ...(name ? ["-t", name] : [])]),
+          ...scriptCmd(f, script, [...files, ...filter]),
           runner,
+          ...asked,
         };
       if (runner === "vitest")
-        return {
-          cmd: "npx",
-          args: ["vitest", "run", ...files, ...(name ? ["-t", name] : [])],
-          label: `npx vitest run ${files.join(" ")}`,
+        return command("npx", ["vitest", "run", ...files, ...filter], {
           runner,
-        };
+          ...asked,
+        });
       if (runner === "jest")
-        return {
-          cmd: "npx",
-          args: ["jest", ...files, ...(name ? ["-t", name] : [])],
-          label: `npx jest ${files.join(" ")}`,
+        return command("npx", ["jest", ...files, ...filter], {
           runner,
-        };
+          ...asked,
+        });
     }
     if (f.pkg.scripts?.test)
       return {
@@ -141,6 +166,14 @@ export function testCommand(
         runner: new RegExp(`\\b${runner}\\b`).test(f.pkg.scripts.test)
           ? runner
           : undefined,
+        targets: files,
+        ...(name
+          ? {
+              leftOut: [
+                `The filter "${name}" is not used: it is not known how the test script takes one.`,
+              ],
+            }
+          : {}),
       };
   }
   if (
@@ -148,19 +181,11 @@ export function testCommand(
     f.has.has("pytest.ini") ||
     f.has.has("tox.ini")
   ) {
-    return {
-      cmd: "python",
-      args: [
-        "-m",
-        "pytest",
-        "-q",
-        "-x",
-        ...files,
-        ...(name ? ["-k", name] : []),
-      ],
-      label: `python -m pytest ${files.join(" ")}`,
-      runner: "pytest",
-    };
+    return command(
+      "python",
+      ["-m", "pytest", "-q", "-x", ...files, ...(name ? ["-k", name] : [])],
+      { runner: "pytest", ...asked },
+    );
   }
   if (f.goModule) {
     const pkgs = [
@@ -170,24 +195,40 @@ export function testCommand(
         ),
       ),
     ];
-    return {
-      cmd: "go",
-      args: [
+    return command(
+      "go",
+      [
         "test",
         ...(pkgs.length ? pkgs : ["./..."]),
         ...(name ? ["-run", name] : []),
       ],
-      label: `go test ${(pkgs.length ? pkgs : ["./..."]).join(" ")}`,
-      runner: "go",
-    };
+      {
+        runner: "go",
+        ...asked,
+        targets: pkgs,
+        ...(pkgs.length
+          ? {
+              leftOut: [
+                "go test runs whole packages, not only the files that were asked for.",
+              ],
+            }
+          : {}),
+      },
+    );
   }
   if (f.has.has("Cargo.toml"))
-    return {
-      cmd: "cargo",
-      args: ["test", ...(name ? [name] : [])],
-      label: "cargo test",
+    return command("cargo", ["test", ...(name ? [name] : [])], {
       runner: "cargo",
-    };
+      ...asked,
+      targets: [],
+      ...(files.length
+        ? {
+            leftOut: [
+              `cargo test takes no files: ${name ? "every test with this name" : "every test"} of the crate runs, not only ${files.join(", ")}.`,
+            ],
+          }
+        : {}),
+    });
   return undefined;
 }
 
@@ -203,11 +244,7 @@ export function checkCommand(
         files.length &&
         /eslint/.test(`${scripts.lint ?? ""} ${f.pkg.deps.join(" ")}`)
       ) {
-        return {
-          cmd: "npx",
-          args: ["eslint", ...files],
-          label: `npx eslint ${files.join(" ")}`,
-        };
+        return command("npx", ["eslint", ...files], { targets: files });
       }
       const s = ["lint", "eslint"].find((n) => scripts[n]);
       if (s) return scriptCmd(f, s);
@@ -218,11 +255,7 @@ export function checkCommand(
       );
       if (s) return scriptCmd(f, s);
       if (f.has.has("tsconfig.json"))
-        return {
-          cmd: "npx",
-          args: ["tsc", "--noEmit"],
-          label: "npx tsc --noEmit",
-        };
+        return command("npx", ["tsc", "--noEmit"]);
     }
     if (kind === "build" && scripts.build) return scriptCmd(f, "build");
   }
@@ -231,29 +264,21 @@ export function checkCommand(
       kind === "lint" &&
       (f.pythonDeps.includes("ruff") || f.has.has("ruff.toml"))
     )
-      return {
-        cmd: "ruff",
-        args: ["check", ...files],
-        label: `ruff check ${files.join(" ")}`,
-      };
+      return command("ruff", ["check", ...files], { targets: files });
     if (kind === "lint" && f.pythonDeps.includes("flake8"))
-      return { cmd: "flake8", args: files, label: "flake8" };
+      return command("flake8", files, { targets: files });
     if (kind === "typecheck" && f.pythonDeps.includes("mypy"))
-      return { cmd: "mypy", args: files.length ? files : ["."], label: "mypy" };
+      return command("mypy", files.length ? files : ["."], { targets: files });
   }
   if (f.goModule) {
-    if (kind === "build")
-      return { cmd: "go", args: ["build", "./..."], label: "go build ./..." };
+    if (kind === "build") return command("go", ["build", "./..."]);
     if (kind === "typecheck" || kind === "lint")
-      return { cmd: "go", args: ["vet", "./..."], label: "go vet ./..." };
+      return command("go", ["vet", "./..."]);
   }
   if (f.has.has("Cargo.toml")) {
-    if (kind === "build")
-      return { cmd: "cargo", args: ["build"], label: "cargo build" };
-    if (kind === "typecheck")
-      return { cmd: "cargo", args: ["check"], label: "cargo check" };
-    if (kind === "lint")
-      return { cmd: "cargo", args: ["clippy"], label: "cargo clippy" };
+    if (kind === "build") return command("cargo", ["build"]);
+    if (kind === "typecheck") return command("cargo", ["check"]);
+    if (kind === "lint") return command("cargo", ["clippy"]);
   }
   return undefined;
 }

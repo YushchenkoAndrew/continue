@@ -43,6 +43,11 @@ export const getBaseToolDefinitions = () => [
   toolDefinitions.getTaskStateTool,
   toolDefinitions.updatePlanTool,
   toolDefinitions.askUserTool,
+  // skills, custom tools and workflows: what there is, and new ones
+  toolDefinitions.findCapabilitiesTool,
+  toolDefinitions.draftCapabilityTool,
+  toolDefinitions.changeCapabilityTool,
+  toolDefinitions.runWorkflowTool,
   // read-only Git, offered in every mode
   ...gitTools,
   // misc

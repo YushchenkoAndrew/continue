@@ -24,8 +24,11 @@ import {
   Tool,
   ToolCallDelta,
   ToolCallState,
+  ToolStatus,
 } from "core";
 import { mergeReasoningDetails } from "core/llm/openaiTypeConverters";
+import { BuiltInToolNames } from "core/tools/builtIn";
+import { settleArgs } from "core/tools/toolArgs";
 import { NEW_SESSION_TITLE } from "core/util/constants";
 import {
   renderChatMessage,
@@ -40,6 +43,18 @@ import { addToolCallDeltaToState, isEditTool } from "../../util/toolCallState";
 import { RootState } from "../store";
 import { streamResponseThunk } from "../thunks/streamResponse";
 import { findChatHistoryItemByToolCallId, findToolCallById } from "../util";
+
+const ENDED: ReadonlySet<ToolStatus> = new Set(["done", "errored", "canceled"]);
+
+/**
+ * How a call ended stands: a result that comes late does not make a stopped call a finished one,
+ * and a stop does not undo what was done. False when the call was over already.
+ */
+function moveTo(call: ToolCallState, status: ToolStatus): boolean {
+  if (ENDED.has(call.status)) return call.status === status;
+  call.status = status;
+  return true;
+}
 
 /**
  * Tool calls of a message that comes at once, or of the first piece that has any. Several edits are
@@ -85,6 +100,8 @@ function callOfPiece(
     // some servers say index 0 for every call: a new id with a name is a new call
     if (piece.function?.name || !at) return undefined;
   }
+  // no id, but another place in the message, and a name: a new call of a server without ids
+  if (!at && index !== undefined && piece.function?.name) return undefined;
   return at ?? states.at(-1);
 }
 
@@ -110,8 +127,9 @@ function addToolCalls(
     const taken = (id: string) =>
       states.some((s) => s.toolCallId === id) ||
       history.some((h) => h.toolCallStates?.some((s) => s.toolCallId === id));
-    let id = piece.id;
-    for (let n = 2; id && taken(id); n++) id = `${piece.id}-${n}`;
+    // a server that gives none: without an id of its own, a result would go to the first of them
+    let id = piece.id || `call_${uuidv4()}`;
+    for (let n = 2; taken(id); n++) id = `${piece.id}-${n}`;
     states.push({
       ...addToolCallDeltaToState({ ...piece, id }, undefined),
       ...(piece.index !== undefined || id !== piece.id
@@ -188,6 +206,15 @@ export const INITIAL_SESSION_STATE: SessionState = {
   newestToolbarPreviewForInput: {},
   compactionLoading: {},
 };
+
+/** Their schema has a `purpose` of ours; anywhere else it is an argument like any other. */
+const TOOLS_WITH_PURPOSE = new Set<string>([
+  BuiltInToolNames.RunTests,
+  BuiltInToolNames.RunChecks,
+  BuiltInToolNames.RunTerminalCommand,
+  BuiltInToolNames.ChangeCapability,
+  BuiltInToolNames.RunWorkflow,
+]);
 
 export const sessionSlice = createSlice({
   name: "session",
@@ -813,13 +840,31 @@ export const sessionSlice = createSlice({
       );
 
       if (toolCallState) {
-        toolCallState.status = "generated";
-
+        moveTo(toolCallState, "generated");
         const tool = action.payload.tools.find(
           (t) => t.function.name === toolCallState.toolCall.function.name,
         );
         if (tool) {
           toolCallState.tool = tool;
+        }
+        // complete now: from here on everything sees the arguments in one spelling and type. The
+        // reason is taken off below, before that: it is not for the tool.
+        const reason = toolCallState.parsedArgs?.purpose;
+        toolCallState.parsedArgs = settleArgs(
+          tool,
+          toolCallState.toolCall.function.name,
+          toolCallState.parsedArgs,
+        );
+        if (reason !== undefined) toolCallState.parsedArgs.purpose = reason;
+
+        const { purpose, ...rest } = toolCallState.parsedArgs ?? {};
+        if (
+          purpose !== undefined &&
+          TOOLS_WITH_PURPOSE.has(toolCallState.toolCall.function.name)
+        ) {
+          toolCallState.parsedArgs = rest;
+          if (typeof purpose === "string" && purpose.trim())
+            toolCallState.purpose = purpose.trim();
         }
       }
     },
@@ -843,6 +888,12 @@ export const sessionSlice = createSlice({
         action.payload.contextItems.some(
           (i) => i.testResult?.status === "running",
         )
+      )
+        return;
+      // stopped or rejected: only what a stopped test run had until then still belongs to it
+      if (
+        toolCallState?.status === "canceled" &&
+        !action.payload.contextItems.some((i) => i.testResult)
       )
         return;
       if (toolCallState) {
@@ -894,7 +945,7 @@ export const sessionSlice = createSlice({
           (partly &&
             (call.status === "generated" || call.status === "generating"))
         )
-          call.status = "canceled";
+          moveTo(call, "canceled");
       }
     },
     cancelToolCall: (
@@ -907,9 +958,7 @@ export const sessionSlice = createSlice({
         state.history,
         action.payload.toolCallId,
       );
-      if (toolCallState) {
-        toolCallState.status = "canceled";
-      }
+      if (toolCallState) moveTo(toolCallState, "canceled");
     },
     errorToolCall: (
       state,
@@ -922,8 +971,7 @@ export const sessionSlice = createSlice({
         state.history,
         action.payload.toolCallId,
       );
-      if (toolCallState) {
-        toolCallState.status = "errored";
+      if (toolCallState && moveTo(toolCallState, "errored")) {
         if (action.payload.output) {
           toolCallState.output = action.payload.output;
         }
@@ -939,9 +987,7 @@ export const sessionSlice = createSlice({
         state.history,
         action.payload.toolCallId,
       );
-      if (toolCallState) {
-        toolCallState.status = "done";
-      }
+      if (toolCallState) moveTo(toolCallState, "done");
     },
     setToolCallCalling: (
       state,
@@ -953,9 +999,7 @@ export const sessionSlice = createSlice({
         state.history,
         action.payload.toolCallId,
       );
-      if (toolCallState) {
-        toolCallState.status = "calling";
-      }
+      if (toolCallState) moveTo(toolCallState, "calling");
     },
     setMode: (state, action: PayloadAction<MessageModes>) => {
       state.mode = action.payload;

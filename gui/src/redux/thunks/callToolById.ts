@@ -1,9 +1,15 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { ContextItem, McpUiState } from "core";
+import { isWorkflowCall } from "core/capabilities/workflowRun";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "core/tools/builtIn";
 import { CUSTOM_TOOL_GROUP } from "core/tools/custom/types";
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { perf, summarizeTrace } from "core/util/perfTrace";
+import {
+  categoryOf,
+  type ErrorCategory,
+  toolHealth,
+} from "core/util/toolHealth";
 import {
   NOT_REQUESTED_MESSAGE,
   userRequestedVerification,
@@ -16,22 +22,30 @@ import {
 
 import { normalizePathArg, scopeOf } from "core/util/evidence";
 import { lastUserIndex } from "../../util/agentPlan";
-import { peekRuntime, runtimeToolEvent } from "../../util/agentRuntime";
+import {
+  peekRuntime,
+  runtimeToolEvent,
+  runtimeTurnEnded,
+} from "../../util/agentRuntime";
 import {
   afterTool,
   beforeTool,
   boundMessage,
   changedTestFiles,
   ledgerIdOf,
+  taskTurnEnded,
 } from "../../util/taskExecution";
 import { taskRefOfToolCall } from "../../util/taskRef";
 import { isSpec } from "core/util/taskLedger";
 import { contextCovers, uncertainRepeatRefusal } from "core/util/runtimeState";
 import { callClientTool } from "../../util/clientTools/callClientTool";
 import {
+  afterRepeatedFailures,
   recordFailedEdit,
   repeatedFailedEditRefusal,
 } from "../../util/failedEditGuard";
+import { approvalOf, planOf } from "../../util/executionPlan";
+import { failureText, isAlreadyDone } from "../../util/toolFailure";
 import {
   changedBefore,
   changesBefore,
@@ -43,12 +57,15 @@ import {
 import { adoptCurrentFile, staleFileRefusal } from "../../util/staleFileGuard";
 import { planProblem, waysToAsk } from "../../util/planChecks";
 import { selectActiveTools } from "../selectors/selectActiveTools";
+import { selectCurrentToolCalls } from "../selectors/selectToolCalls";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
   acceptToolCall,
   errorToolCall,
   setInactive,
+  setProcessedToolCallArgs,
   setToolCallCalling,
+  setToolGenerated,
   updateToolCallOutput,
 } from "../slices/sessionSlice";
 import { RootState, ThunkApiType } from "../store";
@@ -87,7 +104,7 @@ function identicalCallRefusal(
  * Verification tools run only when the user's latest message asks for them, or, for tests, on test
  * files this task changed: those are part of what was asked for.
  */
-function verificationRefusal(
+export function verificationRefusal(
   sessionId: string,
   history: RootState["session"]["history"],
   name: string,
@@ -128,7 +145,13 @@ function verificationRefusal(
 
 export const callToolById = createAsyncThunk<
   void,
-  { toolCallId: string; isAutoApproved?: boolean; depth?: number },
+  {
+    toolCallId: string;
+    isAutoApproved?: boolean;
+    depth?: number;
+    /** The plan the user saw when they approved (see core/tools/approval). */
+    planId?: string;
+  },
   ThunkApiType
 >("chat/callTool", async (inputs, { dispatch, extra, getState }) => {
   const { toolCallId, isAutoApproved, depth = 0 } = inputs;
@@ -143,8 +166,13 @@ export const callToolById = createAsyncThunk<
   }
 
   if (toolCallState.status !== "generated") {
+    // asked to run a second time, by a second click or a second dispatch: it runs once
+    toolHealth.count(state.session.id, "duplicatesPrevented");
     return;
   }
+  // approved on a card that shows something else by now: the one that is there has to be read
+  const plan = planOf(toolCallState);
+  if (inputs.planId && inputs.planId !== plan?.id) return;
 
   const selectedChatModel = selectSelectedChatModel(state);
 
@@ -190,8 +218,13 @@ export const callToolById = createAsyncThunk<
       runtimeToolEvent(state.session.id, getState().session.history);
   }
 
+  /** The first reason not to run it; what kind of reason it is goes into the diagnostics. */
+  const why = <T extends string | undefined>(kind: ErrorCategory, text: T) => {
+    if (text) toolHealth.because(state.session.id, toolCallId, kind);
+    return text;
+  };
   const refusal =
-    overlap ??
+    why("conflict", overlap) ??
     runWithoutItsEdit(getState().session.history, toolCallId) ??
     (changesBefore(getState().session.history, toolCallId)
       ? planProblem(
@@ -201,48 +234,63 @@ export const callToolById = createAsyncThunk<
           waysToAsk(selectActiveTools(getState()), getState().ui.toolSettings),
         )
       : undefined) ??
-    verificationRefusal(
-      state.session.id,
-      getState().session.history,
-      toolCallState.toolCall.function.name,
-      toolCallState.parsedArgs,
-      toolCallId,
-    ) ??
-    identicalCallRefusal(
-      state.session.history,
-      toolCallId,
-      toolCallState.toolCall.function.name,
-      toolCallState.parsedArgs,
-    ) ??
-    (await repeatedFailedEditRefusal(
-      extra.ideMessenger.ide,
-      state.session.id,
-      state.session.history,
-      toolCallId,
-      toolCallState.toolCall.function.name,
-      toolCallState.parsedArgs,
-    )) ??
-    (await (async () => {
-      if (waitedEarlier && survivesEarlierEdit(toolName)) {
-        // anchored on exact text: still valid if the text is still there, which the edit checks
-        await adoptCurrentFile(
-          extra.ideMessenger.ide,
-          state.session.id,
-          toolCallState.parsedArgs,
-        );
-        return undefined;
-      }
-      const stale = await staleFileRefusal(
-        extra.ideMessenger.ide,
+    // approved by hand, it is asked for
+    why(
+      "not-allowed",
+      (isAutoApproved && !isWorkflowCall(toolCallId)
+        ? verificationRefusal
+        : () => undefined)(
         state.session.id,
-        toolName,
+        getState().session.history,
+        toolCallState.toolCall.function.name,
         toolCallState.parsedArgs,
         toolCallId,
-      );
-      return stale && waitedEarlier
-        ? `An earlier edit to this file in the same step was applied first, so line numbers and text moved. ${stale}`
-        : stale;
-    })()) ??
+      ),
+    ) ??
+    why(
+      "repeated",
+      (isWorkflowCall(toolCallId) ? () => undefined : identicalCallRefusal)(
+        state.session.history,
+        toolCallId,
+        toolCallState.toolCall.function.name,
+        toolCallState.parsedArgs,
+      ),
+    ) ??
+    why(
+      "repeated",
+      await repeatedFailedEditRefusal(
+        extra.ideMessenger.ide,
+        state.session.id,
+        state.session.history,
+        toolCallId,
+        toolCallState.toolCall.function.name,
+        toolCallState.parsedArgs,
+      ),
+    ) ??
+    why(
+      "stale",
+      await (async () => {
+        if (waitedEarlier && survivesEarlierEdit(toolName)) {
+          // anchored on exact text: still valid if the text is still there, which the edit checks
+          await adoptCurrentFile(
+            extra.ideMessenger.ide,
+            state.session.id,
+            toolCallState.parsedArgs,
+          );
+          return undefined;
+        }
+        const stale = await staleFileRefusal(
+          extra.ideMessenger.ide,
+          state.session.id,
+          toolName,
+          toolCallState.parsedArgs,
+          toolCallId,
+        );
+        return stale && waitedEarlier
+          ? `An earlier edit to this file in the same step was applied first, so line numbers and text moved. ${stale}`
+          : stale;
+      })(),
+    ) ??
     (() => {
       const rt = peekRuntime(state.session.id);
       // context for this task was already prepared: do not discover the same things again
@@ -280,6 +328,10 @@ export const callToolById = createAsyncThunk<
     (ticket?.decision.action === "refuse"
       ? ticket.decision.message
       : undefined);
+  if (ticket?.decision.action === "refuse")
+    why("repeated", ticket.decision.message);
+  if (!notRun && ticket?.decision.action !== "answer")
+    toolHealth.ran(state.session.id, toolCallId);
   const execStart = performance.now();
   perf.stage(traceSession, "toolGuard", execStart - guardStart);
   perf.span(traceSession, "toolGuard", guardStart, execStart);
@@ -324,6 +376,10 @@ export const callToolById = createAsyncThunk<
             }
           : toolCallState.toolCall,
         ledgerId: ledgerIdOf(state.session.id),
+        // only for calls that start a command
+        ...(plan && {
+          approval: isAutoApproved ? { auto: true } : approvalOf(plan),
+        }),
         // it may use built-in tools: only as far as the user allows them
         policies:
           toolCallState.tool?.group === CUSTOM_TOOL_GROUP
@@ -335,8 +391,36 @@ export const callToolById = createAsyncThunk<
           toolCallId,
         ),
       });
+      if (result.status === "success" && result.content.facts)
+        toolHealth.facts(state.session.id, toolCallId, result.content.facts);
       if (result.status === "error") {
-        throw new Error(result.error);
+        // Core could not answer for this one call. The others keep their results, and the model
+        // hears of it; if core is gone altogether, the next request says so.
+        error = new ContinueError(
+          ContinueErrorReason.Unknown,
+          toolCallState.tool?.readonly
+            ? result.error
+            : `${result.error}\nIt is not known whether the call was carried out: look at what is there before you repeat it.`,
+        );
+      } else if (result.content.ask) {
+        toolHealth.asksAgain(state.session.id, toolCallId);
+        // Not what the user saw: nothing was run, and the new one waits for them.
+        ticket?.done();
+        dispatch(
+          setProcessedToolCallArgs({
+            toolCallId,
+            newArgs: {
+              ...toolCallState.processedArgs,
+              plan: result.content.ask,
+              planChanged: true,
+            },
+          }),
+        );
+        dispatch(
+          setToolGenerated({ toolCallId, tools: state.config.config.tools }),
+        );
+        runtimeToolEvent(state.session.id, getState().session.history);
+        return;
       } else {
         if (typeof result.content.durationMs === "number") {
           perf.stage(traceSession, "toolCore", result.content.durationMs);
@@ -362,6 +446,18 @@ export const callToolById = createAsyncThunk<
     "canceled"
   ) {
     ticket?.done();
+    // Rejected while the editor asked about it, not stopped: the turn still counts as running, and
+    // nothing else ends it. A later message has a turn of its own, which is left alone.
+    if (
+      getState().session.isStreaming &&
+      selectCurrentToolCalls(getState()).some(
+        (c) => c.toolCallId === toolCallId,
+      )
+    ) {
+      const { id, history } = getState().session;
+      dispatch(setInactive());
+      runtimeTurnEnded(id, history, "idle", taskTurnEnded(id, "idle"));
+    }
     return;
   }
   if (ticket && !notRun) {
@@ -383,8 +479,13 @@ export const callToolById = createAsyncThunk<
     perf.tool(traceSession, toolName, ms);
   }
   if (error) perf.count(traceSession, "toolErrors");
+  if (error && !notRun)
+    toolHealth.because(state.session.id, toolCallId, categoryOf(error.reason));
+  if (output?.some((i) => i.testResult?.status === "unknown"))
+    toolHealth.count(state.session.id, "testsUnread");
 
-  if (error && !notRun) {
+  let instead: string | undefined;
+  if (error && !notRun && !isAlreadyDone(error.message)) {
     // A failure of the edit itself (not one of our refusals): remember it, see failedEditGuard.
     await recordFailedEdit(
       extra.ideMessenger.ide,
@@ -392,6 +493,13 @@ export const callToolById = createAsyncThunk<
       toolCallId,
       toolCallState.toolCall.function.name,
       toolCallState.parsedArgs,
+    );
+    instead = afterRepeatedFailures(
+      state.session.id,
+      getState().session.history,
+      toolName,
+      toolCallState.parsedArgs,
+      selectActiveTools(getState()).map((t) => t.function.name),
     );
   }
 
@@ -404,7 +512,13 @@ export const callToolById = createAsyncThunk<
             icon: "problems",
             name: "Tool Call Error",
             description: "Tool Call Failed",
-            content: `${toolCallState.toolCall.function.name} failed with the message: ${boundMessage(state.session.id, error.message)}\n\nPlease try something else or request further instructions.`,
+            content: failureText(
+              toolName,
+              [boundMessage(state.session.id, error.message), instead]
+                .filter(Boolean)
+                .join("\n\n"),
+              categoryOf(error.reason),
+            ),
             hidden: false,
           },
         ],
