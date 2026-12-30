@@ -8,6 +8,7 @@
  * It uses the Qwen4 entry of ~/.continue/config.yaml (the one with "Think") and refuses to run with another model; see
  * liveModel.ts for the switches. The table at the end is what to compare between versions.
  */
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -35,7 +36,8 @@ const tmp = vi.hoisted(() => {
 
 import { CustomToolManager } from "core/tools/custom/manager";
 import { buildSandboxForTests, diskIde } from "core/tools/custom/testing";
-import { ORDERS_FILES } from "../../util/test/largeProjects";
+import { HOTFIX, HOTFIX_RULES } from "../../util/test/hotfixProject";
+import { cancelReasonReturned } from "../../util/test/largeProjects";
 import { live, LiveModel, liveModel } from "../../util/test/liveModel";
 import { SCENARIOS } from "../../util/test/scenarios";
 import {
@@ -65,6 +67,7 @@ describe.skipIf(!live)("tasks with the local model", () => {
   beforeEach(() => {
     vi.stubEnv("NODE_ENV", "replay"); // lifts the limit of 25 steps that tests have
     reset();
+    world.takesNote = model.takesNote;
     world.budget = process.env.BUDGET
       ? JSON.parse(process.env.BUDGET)
       : undefined;
@@ -190,16 +193,47 @@ describe.skipIf(!live)("tasks with the local model", () => {
     };
   });
 
-  // the same with a spec of 447 lines and 168 lines with `output`; and six files of 300 to 500 lines
-  for (const name of ["requests", "orders"] as const)
+  // the same with a spec of 447 lines and 168 lines with `output`; six files of 300 to 500 lines; and
+  // the task of the Phase 7.3 report, with rules that take 3,000 tokens of every request
+  for (const name of ["requests", "orders", "hotfix", "wide"] as const)
     scenario(`long files: ${name}`, 45, async () => {
       const { text, write } = SCENARIOS[name];
       write(repo, git);
       world.testResult = "Tests: 1 passed, 1 total";
+      if (name === "hotfix" || name === "wide")
+        world.rules = [
+          {
+            name: "NestJS Test Engineer",
+            source: "rules-block",
+            rule: HOTFIX_RULES,
+          },
+        ];
       const one = start("one");
       await one.ask(text, model.stream);
       console.log(`[live] report\n${taskReport("one")}`);
-      const mapper = path.join(repo, ORDERS_FILES.mapper);
+      const spec = path.join(repo, HOTFIX.spec);
+      const right =
+        name === "requests" ||
+        // code made up for its size: what counts is that a test about the field is written at all
+        (name === "wide" &&
+          one
+            .ledger()
+            .changes.flatMap((c) => c.files)
+            .filter((f) => fs.existsSync(path.join(repo, f)))
+            .some((f) =>
+              /output/.test(fs.readFileSync(path.join(repo, f), "utf8")),
+            )) ||
+        (name === "orders"
+          ? await cancelReasonReturned(repo)
+          : name === "hotfix" &&
+            (/'contact'/.test(fs.readFileSync(spec, "utf8")) ||
+              one
+                .ledger()
+                .changes.some((c) => !c.files.includes(HOTFIX.spec))));
+      if (!right)
+        console.log(
+          `[live] what was changed\n${execFileSync("git", ["diff", "HEAD"], { cwd: repo, encoding: "utf8" }).slice(0, 6000)}`,
+        );
       return {
         session: one,
         correct:
@@ -207,8 +241,7 @@ describe.skipIf(!live)("tasks with the local model", () => {
             .ledger()
             .changes.some((c) => c.files.some((f) => /spec|test/.test(f))) &&
           used("run_tests") &&
-          (name === "requests" ||
-            /cancelReason: row\./.test(fs.readFileSync(mapper, "utf8"))),
+          right,
       };
     });
 

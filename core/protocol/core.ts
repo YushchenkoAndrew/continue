@@ -1,3 +1,5 @@
+import type { StartingPoints } from "../tools/projectIndex/startingPoints";
+import type { ServerSupport } from "../llm/serverSupport";
 import {
   BlockType,
   ConfigResult,
@@ -280,6 +282,13 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   ];
   /** Whether the template of the chat model takes a user message after a tool result. */
   "llm/takesNoteAfterResults": [{ reasoning: boolean }, boolean];
+  /** The commit and the files a task obviously begins with. */
+  "tasks/startingPoints": [
+    { request: string; budget: number; perFile: number },
+    StartingPoints,
+  ];
+  /** Several tool calls per answer and a limit of thinking: whether the chat model's server does it. */
+  "llm/serverSupport": [undefined, ServerSupport | undefined];
   "chatDescriber/describe": [
     {
       text: string;
@@ -367,6 +376,8 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   ];
   /** Ends a custom tool that is still running. */
   "tools/cancel": [{ toolCallId: string }, void];
+  /** The complete output of a test run; undefined when it is not kept any more. */
+  "tests/rawOutput": [{ logId: string }, string | undefined];
   "customTools/list": [undefined, CustomToolList];
   /** `permissions` are the ones the user was shown. */
   "customTools/decide": [

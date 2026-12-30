@@ -1,0 +1,11 @@
+PASS src/pass.test.js
+  orders
+    ✓ adds (2 ms)
+    ○ skipped later
+    ✎ todo some day
+
+Test Suites: 1 passed, 1 total
+Tests:       1 skipped, 1 todo, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.487 s
+Ran all test suites matching /src\/pass.test.js/i.

@@ -6,6 +6,7 @@ import {
   resolveImport,
   SOURCE_EXTENSIONS,
 } from "./imports";
+import { readTsConfigs } from "./tsPaths";
 
 export interface Edge {
   from: string; // workspace-relative path
@@ -132,8 +133,13 @@ export async function getProjectIndex(
 
   // mtimes: only changed files are re-read
   const stats = new Map<string, number>();
-  for (let i = 0; i < sourceFiles.length; i += 500) {
-    const chunk = sourceFiles.slice(i, i + 500);
+  // aliases are part of what an import means
+  const statted = [
+    ...sourceFiles,
+    ...files.filter((f) => /(^|\/)(ts|js)config[^/]*\.json$/.test(f)),
+  ];
+  for (let i = 0; i < statted.length; i += 500) {
+    const chunk = statted.slice(i, i + 500);
     try {
       const res = await ide.getFileStats(chunk.map(toUri));
       chunk.forEach((rel) =>
@@ -195,6 +201,10 @@ export async function getProjectIndex(
     }
   }
 
+  const tsConfigs = await readTsConfigs(files, (path) =>
+    ide.readFile(toUri(path)),
+  );
+
   const importsOf = new Map<string, Edge[]>();
   const importedBy = new Map<string, Edge[]>();
   const externals = new Map<string, string[]>();
@@ -205,6 +215,7 @@ export async function getProjectIndex(
         goModule,
         byBase,
         byDir,
+        tsConfigs,
       });
       if (!to) {
         if (

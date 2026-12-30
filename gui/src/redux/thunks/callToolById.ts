@@ -25,6 +25,7 @@ import {
   ledgerIdOf,
 } from "../../util/taskExecution";
 import { taskRefOfToolCall } from "../../util/taskRef";
+import { isSpec } from "core/util/taskLedger";
 import { contextCovers, uncertainRepeatRefusal } from "core/util/runtimeState";
 import { callClientTool } from "../../util/clientTools/callClientTool";
 import {
@@ -32,11 +33,16 @@ import {
   repeatedFailedEditRefusal,
 } from "../../util/failedEditGuard";
 import {
+  changedBefore,
+  changesBefore,
   overlapRefusal,
   survivesEarlierEdit,
-  waitForEarlierEdits,
+  runWithoutItsEdit,
+  waitForEarlierCalls,
 } from "../../util/editCoordinator";
 import { adoptCurrentFile, staleFileRefusal } from "../../util/staleFileGuard";
+import { planProblem, waysToAsk } from "../../util/planChecks";
+import { selectActiveTools } from "../selectors/selectActiveTools";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
   acceptToolCall,
@@ -86,6 +92,7 @@ function verificationRefusal(
   history: RootState["session"]["history"],
   name: string,
   args: any,
+  toolCallId: string,
 ): string | undefined {
   const kind =
     name === BuiltInToolNames.RunTests
@@ -102,7 +109,12 @@ function verificationRefusal(
   const text = lastUser ? renderChatMessage(lastUser.message) : "";
   if (userRequestedVerification(text, kind)) return undefined;
   if (kind !== "tests") return NOT_REQUESTED_MESSAGE;
-  const own = changedTestFiles(sessionId);
+  const own = [
+    ...new Set([
+      ...changedTestFiles(sessionId),
+      ...changedBefore(history, toolCallId).filter(isSpec),
+    ]),
+  ];
   if (own.length === 0) return NOT_REQUESTED_MESSAGE;
   const files = ([] as unknown[])
     .concat(args?.files ?? [])
@@ -167,21 +179,34 @@ export const callToolById = createAsyncThunk<
   let waitedEarlier = false;
   const overlap = overlapRefusal(getState().session.history, toolCallId);
   if (!overlap) {
-    const wait = await waitForEarlierEdits(
+    const wait = await waitForEarlierCalls(
       () => getState().session.history,
       toolCallId,
     );
     if (wait === "stopped") return; // stopped or rejected while waiting: nothing to run
     waitedEarlier = wait === "waited";
+    // the edits it waited for are on record before it runs, or a test would count as older than them
+    if (waitedEarlier)
+      runtimeToolEvent(state.session.id, getState().session.history);
   }
 
   const refusal =
     overlap ??
+    runWithoutItsEdit(getState().session.history, toolCallId) ??
+    (changesBefore(getState().session.history, toolCallId)
+      ? planProblem(
+          state.session.id,
+          getState().session.history,
+          toolCallState,
+          waysToAsk(selectActiveTools(getState()), getState().ui.toolSettings),
+        )
+      : undefined) ??
     verificationRefusal(
       state.session.id,
-      state.session.history,
+      getState().session.history,
       toolCallState.toolCall.function.name,
       toolCallState.parsedArgs,
+      toolCallId,
     ) ??
     identicalCallRefusal(
       state.session.history,
@@ -330,6 +355,14 @@ export const callToolById = createAsyncThunk<
   } catch (e) {
     ticket?.done(); // nobody may wait for a call that will not finish
     throw e;
+  }
+  // Stopped while it ran: what comes now is not a result any more, and nothing goes on from it
+  if (
+    findToolCallById(getState().session.history, toolCallId)?.status ===
+    "canceled"
+  ) {
+    ticket?.done();
+    return;
   }
   if (ticket && !notRun) {
     output = afterTool(

@@ -1,0 +1,10 @@
+
+ RUN  v3.2.6 /tmp/work73/fx/v
+
+ ✓ pass.test.js (3 tests | 2 skipped) 2ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed | 1 skipped | 1 todo (3)
+   Start at  02:33:04
+   Duration  231ms (transform 25ms, setup 0ms, collect 11ms, tests 2ms, environment 0ms, prepare 70ms)
+

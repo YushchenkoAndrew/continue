@@ -8,6 +8,7 @@ import {
 import { contextBudget } from "core/util/contextBudget";
 import { memoryPaths } from "core/tools/memory/memoryStore";
 import { getRuleId } from "core/llm/rules/getSystemMessageWithRules";
+import type { ServerSupport } from "core/llm/serverSupport";
 import { ToCoreProtocol } from "core/protocol";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "core/tools/builtIn";
 import { ChunkBatcher } from "core/util/chunkBatcher";
@@ -28,6 +29,7 @@ import {
   statePlaceOf,
 } from "../../util/statePlace";
 import {
+  extraTokens,
   requestTokens,
   tokenFactor,
   useTokenFactorOf,
@@ -37,13 +39,15 @@ import {
   CONDENSE_TO,
   KEEP_RECENT_ASSISTANT_STEPS,
   pickCompactionIndex,
+  stepsThatFit,
   shouldCompact,
 } from "../../util/autoCompaction";
 import {
-  changedEarlier,
+  answerCalled,
   compactionPlan,
   condenseHelp,
   endOfTurnProblem,
+  firstCalls,
   giveUpNote,
   hasEditsToInspect,
   inspectEdits,
@@ -51,17 +55,26 @@ import {
   refreshEvidence,
   requestCompiled,
   serverAnswered,
+  serverSays,
+  serverWrote,
   resumeContext,
   taskCompacted,
   taskModelTime,
   taskNote,
   taskRequestStarted,
   taskTurnEnded,
+  testRunDue,
+  thinkingLimit,
   useBudget,
+  toolTokens,
+  useRoom,
 } from "../../util/taskExecution";
 import { terminalGitRedirect } from "../../util/terminalGitRedirect";
 import { checkOutsideChanges } from "../../util/contextRefresh";
+import { changesBefore, runTogether } from "../../util/editCoordinator";
+import { planProblem, waysToAsk } from "../../util/planChecks";
 import { selectActiveTools } from "../selectors/selectActiveTools";
+import { toolMessage } from "./streamResponseAfterToolCall";
 import { selectSelectedChatModel } from "../slices/configSlice";
 import {
   abortStream,
@@ -86,7 +99,6 @@ import {
   executionNotes,
   executionNudge,
   MAX_EXECUTION_NUDGES,
-  unearnedCompletion,
 } from "../util/executionGuard";
 
 import { modelSupportsNativeTools } from "core/llm/toolSupport";
@@ -113,6 +125,7 @@ import { selectStubbedToolOutputs } from "../util/supersededReads";
 import { appendTailNote, noteInOwnMessage } from "../util/tailNote";
 import { lastUserMessageId, selectCouncilNote } from "./council";
 import { callToolById } from "./callToolById";
+import { firstLook } from "./firstLook";
 import { evaluateToolPolicies } from "./evaluateToolPolicies";
 import { preprocessToolCalls } from "./preprocessToolCallArgs";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
@@ -250,6 +263,16 @@ function nudgeKey(sessionId: string, history: { message: { id?: string } }[]) {
   return `${sessionId}:${i >= 0 ? (history[i].message.id ?? i) : "none"}`;
 }
 
+/** Whether the reasoning of earlier turns stays in the request, for the latest user message. */
+let reasoningKept: { turn: string; kept: boolean } | undefined;
+
+/** What the server can do, for the latest user message. */
+let server:
+  { turn: string; asked: number; says: ServerSupport | undefined } | undefined;
+
+/** Share of the room for the conversation that its latest steps may keep when the rest is replaced. */
+const KEPT_BY_COMPACTION = 0.15;
+
 export const streamNormalInput = createAsyncThunk<
   void,
   {
@@ -368,6 +391,88 @@ export const streamNormalInput = createAsyncThunk<
     const givingUp = giveUpNote(state.session.id);
     if (givingUp) activeTools = [];
 
+    // The extension reads what the task obviously begins with, then the model has its first step
+    if (
+      depth === 0 &&
+      loopRetry === 0 &&
+      !executionNote &&
+      !resumed &&
+      !legacySlashCommandData &&
+      state.session.mode === "agent" &&
+      useNativeTools &&
+      !givingUp
+    ) {
+      const look = await firstLook(
+        extra.ideMessenger,
+        state.session.id,
+        activeTools,
+        state.ui.toolSettings,
+      );
+      if (state.session.streamAborter.signal.aborted) return;
+      if (look && getState().session.isStreaming) {
+        perf.count(traceSession, "llmRequests", -1);
+        const ids = look.calls.map((c) => c.id);
+        firstCalls(state.session.id, ids, look.considered);
+        dispatch(
+          streamUpdate([
+            { role: "assistant", content: "", toolCalls: look.calls },
+          ]),
+        );
+        for (const toolCallId of ids)
+          dispatch(
+            setToolGenerated({ toolCallId, tools: state.config.config.tools }),
+          );
+        await preprocessToolCalls(
+          dispatch,
+          extra.ideMessenger,
+          selectPendingToolCalls(getState()),
+        );
+        // a path outside the workspace, for example, may need the user after all: then not
+        const policies = await evaluateToolPolicies(
+          dispatch,
+          extra.ideMessenger,
+          activeTools,
+          selectPendingToolCalls(getState()),
+          state.ui.toolSettings,
+        );
+        for (const { policy, toolCallState } of policies)
+          if (policy === "allowedWithPermission")
+            dispatch(
+              errorToolCall({
+                toolCallId: toolCallState.toolCallId,
+                output: [
+                  {
+                    name: "Not run",
+                    description: "Needs permission",
+                    content:
+                      "Not run: this needs the permission of the user. Call it yourself if it is needed.",
+                    icon: "problems",
+                  },
+                ],
+              }),
+            );
+        const pending = selectPendingToolCalls(getState());
+        const refused = selectCurrentToolCalls(getState()).filter(
+          (tc) => tc.status === "errored",
+        );
+        for (const tc of refused) dispatch(streamUpdate([toolMessage(tc)]));
+        if (pending.length === 0)
+          unwrapResult(await dispatch(streamNormalInput({ depth: depth + 1 })));
+        await runTogether(pending, async ({ toolCallId }) => {
+          unwrapResult(
+            await dispatch(
+              callToolById({
+                toolCallId,
+                isAutoApproved: true,
+                depth: depth + 1,
+              }),
+            ),
+          );
+        });
+        return;
+      }
+    }
+
     // Construct completion options
     let completionOptions: LLMFullCompletionOptions = {};
     if (useNativeTools && activeTools.length > 0) {
@@ -447,6 +552,55 @@ export const streamNormalInput = createAsyncThunk<
     const localReasoning =
       selectedChatModel.underlyingProviderName === "openai" &&
       isLocalServer(selectedChatModel.apiBase);
+    const turnKey = nudgeKey(state.session.id, state.session.history);
+    // what the server can do; one that has not loaded the model yet is asked once more
+    if (
+      localReasoning &&
+      (server?.turn !== turnKey ||
+        (server.says?.severalCalls.from === "no answer" && server.asked < 2))
+    ) {
+      const res = await extra.ideMessenger.request(
+        "llm/serverSupport",
+        undefined,
+      );
+      server = {
+        turn: turnKey,
+        asked: server?.turn === turnKey ? server.asked + 1 : 1,
+        says: res.status === "success" ? res.content : undefined,
+      };
+      if (server.says) serverSays(state.session.id, server.says);
+    }
+    const support = localReasoning ? server?.says : undefined;
+    if (support && useNativeTools && activeTools.length > 0) {
+      // set by the user it is in the request already
+      if (support.severalCalls.from === "template" && support.severalCalls.on)
+        completionOptions = { ...completionOptions, parallelToolCalls: true };
+      const limit = support.thinkingBudget
+        ? thinkingLimit(state.session.id, state.session.history)
+        : undefined;
+      if (limit !== undefined)
+        completionOptions = {
+          ...completionOptions,
+          thinkingBudgetTokens: limit,
+        };
+    }
+    // With reasoning dropped where the user says something, everything after the first message would
+    // have to be processed again. Decided once per message, so a turn does not change in the middle.
+    const thought = state.session.history
+      .slice(0, Math.max(0, asked))
+      .some((h) => h.message.role === "thinking" || !!h.reasoning?.text);
+    if (localReasoning && thought && reasoningKept?.turn !== turnKey) {
+      const res = await extra.ideMessenger.request(
+        "llm/takesNoteAfterResults",
+        { reasoning: true },
+      );
+      reasoningKept = {
+        turn: turnKey,
+        kept: res.status === "success" && res.content === true,
+      };
+    }
+    const keepsReasoning =
+      thought && reasoningKept?.turn === turnKey && reasoningKept.kept;
     let appliedRules: RuleMetadata[] = [];
     /** Builds the request from the conversation as it is now and lets core fit it. */
     const prepare = async () => {
@@ -468,6 +622,7 @@ export const streamNormalInput = createAsyncThunk<
         replaced,
         localReasoning,
         recentStepsFrom(getState().session.id),
+        keepsReasoning,
       );
       appliedRules = built.appliedRules;
       // TODO parallel tool calls will cause issues with this
@@ -491,6 +646,22 @@ export const streamNormalInput = createAsyncThunk<
       return { res, replaced, note: atTop ? "" : note };
     };
     const contextLength = selectedChatModel.contextLength ?? 8192;
+    /** What no shortening can change: system message, rules and tools. */
+    const fixedTokens = () => {
+      if (prepared.res.status !== "success") return 0;
+      const system = prepared.res.content.compiledChatMessages
+        .filter((m) => m.role === "system")
+        .map((m) => renderChatMessage(m))
+        .join("\n");
+      return Math.max(
+        0,
+        Math.round(
+          estimateTokens(system, tokenFactor()) +
+            toolTokens(useNativeTools ? activeTools : []) * tokenFactor() +
+            extraTokens(),
+        ),
+      );
+    };
     /** Shortens old results, all of them at once and well below the limit, not a few per step. */
     const makeRoom = (
       wanted: number,
@@ -502,7 +673,7 @@ export const streamNormalInput = createAsyncThunk<
         id,
         history,
         { wanted, needed },
-        condenseHelp(id),
+        condenseHelp(id, history),
         selectStubbedToolOutputs(id, history, contextLength),
         limits,
       );
@@ -520,11 +691,14 @@ export const streamNormalInput = createAsyncThunk<
       makeRoom(contextLength / 2, contextLength / 2, { protect: 0 })
     )
       prepared = await prepare();
+    useRoom(state.session.id, contextLength - budget.reserve - fixedTokens());
     if (loopRetry === 0 && prepared.res.status === "success") {
       const fitted = budget.on("masking")
         ? await fitToBudget({
             budget,
             contextLength,
+            fixed: fixedTokens(),
+            recorded: budget.on("compaction") && !!ledgerIdOf(state.session.id),
             prepared,
             prepare,
             tokens: (p) =>
@@ -538,8 +712,17 @@ export const streamNormalInput = createAsyncThunk<
                   }
                 : undefined,
             makeRoom,
-            compact: async (keepSteps) => {
+            compact: async (least) => {
               const { history } = getState().session;
+              const keepSteps =
+                least < KEEP_RECENT_ASSISTANT_STEPS
+                  ? least
+                  : stepsThatFit(
+                      history,
+                      replacedOutputs(),
+                      (contextLength - budget.reserve - fixedTokens()) *
+                        KEPT_BY_COMPACTION,
+                    );
               if (
                 keepSteps < KEEP_RECENT_ASSISTANT_STEPS &&
                 pickCompactionIndex(history, keepSteps) === undefined
@@ -655,6 +838,7 @@ export const streamNormalInput = createAsyncThunk<
     });
     const requestSentAt = performance.now();
     let firstChunkAt: number | undefined;
+    let written: number | undefined;
     try {
       let gen = extra.ideMessenger.llmStreamChat(
         {
@@ -691,6 +875,7 @@ export const streamNormalInput = createAsyncThunk<
           .find(Boolean);
         if (usage) {
           const cached = usage.promptTokensDetails?.cachedTokens;
+          written = usage.completionTokens;
           serverAnswered(
             state.session.id,
             usage.promptTokens,
@@ -743,7 +928,9 @@ export const streamNormalInput = createAsyncThunk<
       perf.stepEnd(traceSession);
       taskModelTime(state.session.id, performance.now() - requestSentAt);
       if (firstChunkAt !== undefined) {
-        perf.stage(traceSession, "generate", performance.now() - firstChunkAt);
+        const ms = performance.now() - firstChunkAt;
+        perf.stage(traceSession, "generate", ms);
+        if (written) serverWrote(state.session.id, written, ms);
       } else {
         // no chunk at all: the whole wait counts as waiting for the model
         perf.stage(traceSession, "ttft", performance.now() - requestSentAt);
@@ -846,6 +1033,7 @@ export const streamNormalInput = createAsyncThunk<
       return;
     }
     const originalToolCalls = selectCurrentToolCalls(state1);
+    answerCalled(state1.session.id, originalToolCalls.length);
     const generatingCalls = originalToolCalls.filter(
       (tc) => tc.status === "generating",
     );
@@ -893,14 +1081,14 @@ export const streamNormalInput = createAsyncThunk<
     const generatedCalls2 = selectPendingToolCalls(state2);
     await preprocessToolCalls(dispatch, extra.ideMessenger, generatedCalls2);
 
-    // 2b. A plan step for an edit may not be marked done before anything was changed
-    for (const tc of selectPendingToolCalls(getState()).filter(
-      (c) => c.toolCall.function?.name === BuiltInToolNames.UpdatePlan,
-    )) {
+    const ways = () => waysToAsk(activeTools, getState().ui.toolSettings);
+
+    // 2b. A plan step for an edit may not be marked done before anything was changed. With other
+    // calls before it in the same step it is judged after them (see callToolById).
+    for (const tc of selectPendingToolCalls(getState())) {
       const { id, history } = getState().session;
-      const problem = changedEarlier(id, history)
-        ? undefined // judged from the task instead, see provenPlan in taskExecution
-        : unearnedCompletion(history, tc.parsedArgs);
+      if (changesBefore(history, tc.toolCallId)) continue;
+      const problem = planProblem(id, history, tc, ways());
       if (problem) {
         dispatch(
           errorToolCall({
@@ -971,6 +1159,11 @@ export const streamNormalInput = createAsyncThunk<
       ({ policy }) => policy === "allowedWithPermission",
     );
 
+    // Refused already, while others of the step still run: its result is there for the next request
+    if (selectPendingToolCalls(getState()).length > 0)
+      for (const tc of selectCurrentToolCalls(getState()))
+        if (tc.status === "errored") dispatch(streamUpdate([toolMessage(tc)]));
+
     // 4. Execute remaining tool calls
     if (originalToolCalls.length === 0) {
       // The model stopped without acting. If the request was to implement something (or the
@@ -987,14 +1180,20 @@ export const streamNormalInput = createAsyncThunk<
         const note =
           executionNudge(ended, used) ??
           (used < MAX_EXECUTION_NUDGES
-            ? endOfTurnProblem(
-                state1.session.id,
-                ended
-                  .slice(startHistoryLength - 1)
-                  .filter((h) => h.message.role === "assistant")
-                  .map((h) => renderChatMessage(h.message))
-                  .join("\n"),
-              )
+            ? // an untrue report is named even when the run is what comes next
+              [
+                endOfTurnProblem(
+                  state1.session.id,
+                  ended
+                    .slice(startHistoryLength - 1)
+                    .filter((h) => h.message.role === "assistant")
+                    .map((h) => renderChatMessage(h.message))
+                    .join("\n"),
+                ),
+                testRunDue(state1.session.id, ended, ways()),
+              ]
+                .filter(Boolean)
+                .join("\n\n") || undefined
             : undefined);
         if (note) {
           executionNudges.set(key, used + 1);
@@ -1022,30 +1221,34 @@ export const streamNormalInput = createAsyncThunk<
         taskTurnEnded(state1.session.id, "idle"),
       );
     } else if (needsApprovalPolicies.length > 0) {
-      const builtInReadonlyAutoApproved = autoApprovedPolicies.filter(
-        ({ toolCallState }) =>
-          toolCallState.tool?.group === BUILT_IN_GROUP_NAME &&
-          toolCallState.tool?.readonly,
+      // What is allowed runs up to the first call that has to be asked for, as it would one answer
+      // at a time (an edit, then the test run the user is asked about). Behind that, only reads.
+      const firstAsked = policies.findIndex(
+        ({ policy }) => policy === "allowedWithPermission",
+      );
+      const runNow = autoApprovedPolicies.filter(
+        (p) =>
+          policies.indexOf(p) < firstAsked ||
+          (p.toolCallState.tool?.group === BUILT_IN_GROUP_NAME &&
+            p.toolCallState.tool?.readonly),
       );
 
-      if (builtInReadonlyAutoApproved.length > 0) {
+      if (runNow.length > 0) {
         const state4 = getState();
         if (streamAborter.signal.aborted || !state4.session.isStreaming) {
           return;
         }
-        await Promise.all(
-          builtInReadonlyAutoApproved.map(async ({ toolCallState }) => {
-            unwrapResult(
-              await dispatch(
-                callToolById({
-                  toolCallId: toolCallState.toolCallId,
-                  isAutoApproved: true,
-                  depth: depth + 1,
-                }),
-              ),
-            );
-          }),
-        );
+        await runTogether(runNow, async ({ toolCallState }) => {
+          unwrapResult(
+            await dispatch(
+              callToolById({
+                toolCallId: toolCallState.toolCallId,
+                isAutoApproved: true,
+                depth: depth + 1,
+              }),
+            ),
+          );
+        });
       }
 
       dispatch(setInactive());
@@ -1063,19 +1266,17 @@ export const streamNormalInput = createAsyncThunk<
         return;
       }
       if (generatedCalls4.length > 0) {
-        await Promise.all(
-          generatedCalls4.map(async ({ toolCallId }) => {
-            unwrapResult(
-              await dispatch(
-                callToolById({
-                  toolCallId,
-                  isAutoApproved: true,
-                  depth: depth + 1,
-                }),
-              ),
-            );
-          }),
-        );
+        await runTogether(generatedCalls4, async ({ toolCallId }) => {
+          unwrapResult(
+            await dispatch(
+              callToolById({
+                toolCallId,
+                isAutoApproved: true,
+                depth: depth + 1,
+              }),
+            ),
+          );
+        });
       } else {
         for (const { toolCallId } of originalToolCalls) {
           unwrapResult(

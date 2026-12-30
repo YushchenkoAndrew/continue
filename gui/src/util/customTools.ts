@@ -1,4 +1,5 @@
 import { ChatHistoryItem } from "core";
+import { BuiltInToolNames } from "core/tools/builtIn";
 import {
   CUSTOM_TOOL_GROUP,
   CustomToolInfo,
@@ -8,7 +9,13 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { IdeMessengerContext, IIdeMessenger } from "../context/IdeMessenger";
 import { useAppSelector } from "../redux/hooks";
 
-/** The user stopped: scripts that are still running end now, not at their time limit. */
+/** Built-in tools that start a process which can take long. */
+const STOPPABLE = new Set<string>([
+  BuiltInToolNames.RunTests,
+  BuiltInToolNames.RunChecks,
+]);
+
+/** The user stopped: scripts and test runs that are still going on end now, not at their time limit. */
 export function endCustomTools(
   m: IIdeMessenger,
   history: ChatHistoryItem[],
@@ -17,7 +24,8 @@ export function endCustomTools(
   for (const call of history.flatMap((h) => h.toolCallStates ?? []))
     if (
       call.status === "calling" &&
-      call.tool?.group === CUSTOM_TOOL_GROUP &&
+      (call.tool?.group === CUSTOM_TOOL_GROUP ||
+        STOPPABLE.has(call.toolCall.function.name)) &&
       (!only || call.toolCallId === only)
     )
       m.post("tools/cancel", { toolCallId: call.toolCallId });

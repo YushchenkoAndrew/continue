@@ -24,14 +24,18 @@ import {
   recordedConversation,
   requestShapes,
   taskReport,
+  testRunDue,
 } from "../../util/taskExecution";
+import { cancelToolCall } from "../slices/sessionSlice";
 import { explorer } from "../../util/test/explorer";
 import {
   ORDERS_FACTS,
-  ORDERS_FILES,
   REQUESTS_FACTS,
   writeLargeRequests,
+  cancelReasonReturned,
+  ORDERS_FILES,
 } from "../../util/test/largeProjects";
+import { HOTFIX_RULES } from "../../util/test/hotfixProject";
 import { measure } from "../../util/test/measure";
 import { Call, createReplay, Step } from "../../util/test/replayHarness";
 import {
@@ -255,6 +259,7 @@ describe("C: taking old results out", () => {
     results(b).filter((r) => r.text.includes("shortened to make room"));
 
   it("happens in batches, keeps the latest rounds and the pairs, and leaves a way back", async () => {
+    world.budget = { off: ["compaction"] };
     const one = start("one");
     await one.say(REQUEST_TEXT, [...reads(9), "That is all."]);
     soundRequests(one.bodies);
@@ -309,6 +314,7 @@ describe("C: taking old results out", () => {
   }, 60_000);
 
   it("what could not be had back stays, whatever its age", async () => {
+    world.budget = { off: ["compaction"] };
     world.testResult = `Tests: 1 passed, 1 total\n${Array.from({ length: 90 }, (_, i) => `  case ${i} took 3 ms`).join("\n")}`;
     const one = start("one");
     await one.say(`Run the tests of ${SPEC}.`, [
@@ -329,6 +335,7 @@ describe("C: taking old results out", () => {
   }, 60_000);
 
   it("the last failure stays until something is done about it", async () => {
+    world.budget = { off: ["compaction"] };
     world.testResult = `Tests: 1 failed, 1 total\n${"  at Object.<anonymous> (test/a.spec.ts:1:1)\n".repeat(40)}`;
     const one = start("one");
     await one.say(REQUEST_TEXT, [
@@ -343,6 +350,231 @@ describe("C: taking old results out", () => {
     expect(run.text).toContain("1 failed, 1 total");
     expect(run.text).not.toContain("shortened");
     expect(stateOf(b)).toMatch(/FAILED \(.*\) \[E\d+\]/);
+  }, 60_000);
+});
+
+describe("C2: with a recorded task every file is kept once, in full", () => {
+  const file = (i: number) => `src/part-${i}.ts`;
+  const line = (i: number, k: number) =>
+    `export const value_${i}_${k} = compute(${k}, 'part ${i}');`;
+  beforeEach(() => {
+    writeLargeRequests(repo, git);
+    for (let i = 0; i < 26; i++)
+      fs.writeFileSync(
+        path.join(repo, file(i)),
+        Array.from({ length: 40 }, (_, k) => line(i, k)).join("\n"),
+      );
+  });
+  const reads = (from: number, to: number): Step[] =>
+    Array.from({ length: to - from }, (_, i) => [read(file(from + i))]);
+  const all = (b: WireBody) =>
+    b.messages
+      .filter((m) => m.role !== "assistant")
+      .map((m) => m.content)
+      .join("\n");
+  const record = (b: WireBody) =>
+    b.messages[1].content.includes("was replaced by this record")
+      ? b.messages[1].content
+      : "";
+
+  it("nothing is shortened before; after it all lines are still there, none twice", async () => {
+    world.contextLength = 24_576;
+    const one = start("kept");
+    const looked: Step[] = [
+      "compute",
+      "value_",
+      "part ",
+      "export",
+      "const",
+      "(1",
+      "(2",
+      "(3",
+      "_3",
+    ].map((word) => [search(word)]);
+    await one.say(REQUEST_TEXT, [...reads(0, 3), ...looked, "That is all."]);
+    soundRequests(one.bodies);
+    const at = one.bodies.findIndex((b) => record(b));
+    expect(at).toBeGreaterThan(5);
+    for (const [n, b] of one.bodies.entries()) {
+      const text = all(b);
+      expect(text).not.toContain("shortened to make room");
+      for (let i = 0; i < Math.min(n, 3); i++)
+        for (const k of [0, 17, 39])
+          expect(
+            text.split(`${k + 1}| ${line(i, k)}`).length - 1,
+            `${n}: ${i}/${k}`,
+          ).toBe(1);
+    }
+    // and it is known to be there: the state does not call it missing, a repeated call points to it
+    const last = one.bodies.at(-1)!;
+    expect(record(last)).toMatch(/^E1 src\/part-0\.ts, lines 1-40, all/m);
+    expect(stateOf(last)).not.toMatch(/Not in full[^\n]*E1\b/);
+    await one.say("go on", [[read(file(0))], [read(file(0), 5, 9)], "ok"]);
+    expect(one.outputs().at(-2)).toContain("in the record at the beginning");
+    expect(ran("read_file")).toHaveLength(3);
+  }, 60_000);
+
+  it("a second record begins like the first one, which the server has processed", async () => {
+    world.contextLength = 24_000;
+    const one = start("again");
+    await one.say(REQUEST_TEXT, [...reads(0, 26), "That is all."]);
+    const records = [...new Set(one.bodies.map(record).filter(Boolean))];
+    expect(records.length).toBeGreaterThan(1);
+    const files = (r: string) =>
+      [...r.matchAll(/^E\d+ (src\/part-\d+\.ts)/gm)].map((m) => m[1]);
+    expect(files(records[1]).slice(0, files(records[0]).length)).toEqual(
+      files(records[0]),
+    );
+  }, 60_000);
+
+  it("what a command returned is taken along, it is not run again to be seen", async () => {
+    world.testResult = `Tests: 1 failed, 1 total\n${"  at Object.<anonymous> (test/a.spec.ts:1:1)\n".repeat(40)}`;
+    const one = start("command");
+    await one.say(REQUEST_TEXT, [
+      [["create_new_file", { filepath: NEW_TEST, contents: "// t\n" }]],
+      [["run_tests", { files: [NEW_TEST] }]],
+      ...reads(0, 24),
+      "That is all.",
+    ]);
+    const b = one.bodies.at(-1)!;
+    expect(record(b)).toContain("1 failed, 1 total");
+  }, 60_000);
+});
+
+describe("deciding", () => {
+  it("many steps without a change: decide, or ask the user; not one more thing that is missing", async () => {
+    SCENARIOS.wide.write(repo, git);
+    world.contextLength = 65_536;
+    const one = start("one");
+    await one.say(SCENARIOS.wide.text, standIn("wide").next);
+    const notes = one.bodies.map(stateOf);
+    expect(
+      notes.some((n) => n.includes("ask the user once with ask_user")),
+    ).toBe(true);
+    expect(notes.join("\n")).not.toContain("name the one specific thing");
+    // the title of the ticket, not "create me a test"
+    expect(one.ledger().deliverable).toContain("HOT - FIX");
+  }, 120_000);
+
+  it("the second reported run: with 64K everything that was read is there when the test is written", async () => {
+    SCENARIOS.wide.write(repo, git);
+    world.contextLength = 65_536;
+    world.rules = [
+      { name: "NestJS", source: "rules-block", rule: HOTFIX_RULES },
+    ];
+    const model = standIn("wide");
+    const one = start("one");
+    await one.say(SCENARIOS.wide.text, model.next);
+    expect(model.lost).toEqual([]);
+    expect(one.ledger().metrics.compactions).toBeLessThanOrEqual(2);
+    expect(one.ledger().metrics.condensed).toBe(0);
+    expect(one.ledger().status).toBe("completed");
+  }, 120_000);
+});
+
+describe("running a new test is the user's decision, so the user is asked", () => {
+  const NOTE =
+    "Tests are not run automatically; needs user to run the command or explicitly ask for it.";
+  const PLAN = ["Add the new test case", "Run the test to verify"];
+  const write: Step = [
+    ["create_new_file", { filepath: NEW_TEST, contents: "// t\n" }],
+  ];
+  const plan: Step = [
+    ["update_plan", { objective: "o", steps: PLAN.map((text) => ({ text })) }],
+  ];
+  const block: Step = [
+    [
+      "update_plan",
+      {
+        set: [
+          { step: 1, status: "done" },
+          { step: 2, status: "blocked", note: NOTE },
+        ],
+      },
+    ],
+  ];
+  const run: Step = [["run_tests", { files: [NEW_TEST] }]];
+  const last = (one: ReturnType<typeof start>) =>
+    one
+      .session()
+      .history.flatMap((h) => h.toolCallStates ?? [])
+      .at(-1)!;
+  beforeEach(() => {
+    writeLargeRequests(repo, git);
+    world.policies = { run_tests: "allowedWithPermission" };
+    world.testResult = "Tests: 1 passed, 1 total";
+    world.rules = [
+      {
+        name: "House rules",
+        source: "rules-block",
+        rule: "- Do not run or write tests unless explicitly asked.",
+      },
+    ];
+  });
+
+  it("a step that waits for permission is not marked blocked; the call that asks is named", async () => {
+    const one = start("ask-1");
+    await one.say(REQUEST_TEXT, [plan, write, block, run, "never reached"]);
+    expect(one.outputs().join("\n")).toContain(
+      `Not marked blocked. The test is written and was not run, and the user was not asked about it. Call run_tests files=["${NEW_TEST}"] now.`,
+    );
+    // the chat shows it with Accept and Reject; nothing ran
+    expect(last(one).toolCall.function.name).toBe("run_tests");
+    expect(last(one).status).toBe("generated");
+    expect(ran("run_tests")).toEqual([]);
+    expect(one.ledger().status).toBe("waiting");
+  }, 60_000);
+
+  it("an answer without a word to the user about the run is not the end either", async () => {
+    const one = start("ask-2");
+    await one.say(REQUEST_TEXT, [write, "The test was added.", run]);
+    expect(last(one).toolCall.function.name).toBe("run_tests");
+    expect(last(one).status).toBe("generated");
+  }, 60_000);
+
+  it("a no is an answer: it is not asked again", async () => {
+    const one = start("ask-3");
+    await one.say(REQUEST_TEXT, [plan, write, run]);
+    one.store.dispatch(
+      cancelToolCall({ toolCallId: last(one).toolCallId }) as any,
+    );
+    const { history } = one.session();
+    expect(
+      testRunDue("ask-3", history, { runTests: "asks", askUser: true }),
+    ).toBeUndefined();
+  }, 60_000);
+
+  it("a real obstacle can be reported: the run was tried", async () => {
+    world.policies = {};
+    world.fail = (name) =>
+      name === "run_tests" ? "No test runner detected" : undefined;
+    const one = start("ask-4");
+    await one.say(REQUEST_TEXT, [
+      plan,
+      write,
+      run,
+      block,
+      "It needs a runner.",
+    ]);
+    expect(one.outputs().join("\n")).not.toContain("Not marked blocked");
+    expect(one.ledger().status).toBe("blocked");
+  }, 60_000);
+
+  it("without that tool ask_user is named, and who asked for no run gets none", async () => {
+    world.policies = { run_tests: "disabled" };
+    const one = start("ask-5");
+    await one.say(REQUEST_TEXT, [write, "Added.", "Added.", "Added."]);
+    const due = (runTests?: "asks") =>
+      testRunDue("ask-5", one.session().history, { runTests, askUser: true });
+    expect(due()).toContain("with ask_user whether to run");
+    const two = start("ask-6");
+    await two.say(`${REQUEST_TEXT}\n\nDo not run the test.`, [write, "Added."]);
+    expect(
+      testRunDue("ask-6", two.session().history, {
+        runTests: "asks",
+        askUser: true,
+      }),
+    ).toBeUndefined();
   }, 60_000);
 });
 
@@ -366,7 +598,7 @@ describe("D: replacing the older conversation", () => {
     await one.say(REQUEST_TEXT, [
       [["git_show", { rev: "HEAD" }]],
       [read(SPEC, 360, 365)],
-      ...steps(8),
+      ...steps(11),
       "That is all.",
     ]);
     soundRequests(one.bodies);
@@ -391,7 +623,7 @@ describe("D: replacing the older conversation", () => {
       // the instructions and tools are the same: the server has them already
       expect(b.messages[0].content).toBe(one.bodies[0].messages[0].content);
     }
-    expect(t.changes).toHaveLength(8);
+    expect(t.changes).toHaveLength(11);
     // the ids in the record lead somewhere
     const refs = after[0].messages[1].content.match(/^E\d+(?= )/gm) ?? [];
     expect(refs.length).toBeGreaterThan(0);
@@ -681,7 +913,7 @@ describe("H: a server that can only go back to a checkpoint", () => {
     SCENARIOS.orders.write(repo, git);
     world.checkpoints = {};
     // a state that is long from the start
-    world.budget = { state: 1000 };
+    world.budget = { state: 1000, off: ["short"] };
     world.thinking = (n) => `Step ${n}: what is known decides what is next.`;
     const model = standIn("orders");
     const one = start("one");
@@ -711,6 +943,72 @@ describe("H: a server that can only go back to a checkpoint", () => {
     expect(taskReport("one")).toContain("state in its own message");
     // the conversation itself knows nothing of it
     expect(JSON.stringify(one.session().history)).not.toContain("System note");
+  }, 120_000);
+
+  // The run of 29 December, 22:36: "run the tests" as a second message took 104 seconds until the
+  // first token. A rule for test files was in the system message and left it, and the reasoning of
+  // the first turn was dropped, so nothing of 52,000 tokens could be taken from the cache.
+  it("a second message of the user does not have everything processed again", async () => {
+    const RULE = "RULE-FOR-TESTS: use the factories.";
+    for (const refuses of [false, true]) {
+      reset();
+      SCENARIOS.orders.write(repo, git);
+      world.testResult = "Tests: 1 passed, 1 total";
+      world.contextLength = 65_536;
+      world.checkpoints = { refuses };
+      world.thinking = (n) => `Thought ${n}: what is known decides the next.`;
+      world.rules = [
+        { name: "Always", source: "rules-block", rule: "Be brief." },
+        {
+          name: "Tests",
+          source: "rules-block",
+          globs: "**/*spec.ts",
+          rule: RULE,
+        },
+      ];
+      const id = `followup-${refuses}`;
+      const one = start(id);
+      await one.say(SCENARIOS.orders.text, standIn("orders").next);
+      const n = one.bodies.length;
+      await one.say("Run the test again, please.", [
+        [["run_tests", { files: [SPEC] }]],
+        "It passed.",
+      ]);
+      expect(one.bodies.length).toBeGreaterThan(n + 1);
+      // the start of the request is the same from the first request to the last
+      const systems = new Set(one.bodies.map((b) => b.messages[0].content));
+      expect(systems.size).toBe(1);
+      expect([...systems][0]).toContain("Be brief.");
+      // the rule is there from where a file made it apply, once, and stays there
+      const times = one.bodies.map(
+        (b) =>
+          b.messages
+            .map((m) => m.content)
+            .join("\n")
+            .split(RULE).length - 1,
+      );
+      expect(times[0]).toBe(0);
+      expect(times.slice(times.indexOf(1))).toEqual(
+        times.slice(times.indexOf(1)).map(() => 1),
+      );
+      const holder = (b: WireBody) =>
+        b.messages.findIndex((m) => m.content.includes(RULE));
+      expect(holder(one.bodies[n])).toBe(holder(one.bodies[n - 1]));
+      const thoughts = one.bodies[n].messages.filter((m) =>
+        m.reasoning_content?.includes("Thought"),
+      ).length;
+      const [before, after] = requestShapes(id)
+        .slice(n - 1, n + 1)
+        .map((x) => x.served!);
+      const again = after.tokens - after.cached!;
+      if (refuses) expect(thoughts).toBe(0);
+      else {
+        expect(thoughts).toBeGreaterThan(5);
+        expect(before.tokens).toBeGreaterThan(15_000);
+        expect(again).toBeLessThan(3000);
+      }
+      console.log(`[followup] refuses=${refuses} ${after.tokens} ${again}`);
+    }
   }, 120_000);
 
   it("keeps it in the result where the template takes nothing else, or the config says so", async () => {
@@ -766,3 +1064,77 @@ it("the made-up editor can do what the tools for looking around need", async () 
   for (const s of one.session().history)
     for (const c of s.toolCallStates ?? []) expect(c.status).toBe("done");
 }, 60_000);
+
+describe("I: the reported task, with rules that take 3,000 tokens of every request", () => {
+  const play = async () => {
+    SCENARIOS.hotfix.write(repo, git);
+    world.testResult = "Tests: 1 passed, 1 total";
+    world.rules = [
+      {
+        name: "NestJS Test Engineer",
+        source: "rules-block",
+        rule: HOTFIX_RULES,
+      },
+    ];
+    world.thinking = (step) =>
+      Array.from(
+        { length: 14 },
+        (_, i) => `Step ${step}, thought ${i}: what follows from the files?`,
+      ).join(" ");
+    const model = standIn("hotfix");
+    const one = start("one");
+    await one.say(SCENARIOS.hotfix.text, model.next);
+    return { model, one, m: one.ledger().metrics };
+  };
+
+  it("does not go round in circles for source that was taken out", async () => {
+    const { model, one, m } = await play();
+    // it was 10 times, and the task ended blocked, before the limits followed the room that is left
+    expect(model.lost).toEqual([]);
+    expect(m.compactions).toBeLessThanOrEqual(7);
+    // a file that was not read yet is never refused
+    expect(one.outputs().join("\n")).not.toContain("lookups were made");
+    expect(one.bodies.length).toBeLessThan(32);
+    expect(world.executed.map(([n]) => n)).toContain("run_tests");
+    expect(one.ledger().status).toBe("completed");
+    for (const [n, b] of one.bodies.entries())
+      expect(pairingProblem(b), `request ${n}`).toBeUndefined();
+  }, 120_000);
+
+  it("with 64K nothing has to be fetched twice", async () => {
+    world.contextLength = 65_536;
+    const { model, m } = await play();
+    expect(model.lost).toEqual([]);
+    expect(m.compactions).toBe(0);
+  }, 120_000);
+});
+
+it("the verdict on the orders task comes from running the code", async () => {
+  SCENARIOS.orders.write(repo, git);
+  expect(await cancelReasonReturned(repo)).toBe(false);
+  const edit = (file: string, from: string, to: string) => {
+    const p = path.join(repo, file);
+    fs.writeFileSync(
+      p,
+      fs.readFileSync(p, "utf8").replace(from, () => to),
+    );
+  };
+  // as Qwen4 did it: another name in the database, and only there if it was given
+  edit(
+    ORDERS_FILES.service,
+    "markCancelled(id);",
+    "markCancelled(id, reason);",
+  );
+  edit(
+    ORDERS_FILES.repository,
+    "async markCancelled(id: string) {\n    return this.db.update('orders', id, { status: 'cancelled' });",
+    "async markCancelled(id: string, reason?: string) {\n    return this.db.update('orders', id, { status: 'cancelled', cancel_reason: reason });",
+  );
+  expect(await cancelReasonReturned(repo)).toBe(false);
+  edit(
+    ORDERS_FILES.mapper,
+    "return { id: row.id, status: row.status, total: row.total };",
+    "const order: OrderResponse = { id: row.id, status: row.status, total: row.total };\n  if (row.cancel_reason) order.cancelReason = row.cancel_reason;\n  return order;",
+  );
+  expect(await cancelReasonReturned(repo)).toBe(true);
+});

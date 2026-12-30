@@ -9,6 +9,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as ts from "typescript";
 import { PROJECT, writeRequestsProject } from "./requestsProject";
 
 export interface Fact {
@@ -357,4 +358,57 @@ export function writeOrders(repo: string, git: Git) {
   ]);
   git("add", "-A");
   git("commit", "-q", "-m", "feat: orders");
+}
+
+/**
+ * Whether a cancellation keeps its reason, found out by running the code: there is more than one way
+ * to write it.
+ */
+export async function cancelReasonReturned(repo: string): Promise<boolean> {
+  const loaded = new Map<string, any>();
+  const load = (file: string): any => {
+    const known = loaded.get(file);
+    if (known) return known;
+    const exports = {};
+    loaded.set(file, exports);
+    const { outputText } = ts.transpileModule(
+      fs.readFileSync(path.join(repo, file), "utf8"),
+      {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2020,
+        },
+      },
+    );
+    new Function("exports", "require", outputText)(exports, (name: string) =>
+      load(`${path.posix.join(path.posix.dirname(file), name)}.ts`),
+    );
+    return exports;
+  };
+  try {
+    const cancel = async (body: { reason?: string }) => {
+      let row: object = { id: "o-1", status: "open", total: 10 };
+      const db = {
+        one: async () => row,
+        query: async () => [],
+        update: async (_: string, __: string, values: object) =>
+          (row = { ...row, ...values }),
+      };
+      const { OrdersRepository } = load(O.repository);
+      const { OrdersService } = load(O.service);
+      const { OrdersController } = load(O.controller);
+      const service = new OrdersService(new OrdersRepository(db), db);
+      return new OrdersController(service, db).cancel("o-1", body);
+    };
+    const withReason = await cancel({ reason: "changed mind" });
+    const without = await cancel({});
+    return (
+      withReason.cancelReason === "changed mind" &&
+      withReason.status === "cancelled" &&
+      !without.cancelReason
+    );
+  } catch (e) {
+    console.warn("The orders code does not run", e);
+    return false;
+  }
 }

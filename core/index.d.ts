@@ -438,6 +438,8 @@ export interface ToolCall {
 
 export interface ToolCallDelta {
   id?: string;
+  /** Which call of the message a piece belongs to; pieces after the first carry no id. */
+  index?: number;
   type?: "function";
   function?: {
     name?: string;
@@ -540,6 +542,8 @@ export interface ContextItem {
   uri?: ContextItemUri;
   hidden?: boolean;
   status?: string;
+  /** Of a test run, for the chat only: what the model gets is `content`. */
+  testResult?: import("./tools/verification/testResult").TestResult;
 }
 
 export interface ContextItemWithId extends ContextItem {
@@ -589,6 +593,8 @@ interface McpUiState {
 // Will exist only on "assistant" messages with tool calls
 interface ToolCallState {
   toolCallId: string;
+  /** While it is streamed: its place in the message, and the id the server gave it. */
+  streamed?: { index?: number; id?: string };
   toolCall: ToolCall;
   status: ToolStatus;
   parsedArgs: any;
@@ -1311,6 +1317,10 @@ export interface BaseCompletionOptions {
   prediction?: Prediction;
   tools?: Tool[];
   toolChoice?: ToolChoice;
+  /** Several tool calls in one answer. Undefined: as the provider does it by default. */
+  parallelToolCalls?: boolean;
+  /** For servers that keep it (llama.cpp): tokens of thinking after which the answer has to begin. */
+  thinkingBudgetTokens?: number;
   reasoning?: boolean;
   reasoningBudgetTokens?: number;
   promptCaching?: boolean;

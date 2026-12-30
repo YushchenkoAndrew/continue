@@ -1,0 +1,19 @@
+
+ RUN  v3.2.6 /tmp/work73/fx/v
+
+stdout | fail.test.js > GET /v1/requests/:id > output > is fine
+hello from a test
+
+ ❯ fail.test.js (3 tests | 2 failed) 12ms
+   × GET /v1/requests/:id > output > returns the answer in the output field 9ms
+     → expected { id: 'id', name: 'string' } to deeply equal { value: { id: 'id', name: 'string' } }
+   ✓ GET /v1/requests/:id > output > is fine 1ms
+   × GET /v1/requests/:id > throws 0ms
+     → Cannot read properties of undefined (reading 'id')
+ ✓ pass.test.js (3 tests | 2 skipped) 2ms
+
+ Test Files  2 failed | 1 passed (3)
+      Tests  2 failed | 2 passed | 1 skipped | 1 todo (6)
+   Start at  02:33:05
+   Duration  591ms (transform 28ms, setup 0ms, collect 21ms, tests 14ms, environment 0ms, prepare 162ms)
+

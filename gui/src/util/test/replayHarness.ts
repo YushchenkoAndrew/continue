@@ -1,3 +1,6 @@
+import { cancelVerification } from "core/tools/implementations/verification";
+import { startingPoints } from "core/tools/projectIndex/startingPoints";
+import type { ServerSupport } from "core/llm/serverSupport";
 import { getTaskJournal } from "core/edit/journal";
 import { inspectChanges } from "core/edit/journal/inspect";
 import {
@@ -32,7 +35,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { vi } from "vitest";
 
 import { forgetCondensed } from "../../redux/util/condense";
-import { updateHistoryItemAtIndex } from "../../redux/slices/sessionSlice";
+import {
+  updateHistoryItemAtIndex,
+  updateToolCallOutput,
+} from "../../redux/slices/sessionSlice";
 import { RootState } from "../../redux/store";
 import { handleApplyStateUpdate } from "../../redux/thunks/handleApplyStateUpdate";
 import { streamNormalInput } from "../../redux/thunks/streamNormalInput";
@@ -45,7 +51,7 @@ import {
   resetTaskExecution,
   taskView,
 } from "../taskExecution";
-import { CheckpointServer, createWire } from "./wireModel";
+import { Answer, CheckpointServer, createWire } from "./wireModel";
 import { createMockStore, getEmptyRootState } from "./mockStore";
 
 /**
@@ -254,8 +260,17 @@ export function createReplay(tmp: string) {
   const world = {
     /** Every tool that really ran in core, in order. */
     executed: [] as Call[],
+    /** When each tool began and ended. */
+    timeline: [] as ["start" | "end", string, any][],
+    delay: undefined as
+      ((name: string, args: any) => Promise<void> | void) | undefined,
+    pieces: undefined as Answer["pieces"],
+    /** Ids the server gives its calls, by their number. */
+    callId: undefined as ((n: number) => string) | undefined,
     /** What the test runner prints; a function looks at the repository first. */
     testResult: "Tests: 1 failed, 1 total" as string | (() => string),
+    /** `run_tests` starts the project's own runner instead. */
+    realTests: false,
     fail: undefined as ((name: string) => string | undefined) | undefined,
     acceptEdits: true,
     /** What the model thinks before the tool calls of a step. */
@@ -264,6 +279,13 @@ export function createReplay(tmp: string) {
     contextLength: 32768,
     /** The server caches as llama.cpp does with Qwen4; otherwise it reports no cache. */
     checkpoints: undefined as CheckpointServer | undefined,
+    /** A real server is asked itself. */
+    takesNote: undefined as
+      ((reasoning: boolean) => Promise<boolean>) | undefined,
+    /** What the server says it can do. */
+    support: undefined as ServerSupport | undefined,
+    /** The extension reads what a task begins with; scripted models have their own first steps. */
+    start: false,
     /** `contextBudget` of the config. */
     budget: undefined as Record<string, unknown> | undefined,
     /** The user's rules, part of the system message. */
@@ -275,6 +297,8 @@ export function createReplay(tmp: string) {
     openFile: undefined as string | undefined,
     /** Tools of the user, next to the built-in ones. */
     customTools: [] as Tool[],
+    /** Tools that are not simply allowed. */
+    policies: {} as Record<string, "allowedWithPermission" | "disabled">,
     /** Accepted edits stay in the editor, as with a file that could not be saved. */
     saveEdits: true,
     unsaved: new Map<string, string>(),
@@ -294,7 +318,10 @@ export function createReplay(tmp: string) {
     state.config.config.tools = tools.map(serializeTool);
     state.config.config.selectedModelByRole.chat = model;
     state.ui.toolSettings = Object.fromEntries(
-      tools.map((t) => [t.function.name, "allowedWithoutPermission"]),
+      tools.map((t) => [
+        t.function.name,
+        world.policies[t.function.name] ?? "allowedWithoutPermission",
+      ]),
     );
     state.config.config.selectedModelByRole.chat = {
       ...model,
@@ -313,7 +340,13 @@ export function createReplay(tmp: string) {
     const requests: string[] = [];
     const handlers: Record<string, (d: any) => Promise<any>> = {
       "llm/compileChat": async (d) => wire.compile(d.messages, d.options),
-      "llm/takesNoteAfterResults": async (d) => wire.takesNote(d.reasoning),
+      "llm/takesNoteAfterResults": async (d) =>
+        (world.takesNote ?? wire.takesNote)(d.reasoning),
+      "llm/serverSupport": async () => world.support,
+      "tasks/startingPoints": async (d) =>
+        world.start
+          ? startingPoints(ide, d.request, d.budget, d.perFile)
+          : { files: [], considered: 0 },
       // the summariser of a compaction: a brief as bad as a small model's
       "llm/complete": async (d) => {
         world.compactions.push(d.prompt);
@@ -333,9 +366,12 @@ export function createReplay(tmp: string) {
         const name = toolCall.function.name;
         const args = JSON.parse(toolCall.function.arguments);
         world.executed.push([name, args]);
+        world.timeline.push(["start", name, args]);
+        await world.delay?.(name, args);
+        world.timeline.push(["end", name, args]);
         const problem = world.fail?.(name);
         if (problem) return { contextItems: [], errorMessage: problem };
-        if (name === "run_tests") {
+        if (name === "run_tests" && !world.realTests) {
           const result =
             typeof world.testResult === "string"
               ? world.testResult
@@ -358,6 +394,8 @@ export function createReplay(tmp: string) {
           ledgerId,
           toolPolicies: policies,
           toolCallId: toolCall.id,
+          onPartialOutput: (p: any) =>
+            store.dispatch(updateToolCallOutput(p) as any),
           config: {
             tools,
             contextBudget: world.budget,
@@ -428,6 +466,11 @@ export function createReplay(tmp: string) {
             status: "error",
             error: e.message,
           }))) as any;
+    const post = m.post.bind(m);
+    m.post = ((type: any, data: any) => {
+      if (type === "tools/cancel") cancelVerification(data.toolCallId);
+      return post(type, data);
+    }) as any;
     initTaskExecution(m);
 
     /** An edit is decided outside the model step that made it; the loop goes on afterwards. */
@@ -517,8 +560,9 @@ export function createReplay(tmp: string) {
               ? { content: step }
               : {
                   thinking: world.thinking?.(i - 1),
+                  pieces: world.pieces,
                   toolCalls: step.map(([name, args]) => ({
-                    id: `${sessionId}-c${n++}`,
+                    id: world.callId?.(n++) ?? `${sessionId}-c${n++}`,
                     name,
                     args,
                   })),
@@ -542,6 +586,10 @@ export function createReplay(tmp: string) {
 
   function reset() {
     world.executed = [];
+    world.timeline = [];
+    world.delay = undefined;
+    world.pieces = undefined;
+    world.callId = undefined;
     world.fail = undefined;
     world.acceptEdits = true;
     world.thinking = undefined;
@@ -549,7 +597,11 @@ export function createReplay(tmp: string) {
     world.openFile = undefined;
     world.contextLength = 32768;
     world.budget = undefined;
+    world.support = undefined;
+    world.start = false;
+    world.policies = {};
     world.checkpoints = undefined;
+    world.takesNote = undefined;
     forgetStatePlaces();
     world.rules = [];
     world.compactions = [];
@@ -557,6 +609,7 @@ export function createReplay(tmp: string) {
     world.saveEdits = true;
     world.unsaved.clear();
     world.testResult = "Tests: 1 failed, 1 total";
+    world.realTests = false;
     restart("one");
     restart("two");
     fs.rmSync(path.join(tmp, "home", "tasks"), {
@@ -565,5 +618,5 @@ export function createReplay(tmp: string) {
     });
     writeFixture();
   }
-  return { repo, git, world, start, restart, reset };
+  return { repo, git, ide, world, start, restart, reset };
 }

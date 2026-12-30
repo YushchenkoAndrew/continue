@@ -7,8 +7,9 @@ export interface EditToolArgs {
   changes: string;
 }
 
-export const NO_PARALLEL_TOOL_CALLING_INSTRUCTION =
-  "This tool CANNOT be called in parallel with any other tools, including itself";
+/** Calls of one answer run in their order; two edits of one file would not see each other. */
+export const ONE_EDIT_PER_FILE_INSTRUCTION =
+  "At most one edit of a file per answer; other calls may stand next to it.";
 
 const CHANGES_DESCRIPTION =
   "Any modifications to the file, showing only needed changes. Do NOT wrap this in a codeblock or write anything besides the code changes. In larger files, use brief language-appropriate placeholders for large unmodified sections, e.g. '// ... existing code ...'";
@@ -24,7 +25,7 @@ export const editFileTool: Tool = {
   isInstant: false,
   function: {
     name: BuiltInToolNames.EditExistingFile,
-    description: `Use this tool to edit an existing file. If you don't know the contents of the file, read it first.\n${EDIT_CODE_INSTRUCTIONS}\n${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}`,
+    description: `Use this tool to edit an existing file. If you don't know the contents of the file, read it first.\n${EDIT_CODE_INSTRUCTIONS}\n${ONE_EDIT_PER_FILE_INSTRUCTION}`,
     parameters: {
       type: "object",
       required: ["filepath", "changes"],

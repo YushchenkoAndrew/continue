@@ -77,4 +77,37 @@ describe("condense", () => {
       "[E-a: the same result follows below]",
     );
   });
+
+  it("what was asked for again goes last", () => {
+    const again = [
+      ...history.slice(0, 2),
+      step("a2", "read_file", long),
+      step("c", "read_file", long),
+      step("d", "read_file", long),
+      step("e", "read_file", long),
+      step("z", "ls", "x"),
+    ];
+    run(4000, 0, again);
+    // the grep, the first copy, and the reads around it, but not the result that was missed
+    expect(ids()).toContain("c");
+    expect(ids()).toContain("d");
+    expect(ids()).not.toContain("a2");
+  });
+
+  it("keeps parts of source first, single lines if that is not enough, nothing at last", () => {
+    const parts = { ...help, focus: () => "PARTS ".repeat(150) };
+    const go = (wanted: number, needed: number) =>
+      condense("s", history, { wanted, needed }, parts, new Map(), {});
+    go(1e9, 0);
+    expect(condensedOutputs("s").get("a")).toContain("PARTS");
+    expect(condensedOutputs("s").get("b")).not.toContain("PARTS");
+    go(1e9, 1e9);
+    expect(condensedOutputs("s").get("a")).not.toMatch(/PARTS|kkkk/);
+  });
+
+  it("does not touch a few lines of source for the little that would bring", () => {
+    const few = [step("s", "read_file", "x".repeat(1200)), ...history];
+    run(1e9, 0, few);
+    expect(ids()).not.toContain("s");
+  });
 });

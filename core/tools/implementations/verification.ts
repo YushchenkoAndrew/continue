@@ -1,31 +1,51 @@
+import { stripAnsi } from "../../util/ansi";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ToolImpl } from ".";
-import { IDE } from "../..";
+import { IDE, ToolExtras } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { getProjectIndex } from "../projectIndex/projectIndex";
+import { OutputBuffer } from "../verification/outputBuffer";
+import { killTree } from "../verification/processTree";
+import {
+  forModel,
+  runningTests,
+  testResultOf,
+  type TestResult,
+} from "../verification/testResult";
 import {
   checkCommand,
   Command,
   condenseOutput,
   ProjectFacts,
   sanitizeRelativePaths,
-  stripAnsi,
   testCommand,
   VerifyKind,
 } from "../verification/verify";
 import { readBudgetChars } from "./readBudget";
 
 const TIMEOUT_MS = 5 * 60_000;
-const MAX_LOG_BYTES = 2_000_000;
+/** The chat shows how a run goes on this often. */
+const SHOW_EVERY_MS = 500;
 
-const logs = new Map<string, string>(); // id -> full output (last few runs)
+/** Raw output of the last runs, in memory only. */
+const MAX_LOGS = 20;
+const MAX_ALL_LOGS = 20_000_000;
+const logs = new Map<string, string>();
 function storeLog(text: string): string {
-  const id = Math.random().toString(36).slice(2, 7);
+  // long enough that an id from before a restart never means a run of now
+  const id = Math.random().toString(36).slice(2, 10);
   logs.set(id, text);
-  if (logs.size > 6) logs.delete(logs.keys().next().value as string);
+  let size = [...logs.values()].reduce((n, l) => n + l.length, 0);
+  for (const [old, log] of logs) {
+    if (old === id || (logs.size <= MAX_LOGS && size <= MAX_ALL_LOGS)) break;
+    logs.delete(old);
+    size -= log.length;
+  }
   return id;
 }
+/** As it was printed; undefined after a restart, or when many runs came after it. */
+export const rawTestOutput = (id: string): string | undefined => logs.get(id);
 
 async function projectFacts(
   ide: IDE,
@@ -65,56 +85,123 @@ async function projectFacts(
   };
 }
 
+const running = new Map<string, () => void>();
+/** Of all runs: they must not outlive the extension (a window that is reloaded or closed). */
+const unfinished = new Set<() => void>();
+process.once("exit", () => unfinished.forEach((kill) => kill()));
+
+/** Stops the run of this call, with everything it has started. */
+export function cancelVerification(toolCallId: string): void {
+  running.get(toolCallId)?.();
+}
+
+interface Finished {
+  code: number | null;
+  signal: string | null;
+  /** Both streams in the order they came in. */
+  output: OutputBuffer;
+  stdout: OutputBuffer;
+  stderr: OutputBuffer;
+  ms: number;
+  startedAt: number;
+  timedOut: boolean;
+  cancelled: boolean;
+  startError?: string;
+}
+
 function run(
   command: Command,
   cwd: string,
-): Promise<{
-  code: number | null;
-  output: string;
-  ms: number;
-  timedOut: boolean;
-}> {
+  o: {
+    toolCallId?: string;
+    onOutput?: (r: Pick<Finished, "stdout" | "stderr" | "startedAt">) => void;
+    timeoutMs?: number;
+  } = {},
+): Promise<Finished> {
   return new Promise((resolve) => {
-    const start = Date.now();
-    let output = "";
+    const startedAt = Date.now();
+    const output = new OutputBuffer();
+    const stdout = new OutputBuffer();
+    const stderr = new OutputBuffer();
     let timedOut = false;
+    let cancelled = false;
     // argv spawn, no shell: arguments cannot be interpreted as shell syntax
     const child = spawn(command.cmd, command.args, {
       cwd,
       shell: false,
+      // a group of its own: `npx` and `npm run` only start the runner, which has to end with them
+      detached: process.platform !== "win32",
       env: { ...process.env, CI: "1", FORCE_COLOR: "0", NO_COLOR: "1" },
     });
+    const kill = () => {
+      if (child.pid !== undefined) killTree(child.pid);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
-    }, TIMEOUT_MS);
-    const add = (d: Buffer) => {
-      if (output.length < MAX_LOG_BYTES) output += d.toString();
-    };
-    child.stdout.on("data", add);
-    child.stderr.on("data", add);
-    child.on("error", (e) => {
-      clearTimeout(timer);
-      resolve({
-        code: null,
-        output: `Failed to start "${command.cmd}": ${e.message}`,
-        ms: Date.now() - start,
-        timedOut,
+      kill();
+    }, o.timeoutMs ?? TIMEOUT_MS);
+    unfinished.add(kill);
+    if (o.toolCallId)
+      running.set(o.toolCallId, () => {
+        cancelled = true;
+        kill();
       });
-    });
-    child.on("close", (code) => {
+
+    let lastShown = 0;
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    const show = () => {
+      waiting = undefined;
+      lastShown = Date.now();
+      o.onOutput?.({ stdout, stderr, startedAt });
+    };
+    const listen = (stream: NodeJS.ReadableStream, own: OutputBuffer) => {
+      stream.setEncoding("utf8"); // a character can be split between two chunks
+      stream.on("data", (text: string) => {
+        own.add(text);
+        output.add(text);
+        if (o.onOutput)
+          waiting ??= setTimeout(
+            show,
+            Math.max(0, SHOW_EVERY_MS - (Date.now() - lastShown)),
+          );
+      });
+    };
+    listen(child.stdout, stdout);
+    listen(child.stderr, stderr);
+    if (o.onOutput) show();
+
+    const finish = (
+      code: number | null,
+      signal: string | null,
+      startError?: string,
+    ) => {
       clearTimeout(timer);
-      resolve({ code, output, ms: Date.now() - start, timedOut });
+      clearTimeout(waiting);
+      unfinished.delete(kill);
+      if (o.toolCallId) running.delete(o.toolCallId);
+      resolve({
+        code,
+        signal,
+        output,
+        stdout,
+        stderr,
+        ms: Date.now() - startedAt,
+        startedAt,
+        timedOut,
+        cancelled,
+        startError,
+      });
+    };
+    child.on("error", (e) => {
+      const why = `Failed to start "${command.cmd}": ${e.message}`;
+      output.add(why);
+      finish(null, null, why);
     });
+    child.on("close", finish);
   });
 }
 
-async function execute(
-  command: Command,
-  cwd: string,
-  maxChars: number,
-  ide: IDE,
-) {
+async function localOnly(command: Command, ide: IDE) {
   const info = await ide.getIdeInfo();
   if (info.remoteName && info.remoteName !== "local") {
     throw new ContinueError(
@@ -122,37 +209,130 @@ async function execute(
       `Not supported in remote workspaces. Ask the user to run: ${command.label}`,
     );
   }
-  const res = await run(command, cwd);
-  const clean = stripAnsi(res.output);
+}
+
+const fit = (text: string, max: number, log: string) => {
+  const room = max - log.length - 1;
+  return `${text.length > room ? `${text.slice(0, room - 13)}\n…[truncated]` : text}\n${log}`;
+};
+const logNote = (id: string, size: number) =>
+  `[full log: logId="${id}", ${size} chars; pass logId (and offset) to read it]`;
+
+/** Tests: a structured result for the chat, and in short what matters of it for the model. */
+async function executeTests(
+  command: Command,
+  cwd: string,
+  maxChars: number,
+  extras: Pick<ToolExtras, "ide" | "onPartialOutput" | "toolCallId">,
+) {
+  await localOnly(command, extras.ide);
+  const { toolCallId, onPartialOutput } = extras;
+  const item = (content: string, testResult: TestResult) => [
+    {
+      name: "Verification",
+      description: command.label,
+      content,
+      testResult,
+    },
+  ];
+  const about = { command: command.label, cwd, runner: command.runner };
+  const res = await run(command, cwd, {
+    toolCallId,
+    onOutput:
+      toolCallId && onPartialOutput
+        ? ({ stdout, stderr, startedAt }) =>
+            onPartialOutput({
+              toolCallId,
+              contextItems: item(
+                "",
+                runningTests({
+                  ...about,
+                  startedAt,
+                  stdout: stdout.end(4000),
+                  stderr: stderr.end(4000),
+                }),
+              ),
+            })
+        : undefined,
+  });
+  const raw = res.output.text();
+  const logId = storeLog(raw);
+  const result = testResultOf({
+    ...about,
+    stdout: res.stdout.text(),
+    stderr: res.stderr.text(),
+    truncated: res.stdout.truncated || res.stderr.truncated,
+    exitCode: res.code,
+    signal: res.signal,
+    startedAt: res.startedAt,
+    finishedAt: res.startedAt + res.ms,
+    timedOut: res.timedOut,
+    cancelled: res.cancelled,
+    startError: res.startError,
+    logId,
+  });
+  let text = forModel(result);
+  // a runner whose output is not taken apart: the lines that look like a problem, as before
+  if (result.parser.completeness === "none" && !res.startError) {
+    const { summary, problems } = condenseOutput(raw);
+    if (summary.length || problems.length)
+      text = [
+        text.split("\n")[0],
+        ...summary,
+        ...(problems.length
+          ? ["Problems:", ...problems.map((p) => `  ${p}`)]
+          : []),
+      ].join("\n");
+  }
+  return item(fit(text, maxChars, logNote(logId, raw.length)), result);
+}
+
+async function execute(
+  command: Command,
+  cwd: string,
+  maxChars: number,
+  extras: Pick<ToolExtras, "ide" | "toolCallId">,
+) {
+  await localOnly(command, extras.ide);
+  const res = await run(command, cwd, { toolCallId: extras.toolCallId });
+  const raw = res.output.text();
+  const clean = stripAnsi(raw);
   const { summary, problems } = condenseOutput(clean);
-  const id = storeLog(clean);
-  const status = res.timedOut
-    ? "TIMED OUT"
-    : res.code === 0
-      ? "PASSED"
-      : `FAILED (exit ${res.code})`;
-  let text = [
+  const id = storeLog(raw);
+  const status = res.cancelled
+    ? "CANCELLED"
+    : res.timedOut
+      ? "TIMED OUT"
+      : res.code === 0
+        ? "PASSED"
+        : `FAILED (exit ${res.code})`;
+  const text = [
     `${command.label} → ${status} in ${(res.ms / 1000).toFixed(1)}s`,
     ...summary,
     ...(problems.length ? ["Problems:", ...problems.map((p) => `  ${p}`)] : []),
     res.code !== 0 && problems.length === 0
       ? `Last output:\n${clean.trim().split("\n").slice(-12).join("\n")}`
       : "",
-    `[full log: logId="${id}", ${clean.length} chars; pass logId (and offset) to read it]`,
   ]
     .filter(Boolean)
     .join("\n");
-  if (text.length > maxChars) text = text.slice(0, maxChars) + "\n…[truncated]";
-  return [{ name: "Verification", description: command.label, content: text }];
+  return [
+    {
+      name: "Verification",
+      description: command.label,
+      content: fit(text, maxChars, logNote(id, clean.length)),
+    },
+  ];
 }
 
 function readLog(args: any, maxChars: number) {
   const id = String(args.logId);
-  const log = logs.get(id);
-  if (log === undefined)
+  const raw = logs.get(id);
+  if (raw === undefined)
     throw new Error(
       `No stored log "${id}" (logs are kept for the last few runs only).`,
     );
+  const log = stripAnsi(raw);
   const offset = Math.max(0, Math.trunc(Number(args.offset)) || 0);
   const slice = log.slice(offset, offset + maxChars);
   const more =
@@ -179,7 +359,7 @@ export const runTestsImpl: ToolImpl = async (args, extras) => {
       ContinueErrorReason.Unspecified,
       "No test runner detected from the project's manifests. Ask the user for the command.",
     );
-  return execute(cmd, cwd, max, extras.ide);
+  return executeTests(cmd, cwd, max, extras);
 };
 
 export const runChecksImpl: ToolImpl = async (args, extras) => {
@@ -198,7 +378,7 @@ export const runChecksImpl: ToolImpl = async (args, extras) => {
       ContinueErrorReason.Unspecified,
       `No ${kind} command found in the project's scripts/config. Ask the user for the command.`,
     );
-  return execute(cmd, cwd, max, extras.ide);
+  return execute(cmd, cwd, max, extras);
 };
 
 const TEST_FILE =

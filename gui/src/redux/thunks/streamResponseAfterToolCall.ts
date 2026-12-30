@@ -1,5 +1,5 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
-import { ChatMessage } from "core";
+import { ChatMessage, ToolCallState } from "core";
 import { renderContextItems } from "core/util/messageContent";
 import { perf } from "core/util/perfTrace";
 import { selectCurrentToolCalls } from "../selectors/selectToolCalls";
@@ -19,22 +19,30 @@ import { streamThunkWrapper } from "./streamThunkWrapper";
 function areAllToolsDoneStreaming(
   assistantMessage: ChatHistoryItemWithMessageId,
   continueAfterToolRejection: boolean | undefined,
+  answered: ReadonlySet<string>,
 ): boolean {
   // This might occur because of race conditions, if so, the tools are completed
   if (!assistantMessage.toolCallStates) {
     return true;
   }
 
-  // Only continue if all tool calls are complete
+  // Only continue if all tool calls are complete, and their results are in the conversation. Several
+  // calls can end at the same moment; the one whose result comes last goes on, and no other.
   const completedToolCalls = assistantMessage.toolCallStates.filter(
     (tc) =>
-      tc.status === "done" ||
-      tc.status === "errored" ||
+      ((tc.status === "done" || tc.status === "errored") &&
+        answered.has(tc.toolCallId)) ||
       (continueAfterToolRejection && tc.status === "canceled"),
   );
 
   return completedToolCalls.length === assistantMessage.toolCallStates.length;
 }
+
+export const toolMessage = (call: ToolCallState): ChatMessage => ({
+  role: "tool",
+  content: renderContextItems(call.output ?? []),
+  toolCallId: call.toolCallId,
+});
 
 export const streamResponseAfterToolCall = createAsyncThunk<
   void,
@@ -55,7 +63,6 @@ export const streamResponseAfterToolCall = createAsyncThunk<
           return; // in cases where edit tool is cancelled mid apply, this will be triggered
         }
 
-        const toolOutput = toolCallState.output ?? [];
         const resultStart = performance.now();
 
         // Remember what the model now knows about the file, for the stale-file guard
@@ -72,12 +79,7 @@ export const streamResponseAfterToolCall = createAsyncThunk<
         dispatch(resetNextCodeBlockToApplyIndex());
 
         // Create and dispatch the tool message
-        const newMessage: ChatMessage = {
-          role: "tool",
-          content: renderContextItems(toolOutput),
-          toolCallId,
-        };
-        dispatch(streamUpdate([newMessage]));
+        dispatch(streamUpdate([toolMessage(toolCallState)]));
 
         perf.stage(
           state.session.id,
@@ -98,6 +100,11 @@ export const streamResponseAfterToolCall = createAsyncThunk<
           areAllToolsDoneStreaming(
             assistantMessage,
             state.config.config.ui?.continueAfterToolRejection,
+            new Set(
+              history.flatMap((h) =>
+                h.message.role === "tool" ? [h.message.toolCallId] : [],
+              ),
+            ),
           )
         ) {
           unwrapResult(await dispatch(streamNormalInput({ depth: depth + 1 })));

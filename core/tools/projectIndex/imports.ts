@@ -1,5 +1,7 @@
 /** Static import extraction + resolution to workspace files. Only resolved edges are reported. */
 
+import { aliasTargets, type TsConfig } from "./tsPaths";
+
 export interface RawImport {
   spec: string;
   line: number; // 1-based
@@ -137,12 +139,12 @@ export function extractImports(content: string, path: string): RawImport[] {
   return out;
 }
 
-function dirname(p: string): string {
+export function dirname(p: string): string {
   const i = p.lastIndexOf("/");
   return i === -1 ? "" : p.slice(0, i);
 }
 
-function normalize(p: string): string {
+export function normalize(p: string): string {
   const parts: string[] = [];
   for (const seg of p.split("/")) {
     if (seg === "" || seg === ".") continue;
@@ -182,6 +184,7 @@ export function resolveImport(
     goModule?: string;
     byBase?: Map<string, string[]>;
     byDir?: Map<string, string[]>;
+    tsConfigs?: ReadonlyMap<string, TsConfig>;
   },
 ): string | undefined {
   const e = ext(fromPath);
@@ -199,8 +202,17 @@ export function resolveImport(
     ["c", "h", "cc", "cpp", "hpp"].includes(e)
   ) {
     if (!spec.startsWith(".") && !spec.startsWith("/")) {
-      // bare specifiers: try workspace-root and src-relative (tsconfig baseUrl style), else external
+      // bare specifiers: what tsconfig says, then workspace-root and src-relative, else external
       if (JS_EXT.includes(e)) {
+        for (const at of ctx.tsConfigs
+          ? aliasTargets(spec, fromPath, ctx.tsConfigs)
+          : []) {
+          const hit =
+            tryList(at, JS_CANDIDATES) ??
+            // "@app/x.js" may refer to x.ts here, too
+            tryList(at.replace(/\.(m?js|cjs)$/, ""), JS_CANDIDATES);
+          if (hit) return hit;
+        }
         for (const root of ["", "src/"]) {
           const hit = tryList(normalize(root + spec), JS_CANDIDATES);
           if (hit) return hit;

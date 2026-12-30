@@ -5,7 +5,7 @@ import {
 } from "../../edit/lineEdits/lineEdits";
 import { validateSearchAndReplaceFilepath } from "../../edit/searchAndReplace/validateArgs";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
-import { NO_PARALLEL_TOOL_CALLING_INSTRUCTION } from "./editFile";
+import { ONE_EDIT_PER_FILE_INSTRUCTION } from "./editFile";
 
 const common = {
   group: BUILT_IN_GROUP_NAME,
@@ -26,7 +26,7 @@ export const replaceLinesTool: Tool = {
   ...common,
   function: {
     name: BuiltInToolNames.ReplaceLines,
-    description: `Replace lines startLine-endLine with newText (empty newText deletes). Use line numbers from the latest read; re-read after each edit. Send only the changed lines. ${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}`,
+    description: `Replace lines startLine-endLine with newText (empty newText deletes). Use line numbers from the latest read; read them again after an edit. Send only the changed lines. ${ONE_EDIT_PER_FILE_INSTRUCTION}`,
     parameters: {
       type: "object",
       required: ["filepath", "startLine", "endLine", "newText"],
@@ -84,7 +84,7 @@ export const insertLinesTool: Tool = {
   ...common,
   function: {
     name: BuiltInToolNames.InsertLines,
-    description: `Insert newText after line afterLine (0 = top of file). Use line numbers from the latest read. ${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}`,
+    description: `Insert newText after line afterLine (0 = top of file). Use line numbers from the latest read. ${ONE_EDIT_PER_FILE_INSTRUCTION}`,
     parameters: {
       type: "object",
       required: ["filepath", "afterLine", "newText"],

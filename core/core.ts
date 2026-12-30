@@ -101,6 +101,12 @@ import { walkDirCache } from "./indexing/walkDir";
 import { LLMLogger } from "./llm/logger";
 import { llmStreamChat } from "./llm/streamChat";
 import { takesNoteAfterResults } from "./llm/noteTemplate";
+import { serverSupport } from "./llm/serverSupport";
+import {
+  cancelVerification,
+  rawTestOutput,
+} from "./tools/implementations/verification";
+import { startingPoints } from "./tools/projectIndex/startingPoints";
 import { unloadRouterModel } from "./llm/unloadModel";
 import { BeforeAfterDiff } from "./nextEdit/context/diffFormatting";
 import { processSmallEdit } from "./nextEdit/context/processSmallEdit";
@@ -682,6 +688,16 @@ export class Core {
       return !!model && takesNoteAfterResults(model, msg.data.reasoning);
     });
 
+    on("tasks/startingPoints", async ({ data }) =>
+      startingPoints(this.ide, data.request, data.budget, data.perFile),
+    );
+
+    on("llm/serverSupport", async () => {
+      const model = (await this.configHandler.loadConfig()).config
+        ?.selectedModelByRole.chat;
+      return model ? serverSupport(model) : undefined;
+    });
+
     // Provide messenger to utils so they can interact with GUI + state
     TTS.messenger = this.messenger;
     ChatDescriber.messenger = this.messenger;
@@ -1141,7 +1157,9 @@ export class Core {
 
     on("tools/cancel", ({ data: { toolCallId } }) => {
       CustomToolManager.getInstance().cancel(toolCallId);
+      cancelVerification(toolCallId);
     });
+    on("tests/rawOutput", ({ data: { logId } }) => rawTestOutput(logId));
 
     const customTools = CustomToolManager.getInstance();
     on("customTools/list", () => customTools.list());

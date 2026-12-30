@@ -3,7 +3,7 @@ import { validateSingleEdit } from "../../edit/searchAndReplace/findAndReplaceUt
 import { executeFindAndReplace } from "../../edit/searchAndReplace/performReplace";
 import { validateSearchAndReplaceFilepath } from "../../edit/searchAndReplace/validateArgs";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
-import { NO_PARALLEL_TOOL_CALLING_INSTRUCTION } from "./editFile";
+import { ONE_EDIT_PER_FILE_INSTRUCTION } from "./editFile";
 
 export interface SingleFindAndReplaceArgs {
   filepath: string;
@@ -27,7 +27,7 @@ export const singleFindAndReplaceTool: Tool = {
 
 IMPORTANT:
 - Work from lines of the file that are in this conversation. Use the \`${BuiltInToolNames.ReadFile}\` tool first if they are not, or if the file changed.
-- ${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}
+- ${ONE_EDIT_PER_FILE_INSTRUCTION}
 - When editing text from \`${BuiltInToolNames.ReadFile}\` tool output, ensure you preserve exact whitespace/indentation.
 - Only use emojis if the user explicitly requests it. Avoid adding emojis to files unless asked.
 - Use \`replace_all\` for replacing and renaming strings across the file. This parameter is useful if you want to rename a variable, for instance.

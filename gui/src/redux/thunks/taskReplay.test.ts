@@ -321,11 +321,16 @@ describe("tasks", () => {
       [["create_new_file", { filepath: NEW_SPEC, contents: "x\n" }]],
       "Added the test. All tests pass.",
       "Added the test; it was not run.",
+      "Added the test; it was not run.",
     ]);
-    expect(steps).toBe(3); // the claim was sent back once
-    expect(one.requests.at(-1)).toContain(
-      "no test run passed since the last change",
-    );
+    // the claim was sent back, and then the answer that had still not asked the user about the run
+    expect(steps).toBe(4);
+    const [claimed, unasked] = one.requests.slice(-2);
+    const untrue = "no test run passed since the last change";
+    expect(claimed).toContain(untrue);
+    expect(claimed).toContain("Call run_tests files=");
+    expect(unasked).not.toContain(untrue);
+    expect(unasked).toContain("Call run_tests files=");
     expect(one.ledger().status).toBe("waiting");
     expect(one.ledger().verifications).toEqual([]);
   });

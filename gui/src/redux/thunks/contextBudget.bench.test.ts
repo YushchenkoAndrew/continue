@@ -16,6 +16,7 @@ const tmp = vi.hoisted(() => {
 });
 
 import { completion } from "core/util/taskLedger";
+import { HOTFIX_RULES } from "../../util/test/hotfixProject";
 import { keepBodies, measure } from "../../util/test/measure";
 import { createReplay } from "../../util/test/replayHarness";
 import { SCENARIOS, standIn } from "../../util/test/scenarios";
@@ -63,6 +64,10 @@ describe.skipIf(!OUT)("stages of the context budget", () => {
           const scenario = SCENARIOS[name];
           scenario.write(repo, git);
           world.budget = budget;
+          if (name === "hotfix")
+            world.rules = [
+              { ...world.rules[0], rule: HOTFIX_RULES } as RuleWithSource,
+            ];
           world.testResult = "Tests: 1 passed, 1 total";
           // a model that thinks: that stays in the request for the turn, too
           world.thinking = (step) =>
@@ -87,6 +92,8 @@ describe.skipIf(!OUT)("stages of the context budget", () => {
             wentBack: model.lost.length,
             testWritten: fs.existsSync(path.join(repo, scenario.test)),
             testRan: world.executed.some(([n]) => n === "run_tests"),
+            refused: m.prevented,
+            calls: world.executed.length,
             status: one.ledger().status,
             open: completion(one.ledger()).open,
             ms: Math.round(ms),

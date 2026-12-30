@@ -1,5 +1,8 @@
 /** Pure helpers for on-demand verification: intent gate, command selection, output condensing. */
 
+import { stripAnsi } from "../../util/ansi";
+import type { TestRunner } from "./testResult";
+
 export type VerifyKind = "typecheck" | "lint" | "build";
 
 const TEST_WORDS =
@@ -37,6 +40,8 @@ export interface Command {
   cmd: string;
   args: string[];
   label: string;
+  /** Which test runner it starts, if that is known. */
+  runner?: TestRunner;
 }
 
 export interface ProjectFacts {
@@ -74,6 +79,32 @@ function nodeTestRunner(f: ProjectFacts): "vitest" | "jest" | undefined {
   return undefined;
 }
 
+/**
+ * Projects with several kinds of tests have a script for each (`test:e2e`), with the settings that
+ * kind needs. Files that are all of one kind are run with it; the bare runner would fail on them.
+ */
+function scriptForKind(
+  f: ProjectFacts,
+  files: string[],
+  runner: string,
+): string | undefined {
+  const kinds = new Set(
+    files.map((x) =>
+      /(?:^|[/._-])(e2e|integration|unit)(?=[/._-])/i
+        .exec(x.slice(x.lastIndexOf("/") + 1))?.[1]
+        .toLowerCase(),
+    ),
+  );
+  const [kind] = kinds;
+  if (kinds.size !== 1 || !kind) return undefined;
+  // the files are added at the end, so the runner has to be the last thing the script starts
+  return [`test:${kind}`, `${kind}:test`, `test-${kind}`, kind].find((n) =>
+    new RegExp(`\\b${runner}\\b`).test(
+      f.pkg?.scripts?.[n]?.split(/&&|\|\||;/).at(-1) ?? "",
+    ),
+  );
+}
+
 export function testCommand(
   f: ProjectFacts,
   files: string[],
@@ -82,20 +113,35 @@ export function testCommand(
   if (f.pkg) {
     const runner = nodeTestRunner(f);
     if (files.length || name) {
+      const script = runner && scriptForKind(f, files, runner);
+      if (script)
+        return {
+          ...scriptCmd(f, script, [...files, ...(name ? ["-t", name] : [])]),
+          runner,
+        };
       if (runner === "vitest")
         return {
           cmd: "npx",
           args: ["vitest", "run", ...files, ...(name ? ["-t", name] : [])],
           label: `npx vitest run ${files.join(" ")}`,
+          runner,
         };
       if (runner === "jest")
         return {
           cmd: "npx",
           args: ["jest", ...files, ...(name ? ["-t", name] : [])],
           label: `npx jest ${files.join(" ")}`,
+          runner,
         };
     }
-    if (f.pkg.scripts?.test) return scriptCmd(f, "test", files);
+    if (f.pkg.scripts?.test)
+      return {
+        ...scriptCmd(f, "test", files),
+        // a script can start anything; only its own text tells
+        runner: new RegExp(`\\b${runner}\\b`).test(f.pkg.scripts.test)
+          ? runner
+          : undefined,
+      };
   }
   if (
     f.pythonDeps.includes("pytest") ||
@@ -113,6 +159,7 @@ export function testCommand(
         ...(name ? ["-k", name] : []),
       ],
       label: `python -m pytest ${files.join(" ")}`,
+      runner: "pytest",
     };
   }
   if (f.goModule) {
@@ -131,6 +178,7 @@ export function testCommand(
         ...(name ? ["-run", name] : []),
       ],
       label: `go test ${(pkgs.length ? pkgs : ["./..."]).join(" ")}`,
+      runner: "go",
     };
   }
   if (f.has.has("Cargo.toml"))
@@ -138,6 +186,7 @@ export function testCommand(
       cmd: "cargo",
       args: ["test", ...(name ? [name] : [])],
       label: "cargo test",
+      runner: "cargo",
     };
   return undefined;
 }
@@ -227,11 +276,6 @@ export function sanitizeRelativePaths(paths: unknown): string[] {
     }
     return s;
   });
-}
-
-const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-export function stripAnsi(s: string): string {
-  return s.replace(ANSI, "");
 }
 
 const LOCATION =

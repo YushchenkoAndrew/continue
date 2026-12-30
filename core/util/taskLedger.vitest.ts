@@ -11,6 +11,7 @@ import {
   createLedger,
   criteriaState,
   investigationsSinceReady,
+  lookupProblem,
   isTestTask,
   ledgerFromRuntime,
   readLedger,
@@ -206,12 +207,63 @@ describe("completion follows evidence", () => {
     expect(
       verificationOf("npm test", "Tests: 1 failed, 2 passed"),
     ).toMatchObject({ passed: false });
-    // it ran, but nothing says that it passed
-    expect(verificationOf("npm test", "")).toMatchObject({ passed: false });
+    // it ran, but nothing says that it passed, or that it failed
+    expect(verificationOf("npm test", "")).toMatchObject({
+      passed: false,
+      unclear: true,
+    });
     expect(
       verificationOf("npm test", "Started in the background and NOT finished"),
     ).toBeUndefined();
     expect(verificationOf("npm install", "added 3 packages")).toBeUndefined();
+  });
+
+  // the terminal tool sets FORCE_COLOR; these are lines of Jest as they come then
+  const JEST = "JEST_TEST_TYPE=e2e node node_modules/jest/bin/jest.js a";
+  const PASSED =
+    "\u001b[1mTest Suites: \u001b[22m\u001b[1m\u001b[32m1 passed\u001b[39m\u001b[22m, 1 total\n\u001b[1mTests:       \u001b[22m\u001b[1m\u001b[32m24 passed\u001b[39m\u001b[22m, 24 total";
+  it("reads the result of tests that were printed in colour", () => {
+    expect(verificationOf(JEST, PASSED)).toEqual({
+      kind: "tests",
+      label: JEST,
+      passed: true,
+      summary: "Tests:       24 passed, 24 total",
+    });
+    const failed = verificationOf(
+      JEST,
+      PASSED.replace(/32m24 passed/, "31m1 failed\u001b[39m, 23 passed"),
+    );
+    expect(failed).toMatchObject({ passed: false });
+    expect(failed!.unclear).toBeUndefined();
+    expect(failed!.summary).toContain("1 failed");
+  });
+
+  it("a step that was blocked until the test may run is done once it ran", () => {
+    const t = make();
+    edit(t, SPEC, 3000);
+    const step = { text: "Run the test to verify", note: "needs permission" };
+    syncPlan(t, [{ ...step, status: "blocked" }], 3100);
+    expect(t.blocker).toContain("needs permission");
+    recordVerification(t, { op: "r", ...verificationOf(JEST, PASSED)! }, 4000);
+    expect(t.blocker).toBeUndefined();
+    expect(t.steps[0].state).toBe("completed");
+  });
+
+  it("does not call an outcome it cannot read a failure", () => {
+    const t = make();
+    edit(t, SPEC, 3000);
+    recordVerification(
+      t,
+      { op: "r", ...verificationOf("npx jest a | tail -n 2", "Time: 3 s")! },
+      4000,
+    );
+    expect(renderBrief(t)).toContain("OUTCOME UNCLEAR");
+    expect(renderBrief(t)).not.toContain("FAILED");
+    // preparing the database is no test run, whatever its name
+    expect(
+      verificationOf("npm run test:db:bootstrap 2>&1 | tail", "done"),
+    ).toBeUndefined();
+    expect(verificationOf("npm run test:e2e", "3 passed")).toBeDefined();
   });
 });
 
@@ -227,9 +279,36 @@ describe("from investigating to implementing", () => {
     expect(renderBrief(t)).toContain(`Write the test now, following ${SPEC}.`);
     op(t, "grep_search", "format");
     op(t, "read_file", "src/app.module.ts");
-    expect(investigationsSinceReady(t)).toBe(2);
+    // reading on is part of the work, searching on may not be
+    expect(investigationsSinceReady(t)).toBe(1);
     edit(t, SPEC, 3000);
     expect(investigationsSinceReady(t)).toBe(0);
+  });
+});
+
+describe("looking on", () => {
+  const ready = () => {
+    const t = make();
+    op(t, "read_file", SPEC);
+    op(t, "read_file", "src/requests/requests.service.ts");
+    return t;
+  };
+
+  it("ends for searches, not for files that were not read yet", () => {
+    const t = ready();
+    for (let i = 0; i < 12; i++) op(t, "read_file", `src/part-${i}.ts`);
+    expect(lookupProblem(t, "read_file")).toBeUndefined();
+    expect(lookupProblem(t, "grep_search")).toBeUndefined();
+    for (let i = 0; i < 10; i++) op(t, "grep_search", `word ${i}`);
+    expect(lookupProblem(t, "grep_search")).toContain("10 lookups were made");
+    expect(lookupProblem(t, "grep_search")).toContain("can still be read");
+    expect(lookupProblem(t, "read_file")).toBeUndefined();
+  });
+
+  it("does end when the whole repository is read", () => {
+    const t = ready();
+    for (let i = 0; i < 45; i++) op(t, "read_file", `src/part-${i}.ts`);
+    expect(lookupProblem(t, "read_file")).toContain("lookups were made");
   });
 });
 

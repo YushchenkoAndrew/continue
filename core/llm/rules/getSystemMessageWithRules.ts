@@ -140,7 +140,7 @@ const isRootLevelRule = (rule: RuleWithSource): boolean => {
  * Determines if a rule should be considered global and always applied
  * This includes rules with alwaysApply: true OR root-level rules with no globs
  */
-const isGlobalRule = (rule: RuleWithSource): boolean => {
+export const isGlobalRule = (rule: RuleWithSource): boolean => {
   // Rules with alwaysApply: true are always global
   if (rule.alwaysApply === true) {
     return true;
@@ -351,19 +351,17 @@ export const getSystemMessageWithRules = ({
     contextItems,
     rulePolicies,
   );
-  let systemMessage = baseSystemMessage ?? "";
-
-  for (const rule of appliedRules) {
-    if (systemMessage) {
-      systemMessage += "\n\n";
-    }
-    systemMessage += rule.rule;
-  }
-
-  const ruleMetadata = appliedRules.map(({ rule, ...rest }) => rest);
-
-  return {
-    systemMessage,
-    appliedRules: ruleMetadata,
-  };
+  return withRules(baseSystemMessage, appliedRules);
 };
+
+export function withRules(
+  baseSystemMessage: string | undefined,
+  rules: RuleWithSource[],
+): { systemMessage: string; appliedRules: RuleMetadata[] } {
+  return {
+    systemMessage: [baseSystemMessage ?? "", ...rules.map((r) => r.rule)]
+      .filter((part, i) => i > 0 || !!part)
+      .join("\n\n"),
+    appliedRules: rules.map(({ rule, ...rest }) => rest),
+  };
+}

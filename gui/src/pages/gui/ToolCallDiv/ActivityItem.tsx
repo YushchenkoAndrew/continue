@@ -121,6 +121,8 @@ interface ActivityItemProps {
   /** Tool-specific content (diff, plan checklist, question form). Shown in the details. */
   children?: ReactNode;
   defaultOpen?: boolean;
+  /** Shown below the row whether the details are open or not. */
+  always?: ReactNode;
 }
 
 /**
@@ -133,6 +135,7 @@ export function ActivityItem({
   historyIndex,
   children,
   defaultOpen = false,
+  always,
 }: ActivityItemProps) {
   const activity = useMemo(
     () => describeActivity(toolCallState),
@@ -195,7 +198,10 @@ export function ActivityItem({
             />
           )}
         </button>
-        <StatusBadge status={activity.status} elapsed={elapsed} />
+        {/* a check mark for "the tool ran" next to "tests failed" would say two things */}
+        {!(always && finished) && (
+          <StatusBadge status={activity.status} elapsed={elapsed} />
+        )}
         {!!toolCallState.output?.length && (
           <ToolTruncateHistoryIcon historyIndex={historyIndex} />
         )}
@@ -221,6 +227,8 @@ export function ActivityItem({
           )}
         </div>
       )}
+
+      {always}
 
       {open && expandable && (
         <div className="mt-1.5 flex min-w-0 flex-col gap-2 pl-5">

@@ -50,8 +50,14 @@ const WAITING = new Set<ToolCallState["status"]>([
 const PHASE_ANALYZE = "Analyze the request and the code";
 const PHASE_PLAN = "Create the implementation plan";
 const PHASE_IMPLEMENT = "Implement the changes";
+const PHASE_RUN = "Run the tests and checks";
 const PHASE_REVIEW = "Review the changes";
 const PHASE_REPORT = "Report what was done";
+
+const RUNS = new Set<string>([
+  BuiltInToolNames.RunTests,
+  BuiltInToolNames.RunChecks,
+]);
 
 function isReadOnlyProgress(st: ToolCallState): boolean {
   const name = st.toolCall.function?.name;
@@ -90,6 +96,7 @@ export function deriveAgentRun(
   // Walk the turn once, in order.
   let reads = 0;
   let changes = 0;
+  let edits = 0;
   let failed = 0;
   let lastChange = -1;
   let readAfterChange = false;
@@ -113,6 +120,7 @@ export function deriveAgentRun(
       }
       if (isChangeMade(st)) {
         changes++;
+        if (!RUNS.has(st.toolCall.function?.name ?? "")) edits++;
         lastChange = order;
         readAfterChange = false;
       } else if (isReadOnlyProgress(st)) {
@@ -150,26 +158,32 @@ export function deriveAgentRun(
   const reviewDone = implementDone && (readAfterChange || finalText);
   const reportDone = implementDone && finalText && !asking && noFailure;
 
+  // a turn that only ran tests has implemented nothing, and there is nothing of it to review
+  const onlyRan = !plan && changes > 0 && edits === 0;
+
   const steps: RunStep[] = [];
   steps.push({ label: PHASE_ANALYZE, state: analyzeDone ? "done" : "active" });
-  steps.push({
-    label: PHASE_PLAN,
-    state: planDone ? "done" : analyzeDone ? "active" : "pending",
-  });
+  // the work is done and there never was a plan: it is not "in progress"
+  if (plan || !reportDone)
+    steps.push({
+      label: PHASE_PLAN,
+      state: planDone ? "done" : analyzeDone ? "active" : "pending",
+    });
   if (plan) {
     for (const s of plan.steps) {
       steps.push({ label: s.text, state: stepState(s), note: s.note });
     }
   } else {
     steps.push({
-      label: PHASE_IMPLEMENT,
+      label: onlyRan ? PHASE_RUN : PHASE_IMPLEMENT,
       state: implementDone ? "done" : changes > 0 ? "active" : "pending",
     });
   }
-  steps.push({
-    label: PHASE_REVIEW,
-    state: reviewDone ? "done" : implementDone ? "active" : "pending",
-  });
+  if (!onlyRan)
+    steps.push({
+      label: PHASE_REVIEW,
+      state: reviewDone ? "done" : implementDone ? "active" : "pending",
+    });
   steps.push({
     label: PHASE_REPORT,
     state: reportDone ? "done" : reviewDone ? "active" : "pending",

@@ -1,23 +1,29 @@
-import type { ContextBudget } from "core/util/contextBudget";
+import { ContextBudget, limitAt } from "core/util/contextBudget";
 import { KEEP_RECENT_ASSISTANT_STEPS } from "../../util/autoCompaction";
 import type { CondenseLimits } from "./condense";
 
 /**
  * Brings a request within its budget before it is sent, the cheapest way first:
  *
- *   from `mask`      old results that can be had back are replaced by their stubs, in one go
- *   from `compact`   if that was not enough: all but the last round, then the older conversation is
- *                    replaced by what is recorded of the task
+ *   from `mask`      old results that can be had back are replaced by their stubs, in one go (only for
+ *                    conversations without a task)
+ *   from `compact`   the older conversation is replaced by what is recorded of the task, with the
+ *                    parts of the source it is about
  *   from `handoff`   only the last round is kept: a fresh start from the recorded state
  *
- * The shares are of the whole context, so what is left above `handoff` is the room for the answer.
+ * The shares are of the room for the conversation, see `limitAt`; what is left above it is for the
+ * answer.
  * It runs between two steps of the model, when every call has its result.
  */
 interface Fit<P> {
   budget: ContextBudget;
   contextLength: number;
+  /** Tokens of the system message, the rules and the tools. */
+  fixed: number;
   prepared: P;
   prepare(): Promise<P>;
+  /** The task is recorded, so its conversation can be replaced without a model. */
+  recorded: boolean;
   /** undefined: the request could not be built. */
   tokens(p: P): { needed: number; pruned: boolean } | undefined;
   makeRoom(wanted: number, needed: number, limits: CondenseLimits): boolean;
@@ -29,15 +35,11 @@ interface Fit<P> {
 export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   const { budget, contextLength } = f;
   let { prepared } = f;
-  // the room for the answer is not used up, whatever the shares say
-  const most = Math.min(
-    budget.handoff,
-    Math.max(0.3, 1 - budget.reserve / contextLength),
-  );
-  const handoff = most * contextLength;
-  const compact = Math.min(budget.compact, most) * contextLength;
-  const mask = Math.min(budget.mask, most) * contextLength;
-  const maskTo = Math.min(budget.maskTo, budget.mask) * contextLength;
+  const at = (share: number) => limitAt(share, budget, contextLength, f.fixed);
+  const handoff = at(budget.handoff);
+  const compact = at(budget.compact);
+  const mask = at(budget.mask);
+  const maskTo = at(budget.maskTo);
   const size = () => f.tokens(prepared);
   const again = async () => {
     prepared = await f.prepare();
@@ -45,8 +47,12 @@ export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   };
 
   let now = size();
-  if (!now || (now.needed < mask && !now.pruned)) return prepared;
+  // Where the older conversation can be replaced by a record that has every file once, nothing is
+  // shortened before that: the record frees more and loses less.
+  const first = f.recorded ? compact : mask;
+  if (!now || (now.needed < first && !now.pruned)) return prepared;
   if (
+    !f.recorded &&
     f.makeRoom(now.needed - maskTo, now.needed - compact, {
       protect: budget.recentRounds,
       minimum: budget.minReclaim,
@@ -58,17 +64,17 @@ export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   const over = (limit: number) => !!now && (now.needed >= limit || now.pruned);
   if (!over(compact)) return prepared;
 
-  if (f.makeRoom(now!.needed - maskTo, now!.needed - compact, { protect: 1 })) {
-    if (!(await again())) return undefined;
-    now = size();
-  }
-  // just below the limit it would start over with the next result, a little at a time, and every
-  // time the server would have to process the conversation again
-  if (!over(mask)) return prepared;
-
+  // One record of all that was read, with the parts the task is about, instead of cutting what is
+  // left of the results shorter and shorter: that ends in reading them again, one after the other.
   const plan = f.plan();
   if (plan === "stop") return prepared;
   if (await f.compact(plan === "handoff" ? 1 : KEEP_RECENT_ASSISTANT_STEPS)) {
+    if (!(await again())) return undefined;
+    now = size();
+  } else if (
+    // too early for that: a few long results
+    f.makeRoom(now!.needed - maskTo, now!.needed - mask, { protect: 1 })
+  ) {
     if (!(await again())) return undefined;
     now = size();
   }

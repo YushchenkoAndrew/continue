@@ -1,0 +1,65 @@
+FAIL src/fail.test.js
+  ● Console
+
+    console.log
+      hello from a test
+
+      at Object.log (src/fail.test.js:6:35)
+
+  ● GET /v1/requests/:id › output › returns the answer in the output field
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 2
+    + Received  + 0
+
+      Object {
+    -   "value": Object {
+        "id": "id",
+        "name": "string",
+    -   },
+      }
+
+      2 |   describe('output', () => {
+      3 |     it('returns the answer in the output field', () => {
+    > 4 |       expect({ id: 'id', name: 'string' }).toEqual({ value: { id: 'id', name: 'string' } });
+        |                                            ^
+      5 |     });
+      6 |     it('is fine', () => { console.log('hello from a test'); });
+      7 |   });
+
+      at Object.toEqual (src/fail.test.js:4:44)
+
+  ● GET /v1/requests/:id › throws
+
+    TypeError: Cannot read properties of undefined (reading 'id')
+
+       6 |     it('is fine', () => { console.log('hello from a test'); });
+       7 |   });
+    >  8 |   it('throws', () => { throw new TypeError("Cannot read properties of undefined (reading 'id')"); });
+         |                              ^
+       9 | });
+      10 |
+
+      at Object.<anonymous> (src/fail.test.js:8:30)
+
+FAIL src/broken.test.js
+  ● Test suite failed to run
+
+    Cannot find module './nope' from 'src/broken.test.js'
+
+    > 1 | const x = require('./nope');
+        |                            ^
+      2 | it('never', () => {});
+      3 |
+
+      at Resolver._throwModNotFoundError (../../core/node_modules/jest-resolve/build/resolver.js:427:11)
+      at Object.<anonymous> (src/broken.test.js:1:28)
+
+PASS src/pass.test.js
+
+Test Suites: 2 failed, 1 passed, 3 total
+Tests:       2 failed, 1 skipped, 1 todo, 2 passed, 6 total
+Snapshots:   0 total
+Time:        0.339 s, estimated 1 s
+Ran all test suites.

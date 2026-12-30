@@ -29,12 +29,16 @@ export interface WireMessage {
 }
 export interface WireBody {
   messages: WireMessage[];
-  tools?: { function: { name: string } }[];
+  tools?: { function: { name: string; description?: string } }[];
+  parallel_tool_calls?: boolean;
+  thinking_budget_tokens?: number;
 }
 export interface Answer {
   content?: string;
   thinking?: string;
-  toolCalls?: { id: string; name: string; args: object }[];
+  toolCalls?: { id: string; name: string; args: object | string }[];
+  /** All calls in one chunk (default), one after the other in small pieces, or pieces in turns. */
+  pieces?: "one-chunk" | "small" | "in-turns";
 }
 
 /**
@@ -117,7 +121,9 @@ export function createWire(
         completion_tokens: 1,
         total_tokens: 0,
       };
-      if (a.toolCalls?.length)
+      const argsOf = (c: { args: object | string }) =>
+        typeof c.args === "string" ? c.args : JSON.stringify(c.args);
+      if (a.toolCalls?.length && (a.pieces ?? "one-chunk") === "one-chunk")
         r.write(
           delta({
             role: "assistant",
@@ -125,10 +131,32 @@ export function createWire(
               index,
               id: c.id,
               type: "function",
-              function: { name: c.name, arguments: JSON.stringify(c.args) },
+              function: { name: c.name, arguments: argsOf(c) },
             })),
           }),
         );
+      else if (a.toolCalls?.length) {
+        // as llama.cpp does: id and name first, then the arguments without them
+        const queues = a.toolCalls.map((c, index) => [
+          {
+            index,
+            id: c.id,
+            type: "function",
+            function: { name: c.name, arguments: "" },
+          },
+          ...(argsOf(c).match(/[\s\S]{1,7}/g) ?? []).map((piece) => ({
+            index,
+            function: { arguments: piece },
+          })),
+        ]);
+        const order =
+          a.pieces === "in-turns"
+            ? Array.from({ length: Math.max(...queues.map((q) => q.length)) })
+                .flatMap((_, i) => queues.map((q) => q[i]))
+                .filter(Boolean)
+            : queues.flat();
+        for (const piece of order) r.write(delta({ tool_calls: [piece] }));
+      }
       r.end(
         chunk({
           delta: {},

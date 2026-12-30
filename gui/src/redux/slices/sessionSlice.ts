@@ -42,155 +42,100 @@ import { streamResponseThunk } from "../thunks/streamResponse";
 import { findChatHistoryItemByToolCallId, findToolCallById } from "../util";
 
 /**
- * Helper function to filter out duplicate edit/search-replace tool calls.
- * Only keeps the first occurrence of edit tools.
- *
- * We don't support multiple parallel apply calls - see tool definitions for
- * instructions we provide to models to prevent this behavior.
- */
-function filterMultipleEditToolCalls(
-  toolCalls: ToolCallDelta[],
-): ToolCallDelta[] {
-  let hasSeenEditTool = false;
-
-  return toolCalls.filter((toolCall) => {
-    if (toolCall.function?.name && isEditTool(toolCall.function?.name)) {
-      if (hasSeenEditTool) {
-        return false; // Skip this duplicate edit tool
-      }
-      hasSeenEditTool = true;
-    }
-
-    return true;
-  });
-}
-
-/**
- * Initializes tool call states for a new message containing tool calls.
- * This function is called when we receive a complete message with tool calls,
- * typically in non-streaming scenarios or when processing the first chunk
- * of a streaming message that contains tool calls.
- *
- * @param message - The chat message containing tool calls to process
- * @param lastItem - The chat history item to attach tool call states to
+ * Tool calls of a message that comes at once, or of the first piece that has any. Several edits are
+ * kept: they run one after the other where they touch the same file (see editCoordinator).
  */
 export function handleToolCallsInMessage(
   message: ChatMessage,
   lastItem: ChatHistoryItemWithMessageId,
+  history: ChatHistoryItemWithMessageId[] = [],
 ): void {
   if (
     (message.role === "assistant" || message.role === "thinking") &&
     message.toolCalls?.length
   ) {
-    // Filter out duplicate edit/search-replace tool calls - only keep the first one
-    const filteredToolCalls = filterMultipleEditToolCalls(message.toolCalls);
-
-    // Initialize tool call states for each filtered tool call in the message
-    // Each tool call gets its own state to track generation/execution progress
-    lastItem.toolCallStates = filteredToolCalls.map((toolCallDelta) =>
-      addToolCallDeltaToState(toolCallDelta, undefined),
-    );
-
-    // Update the message's toolCalls array to reflect the processed tool calls
-    // We can safely cast because we verified the role above
-    const curMessage = lastItem.message as
-      AssistantChatMessage | ThinkingChatMessage;
-    curMessage.toolCalls = lastItem.toolCallStates.map(
-      (state) => state.toolCall,
-    );
+    lastItem.toolCallStates = [];
+    addToolCalls(message.toolCalls, lastItem, history);
   }
 }
 
-/**
- * Applies a single tool call delta to the tool call states array.
- *
- * This function handles the core logic for OpenAI-style tool call streaming where:
- * - Initial tool calls come with full details (ID, name, arguments)
- * - Subsequent argument fragments come without IDs and need to update the most recent tool call
- * - Multiple parallel tool calls can be streamed simultaneously
- *
- * @param toolCallDelta - The incoming tool call delta from the LLM stream
- * @param toolCallStates - Array of existing tool call states (modified in place)
- */
-function applyToolCallDelta(
-  toolCallDelta: ToolCallDelta,
-  toolCallStates: ToolCallState[],
-): void {
-  // Find existing state by matching toolCallId - this ensures we update
-  // the correct tool call even when multiple tool calls are being streamed
-  let existingStateIndex = -1;
-
-  if (toolCallDelta.id) {
-    // Tool call has an ID - find by exact match
-    // This handles: new tool calls or explicit updates to existing ones
-    existingStateIndex = toolCallStates.findIndex(
-      (state) => state.toolCallId === toolCallDelta.id,
+/** The call a piece belongs to; undefined for the first piece of a new one. */
+function callOfPiece(
+  piece: ToolCallDelta,
+  states: ToolCallState[],
+): ToolCallState | undefined {
+  const { id, index } = piece;
+  const at =
+    index === undefined
+      ? undefined
+      : states.findLast((s) => s.streamed?.index === index);
+  if (id) {
+    const same = states.filter(
+      (s) => s.toolCallId === id || s.streamed?.id === id,
     );
-  } else {
-    // No ID in delta (common in OpenAI streaming fragments)
-    // Strategy: Update the most recently added tool call that's still being generated
-    // This handles the pattern: initial tool call with ID, then fragments without ID
-    existingStateIndex = toolCallStates.length - 1;
-
-    // Ensure we have at least one tool call to update
-    if (existingStateIndex < 0) {
-      existingStateIndex = -1; // Will create new tool call
+    if (same.length > 0) {
+      const exact =
+        index === undefined
+          ? same.at(-1)
+          : same.find((s) => s.streamed?.index === index);
+      if (exact) return exact;
+      // the same id for another place in the message: two calls, of a server that repeats ids
+      return piece.function?.name && index !== undefined ? undefined : same[0];
     }
+    // some servers say index 0 for every call: a new id with a name is a new call
+    if (piece.function?.name || !at) return undefined;
   }
-
-  const existingState =
-    existingStateIndex >= 0 ? toolCallStates[existingStateIndex] : undefined;
-
-  // Apply the delta to create an updated state (either updating existing or creating new)
-  const updatedState = addToolCallDeltaToState(toolCallDelta, existingState);
-
-  if (existingStateIndex >= 0) {
-    // Update existing tool call state in place
-    toolCallStates[existingStateIndex] = updatedState;
-  } else {
-    // Add new tool call state for a newly discovered tool call
-    toolCallStates.push(updatedState);
-  }
+  return at ?? states.at(-1);
 }
 
-/**
- * Handles incremental updates to tool calls during streaming responses.
- * This function processes streaming deltas for tool calls, updating existing
- * tool call states or creating new ones as needed. It uses ID-based matching
- * to ensure tool call updates are applied to the correct tool call state.
- *
- * @param message - The streaming message chunk containing tool call deltas
- * @param lastItem - The chat history item containing existing tool call states
- */
+function addToolCalls(
+  pieces: ToolCallDelta[],
+  item: ChatHistoryItemWithMessageId,
+  history: ChatHistoryItemWithMessageId[],
+): void {
+  const states: ToolCallState[] = [...(item.toolCallStates ?? [])];
+  for (const piece of pieces) {
+    const known = callOfPiece(piece, states);
+    if (known) {
+      states[states.indexOf(known)] = {
+        ...known,
+        ...addToolCallDeltaToState(
+          { ...piece, id: known.toolCall.id || piece.id },
+          known,
+        ),
+      };
+      continue;
+    }
+    // results are found by the id, in the whole conversation
+    const taken = (id: string) =>
+      states.some((s) => s.toolCallId === id) ||
+      history.some((h) => h.toolCallStates?.some((s) => s.toolCallId === id));
+    let id = piece.id;
+    for (let n = 2; id && taken(id); n++) id = `${piece.id}-${n}`;
+    states.push({
+      ...addToolCallDeltaToState({ ...piece, id }, undefined),
+      ...(piece.index !== undefined || id !== piece.id
+        ? { streamed: { index: piece.index, id: piece.id } }
+        : {}),
+    });
+  }
+  item.toolCallStates = states;
+  (item.message as AssistantChatMessage | ThinkingChatMessage).toolCalls =
+    states.map((s) => s.toolCall);
+}
+
+/** Adds the pieces of tool calls that came with one update of the stream. */
 export function handleStreamingToolCallUpdates(
   message: ChatMessage,
   lastItem: ChatHistoryItemWithMessageId,
+  history: ChatHistoryItemWithMessageId[] = [],
 ): void {
   if (
     message.role === "assistant" &&
     message.toolCalls?.length &&
     lastItem.message.role === "assistant"
-  ) {
-    // Start with existing tool call states or empty array if none exist
-    const existingToolCallStates = lastItem.toolCallStates || [];
-    const updatedToolCallStates: ToolCallState[] = [...existingToolCallStates];
-
-    // Filter out duplicate edit/search-replace tool calls - only keep the first one
-    const filteredToolCalls = filterMultipleEditToolCalls(message.toolCalls);
-
-    // Process each filtered tool call delta, matching by ID to update the correct state
-    filteredToolCalls.forEach((toolCallDelta) => {
-      applyToolCallDelta(toolCallDelta, updatedToolCallStates);
-    });
-
-    // Replace the entire tool call states array with the updated version
-    lastItem.toolCallStates = updatedToolCallStates;
-
-    // Update the message's toolCalls array to reflect current tool call states
-    (lastItem.message as any).toolCalls = updatedToolCallStates.map(
-      (state) => state.toolCall,
-    );
-  }
+  )
+    addToolCalls(message.toolCalls, lastItem, history);
 }
 
 // We need this to handle reorderings (e.g. a mid-array deletion) of the messages array.
@@ -594,7 +539,11 @@ export const sessionSlice = createSlice({
               lastItem = state.history[state.history.length - 1];
               lastMessage = lastItem.message;
 
-              handleToolCallsInMessage(message, lastItem);
+              handleToolCallsInMessage(
+                message,
+                lastItem,
+                state.history.slice(0, -1),
+              );
 
               // next chunk of the payload: a `return` here dropped every chunk after this one
               // when several arrive in one update (batched streaming)
@@ -665,7 +614,11 @@ export const sessionSlice = createSlice({
             message.toolCalls?.length &&
             lastMessage.role === "assistant"
           ) {
-            handleStreamingToolCallUpdates(message, lastItem);
+            handleStreamingToolCallUpdates(
+              message,
+              lastItem,
+              state.history.slice(0, -1),
+            );
           }
 
           // Attach Responses API output item id to the current assistant message if present
@@ -883,6 +836,15 @@ export const sessionSlice = createSlice({
         state.history,
         action.payload.toolCallId,
       );
+      // how far a test run was is no news once it has ended or was stopped
+      if (
+        toolCallState &&
+        toolCallState.status !== "calling" &&
+        action.payload.contextItems.some(
+          (i) => i.testResult?.status === "running",
+        )
+      )
+        return;
       if (toolCallState) {
         toolCallState.output = action.payload.contextItems;
         toolCallState.mcpUiState = action.payload.mcpUiState;
@@ -913,6 +875,26 @@ export const sessionSlice = createSlice({
       );
       if (toolCallState) {
         toolCallState.processedArgs = action.payload.newArgs;
+      }
+    },
+    /**
+     * Stop: of a step with several calls some have ended and some have not. Those that wait, and those
+     * that run and would hand in a result later, end here. A diff that is open for review stays.
+     */
+    cancelOpenToolCalls: (state) => {
+      const item = state.history.findLast((h) => h.toolCallStates?.length);
+      const at = item ? state.history.indexOf(item) : -1;
+      const partly = state.history
+        .slice(at + 1)
+        .some((h) => h.message.role === "tool");
+      for (const call of item?.toolCallStates ?? []) {
+        if (
+          (call.status === "calling" &&
+            !isEditTool(call.toolCall.function.name)) ||
+          (partly &&
+            (call.status === "generated" || call.status === "generating"))
+        )
+          call.status = "canceled";
       }
     },
     cancelToolCall: (
@@ -1091,6 +1073,7 @@ export const {
   updateApplyState,
   abortStream,
   setToolCallCalling,
+  cancelOpenToolCalls,
   cancelToolCall,
   errorToolCall,
   acceptToolCall,

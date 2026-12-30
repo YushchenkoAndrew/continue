@@ -184,6 +184,8 @@ export const contextBudgetSchema = z.object({
   minReclaim: z.number().int().min(0).optional(),
   /** Calls without progress */
   watchdog: z.number().int().positive().optional(),
+  /** Tokens of thinking for a step that only collects files */
+  readingThought: z.number().int().min(0).optional(),
   statePlace: z.enum(["auto", "tail", "message", "top"]).optional(),
   off: z
     .array(
@@ -195,6 +197,8 @@ export const contextBudgetSchema = z.object({
         "compaction",
         "watchdog",
         "reviews",
+        "start",
+        "short",
       ]),
     )
     .optional(),

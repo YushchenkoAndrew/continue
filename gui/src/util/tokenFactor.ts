@@ -33,6 +33,9 @@ export function requestTokens(counted: number): number {
   );
 }
 
+/** Tokens the server counts more (or less) than the extension, the same in every request. */
+export const extraTokens = () => now().more;
+
 export function useTokenFactorOf(model: string) {
   current = model;
 }

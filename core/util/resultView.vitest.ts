@@ -180,3 +180,15 @@ it("without an id, as in Chat mode, it says to ask for less", () => {
   expect(v.items[0].content).toContain("Ask for less at once");
   expect(v.items[0].content).not.toContain("get_task_state");
 });
+
+it("colour codes do not count and are not in what was picked", () => {
+  const red = (x: string) => `\u001b[1m\u001b[31m${x}\u001b[39m\u001b[22m`;
+  const short = item(red("1 failed"));
+  const whole = viewOf("run_terminal_command", short, o);
+  expect(whole.items).toBe(short); // the chat shows them
+  expect(whole.tokens).toBe(estimateTokens("1 failed"));
+  const long = Array.from({ length: 400 }, (_, i) => red(`line ${i} of it`));
+  const cut = viewOf("run_terminal_command", item(long.join("\n")), o);
+  expect(cut.status).toBe("partial");
+  expect(cut.items[0].content).not.toContain("\u001b");
+});

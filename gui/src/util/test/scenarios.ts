@@ -1,6 +1,12 @@
 /** The two long tasks as a stand-in model works on them (see explorer.ts and largeProjects.ts). */
 import { explorer, Plan } from "./explorer";
 import {
+  HOTFIX,
+  HOTFIX_FACTS,
+  HOTFIX_REQUEST,
+  writeHotfix,
+} from "./hotfixProject";
+import {
   ORDERS_EDITS,
   ORDERS_FACTS,
   ORDERS_REQUEST,
@@ -11,6 +17,7 @@ import {
 } from "./largeProjects";
 import type { Call } from "./replayHarness";
 import { NEW_TEST, PROJECT, REQUEST_TEXT } from "./requestsProject";
+import { WIDE_FACTS, WIDE_REQUEST, WIDE_SPEC, writeWide } from "./wideProject";
 
 const search = (query: string): Call => ["grep_search", { query }];
 const HEAD: Call = ["git_show", { rev: "HEAD" }];
@@ -123,6 +130,98 @@ export const ORDERS: Plan = {
   ],
 };
 
+const HOTFIX_PLAN = [
+  "Inspect seed, fixture helpers and the code of the fix",
+  "Write the regression test in the same file and style",
+  "Verify that the test runs",
+];
+const whole = (filepath: string): Call => ["read_file", { filepath }];
+/** The order of the calls in the reported run; what it had lost it went back for. */
+export const FROM_REPORT: Plan = {
+  facts: HOTFIX_FACTS,
+  habits: [
+    [
+      0,
+      [
+        ["git_log", { limit: 5 }],
+        HEAD,
+        search("v1/requests/:id"),
+        ["file_glob_search", { pattern: "**/*request*spec*" }],
+        whole(HOTFIX.spec),
+        plan(HOTFIX_PLAN, 0),
+        whole(HOTFIX.seed),
+      ],
+    ],
+    [2, [["git_file_history", { path: HOTFIX.repository }]]],
+    [4, [search("ContextFieldValueTypeEnum\\.contact"), ["git_log", {}]]],
+    [5, [search("ContextFieldTypeEnum.object")]],
+  ],
+  work: [
+    {
+      step: [
+        [
+          "multi_edit",
+          {
+            filepath: HOTFIX.spec,
+            edits: [
+              {
+                old_string: "  describe('PATCH /v1/requests/:id', () => {",
+                new_string:
+                  "  it('returns the contact of the output field with its value', async () => {});\n\n  describe('PATCH /v1/requests/:id', () => {",
+              },
+            ],
+          },
+        ],
+      ],
+    },
+    { step: [["run_tests", { files: [HOTFIX.spec] }]] },
+    { step: [plan(HOTFIX_PLAN, 3)] },
+  ],
+};
+
+/** Looking around as in the second reported run; the change needs something of every file. */
+export const WIDE: Plan = {
+  facts: WIDE_FACTS,
+  habits: [
+    [
+      0,
+      [
+        ["git_log", { limit: 5 }],
+        HEAD,
+        search("v1/requests/:id"),
+        ["ls", { dirPath: "src/v1/requests" }],
+        plan(HOTFIX_PLAN, 0),
+        whole(WIDE_SPEC),
+      ],
+    ],
+    [1, [search("company_id")]],
+    [5, [search("NotFoundException"), search("deleted_at")]],
+    [9, [search("position"), ["ls", { dirPath: "src/v1/supplier" }]]],
+  ],
+  work: [
+    {
+      step: [
+        [
+          "create_new_file",
+          {
+            filepath: "src/v1/requests/__tests__/request-output.e2e-spec.ts",
+            contents: "describe('output field', () => {});\n",
+          },
+        ],
+      ],
+    },
+    {
+      step: [
+        [
+          "run_tests",
+          { files: ["src/v1/requests/__tests__/request-output.e2e-spec.ts"] },
+        ],
+      ],
+    },
+    { step: [plan(HOTFIX_PLAN, 3)] },
+  ],
+};
+
 export const SCENARIOS = {
   requests: {
     text: REQUEST_TEXT,
@@ -135,6 +234,18 @@ export const SCENARIOS = {
     plan: ORDERS,
     write: writeOrders,
     test: ORDERS_TEST,
+  },
+  hotfix: {
+    text: HOTFIX_REQUEST,
+    plan: FROM_REPORT,
+    write: writeHotfix,
+    test: HOTFIX.spec,
+  },
+  wide: {
+    text: WIDE_REQUEST,
+    plan: WIDE,
+    write: writeWide,
+    test: "src/v1/requests/__tests__/request-output.e2e-spec.ts",
   },
 } as const;
 export const standIn = (name: keyof typeof SCENARIOS) =>

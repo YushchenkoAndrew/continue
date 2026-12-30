@@ -1,5 +1,6 @@
 import type { ContextItem } from "..";
 import { BuiltInToolNames as T } from "../tools/builtIn";
+import { stripAnsi } from "./ansi";
 import { excerpt, TaskTargets } from "./relevance";
 import { isFileLine, parseSearch, searchPage } from "./searchResults";
 import { estimateTokens } from "./tokenEstimate";
@@ -57,7 +58,8 @@ export function viewOf(
 ): ResultView {
   const factor = o.factor ?? 1;
   const count = (s: string) => estimateTokens(s, factor);
-  const text = join(items);
+  // colours are for the chat; the model does not get them, so they do not count
+  const text = stripAnsi(join(items));
   const fullTokens = count(text);
   const done = (
     out: ContextItem[],
@@ -65,7 +67,7 @@ export function viewOf(
   ): ResultView => ({
     items: out,
     status,
-    tokens: count(join(out)),
+    tokens: count(stripAnsi(join(out))),
     fullTokens,
   });
   /** One item in place of all; short ones (warnings, marks) stay as they are. */

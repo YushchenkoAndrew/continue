@@ -67,18 +67,26 @@ export function getIconByName(name: string): Icon | null {
   return null;
 }
 
+/** An SVG without a size fills its place: never larger than the text beside it, wherever it is put. */
+const STATUS_ICON = "max-h-4 max-w-4 flex-shrink-0";
+
 export function getStatusIcon(state: ToolStatus) {
   switch (state) {
     case "generating":
     case "calling":
       return <Spinner />;
     case "generated":
-      return <Icons.ArrowRightIcon color={vscButtonBackground} />;
+      return (
+        <Icons.ArrowRightIcon
+          className={STATUS_ICON}
+          color={vscButtonBackground}
+        />
+      );
     case "done":
-      return <Icons.CheckIcon className="text-success" />;
+      return <Icons.CheckIcon className={`${STATUS_ICON} text-success`} />;
     case "canceled":
     case "errored":
-      return <Icons.XMarkIcon className="text-error" />;
+      return <Icons.XMarkIcon className={`${STATUS_ICON} text-error`} />;
   }
 }
 

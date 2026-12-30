@@ -64,6 +64,7 @@ export const autoCompact = createAsyncThunk<
       console.warn(`The conversation was not compacted: ${record.problem}`);
       return false;
     }
+    record.use();
     replaceWith(record.text);
     return true;
   }
@@ -94,7 +95,7 @@ export const autoCompact = createAsyncThunk<
         history,
         idx,
         agentStateBlock(foldRuntime(sessionId, history)),
-        carriedEvidence(sessionId),
+        carriedEvidence(sessionId, history, idx),
       ),
     );
     return true;

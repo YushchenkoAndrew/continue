@@ -8,6 +8,7 @@ import { ActivityItem, ActivityNode } from "./ActivityItem";
 import FunctionSpecificToolCallDiv from "./FunctionSpecificToolCallDiv";
 import { GroupedToolCallHeader } from "./GroupedToolCallHeader";
 import { McpAppRenderer } from "./MCPAppRenderer";
+import { TestResultPanel } from "./TestResultPanel";
 import { ToolCallDisplay } from "./ToolCallDisplay";
 import { getStatusIcon } from "./utils";
 
@@ -98,12 +99,23 @@ export const ToolCallDiv = memo(function ToolCallDiv({
     }
 
     const specific = SPECIFIC_CONTENT.has(functionName);
+    const testResult = toolCallState.output?.find(
+      (i) => i.testResult,
+    )?.testResult;
     return (
       <ActivityItem
         tool={tool}
         toolCallState={toolCallState}
         historyIndex={historyIndex}
         defaultOpen={specific}
+        always={
+          testResult && (
+            <TestResultPanel
+              result={testResult}
+              stopped={toolCallState.status === "canceled"}
+            />
+          )
+        }
       >
         {specific ? (
           <FunctionSpecificToolCallDiv

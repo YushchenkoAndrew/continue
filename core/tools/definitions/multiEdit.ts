@@ -3,7 +3,7 @@ import { validateMultiEdit } from "../../edit/searchAndReplace/multiEditValidati
 import { executeMultiFindAndReplace } from "../../edit/searchAndReplace/performReplace";
 import { validateSearchAndReplaceFilepath } from "../../edit/searchAndReplace/validateArgs";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
-import { NO_PARALLEL_TOOL_CALLING_INSTRUCTION } from "./editFile";
+import { ONE_EDIT_PER_FILE_INSTRUCTION } from "./editFile";
 
 export interface EditOperation {
   old_string: string;
@@ -27,7 +27,7 @@ export const multiEditTool: Tool = {
   isInstant: false,
   function: {
     name: BuiltInToolNames.MultiEdit,
-    description: `Replace text in one file. Takes several edits, applied in order, all of them or none; make all changes to a file in one call. old_string has to be in the file exactly as given (whitespace included) and only once, unless replace_all is set. Work from lines of the file that are in this conversation; read the place first if they are not, or if the file changed. ${NO_PARALLEL_TOOL_CALLING_INSTRUCTION}`,
+    description: `Replace text in one file. Takes several edits, applied in order, all of them or none; make all changes to a file in one call. old_string has to be in the file exactly as given (whitespace included) and only once, unless replace_all is set. Work from lines of the file that are in this conversation; read the place first if they are not, or if the file changed. ${ONE_EDIT_PER_FILE_INSTRUCTION}`,
     parameters: {
       type: "object",
       required: ["filepath", "edits"],

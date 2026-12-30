@@ -14,7 +14,7 @@ export const findTestsTool: Tool = {
   group: BUILT_IN_GROUP_NAME,
   function: {
     name: BuiltInToolNames.FindTests,
-    description: `Locate tests related to files or symbols (does not run them). ${ONLY_WHEN_ASKED}`,
+    description: `Locate tests related to files or symbols (does not run them).`,
     parameters: {
       type: "object",
       properties: {

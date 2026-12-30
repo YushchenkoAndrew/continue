@@ -216,6 +216,7 @@ describe("continuity", () => {
   }, 30_000);
 
   it("a result that was shortened can be had back by its id, without running it", async () => {
+    world.budget = { off: ["compaction"] };
     const model = investigator();
     const one = start("one");
     await one.say(REQUEST_TEXT, (messages) => {
@@ -431,7 +432,7 @@ describe("loops and progress", () => {
 
   it("looking on and on after there is enough needs a question", async () => {
     const one = start("one");
-    const more = Array.from({ length: 10 }, (_, i) => search(`output_${i}_3`));
+    const more = Array.from({ length: 13 }, (_, i) => search(`output_${i}_3`));
     await one.say(REQUEST_TEXT, [
       read("spec"),
       read("dto"),
@@ -532,6 +533,11 @@ describe("isolation", () => {
     await one.say(REQUEST_TEXT, [read("dto"), show(), "stop", "stop"]);
     const first = one.ledger();
     const n = one.bodies.length;
+    // both results are there: when Git fails on a busy machine this says so, and not the ids below
+    expect(first.ops.map((o) => [o.ref, o.status])).toEqual([
+      ["E1", "ok"],
+      ["E2", "ok"],
+    ]);
     await one.say(
       "Implement a completely different thing: a colour picker for the settings page with keyboard navigation and presets",
       [read("factory"), "stop", "stop"],

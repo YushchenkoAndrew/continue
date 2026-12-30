@@ -870,6 +870,22 @@ export class EvidenceRegistry {
     };
   }
 
+  /**
+   * Lines of a file, and results as a whole, are in the conversation under this id from now on: the
+   * record that took the place of the calls that had brought them.
+   */
+  carriedBy(
+    id: string,
+    refs: Iterable<string>,
+    path?: string,
+    lines?: Iterable<number>,
+  ) {
+    const file = path !== undefined && this.files.get(normalizePathArg(path));
+    if (file) for (const l of lines ?? []) file.shown.set(l, id);
+    const all = new Set(refs);
+    for (const e of this.entries.values()) if (all.has(e.ref)) e.callId = id;
+  }
+
   private numbered(file: FileLines, from: number, to: number): string[] {
     const width = String(to).length;
     const body: string[] = [];

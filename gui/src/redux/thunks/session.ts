@@ -1,5 +1,6 @@
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { BaseSessionMetadata, ChatMessage, Session } from "core";
+import { isLocalServer } from "core/llm/unloadModel";
 import { NEW_SESSION_TITLE } from "core/util/constants";
 import { renderChatMessage } from "core/util/messageContent";
 import { IIdeMessenger } from "../../context/IdeMessenger";
@@ -172,12 +173,14 @@ export const loadLastSession = createAsyncThunk<void, void, ThunkApiType>(
   },
 );
 
+/** The first line that says something ("I want u to" and "Hi" do not), or the last one there is. */
 function getChatTitleFromMessage(message: ChatMessage) {
+  const lines = renderChatMessage(message)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
   const text =
-    renderChatMessage(message)
-      .split("\n")
-      .filter((l) => l.trim() !== "")
-      .slice(-1)[0] || "";
+    lines.find((l) => l.split(/\s+/).length >= 4) ?? lines.at(-1) ?? "";
 
   // Truncate
   if (text.length > MAX_TITLE_LENGTH) {
@@ -210,7 +213,11 @@ export const saveCurrentSession = createAsyncThunk<
     if (title === NEW_SESSION_TITLE) {
       if (
         !getState().config.config?.disableSessionTitles &&
-        selectedChatModel
+        selectedChatModel &&
+        // A local server has one place for a conversation as a rule. A request for a title takes it,
+        // and the conversation is processed again from its first token: a minute or two, in the
+        // middle of a task, because the chat is saved whenever something waits for an approval.
+        !isLocalServer(selectedChatModel.apiBase)
       ) {
         let assistantResponse = session.history
           ?.filter((h) => h.message.role === "assistant")[0]

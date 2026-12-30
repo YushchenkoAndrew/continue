@@ -20,10 +20,18 @@ export const BUDGET_STAGES = [
   "watchdog",
   /** what is known about a file outlives its text */
   "reviews",
+  /** the commit and the files a task obviously begins with are read before the first step */
+  "start",
+  /** the state leaves out what the request shows anyway */
+  "short",
 ] as const;
 export type BudgetStage = (typeof BUDGET_STAGES)[number];
 
-/** The `contextBudget:` block of config.yaml. Sizes in tokens, triggers as a share (0 to 1). */
+/**
+ * The `contextBudget:` block of config.yaml. Sizes in tokens. The triggers are shares (0 to 1) of the
+ * room that the conversation has: what is left of the context without the system message, the rules,
+ * the tools and the reserve for the answer.
+ */
 export interface ContextBudgetConfig {
   result?: number;
   wholeFile?: number;
@@ -37,6 +45,11 @@ export interface ContextBudgetConfig {
   /** Tokens that taking out old results has to free to be done at all. */
   minReclaim?: number;
   watchdog?: number;
+  /**
+   * Tokens of thinking for a step while files are still being collected. Off by default. Needs a
+   * server that keeps such a limit (llama.cpp).
+   */
+  readingThought?: number;
   /**
    * Where the state goes: with the last message, in a message of its own after it, or with the system
    * message. By default with the last one until the server's cache shows that its own is better.
@@ -57,7 +70,7 @@ export interface ContextBudget {
   reserve: number;
   /** The latest rounds of calls and results stay as they are. */
   recentRounds: number;
-  /** Share of the room for input from which old results are taken out, and down to where. */
+  /** Share of the room for the conversation from which old results go, and down to where. */
   mask: number;
   maskTo: number;
   /** Less than this is not worth a change of what the server has processed already. */
@@ -66,6 +79,7 @@ export interface ContextBudget {
   handoff: number;
   /** Calls without anything new after which the next request asks for a summing-up. */
   watchdog: number;
+  readingThought?: number;
   statePlace: "auto" | "tail" | "message" | "top";
   on(stage: BudgetStage): boolean;
 }
@@ -85,6 +99,24 @@ const within = (value: unknown, min: number, max: number, usual: number) =>
     ? Math.min(max, Math.max(min, value))
     : usual;
 
+/** At least this share of the context is counted as room, however long the fixed part is. */
+const LEAST_ROOM = 0.2;
+
+/**
+ * Tokens of a request at which a share of the room is used. `fixed` is what every request begins with
+ * and nothing can take out: system message, rules, tools. Measured against the whole context, a long
+ * set of rules left so little below the limits that the source just read went out again.
+ */
+export function limitAt(
+  share: number,
+  budget: Pick<ContextBudget, "reserve">,
+  context: number,
+  fixed: number,
+): number {
+  const room = Math.max(context * LEAST_ROOM, context - budget.reserve - fixed);
+  return Math.min(context, fixed + share * room);
+}
+
 export function contextBudget(
   contextLength?: number,
   config: ContextBudgetConfig = {},
@@ -98,13 +130,8 @@ export function contextBudget(
   const result = Math.round(
     within(config.result, 300, context / 2, tokens(3000, 6000, 800)),
   );
-  const mask = within(config.mask, 0.2, 0.95, between(context, 0.55, 0.6));
-  const compact = within(
-    config.compact,
-    mask,
-    0.97,
-    Math.max(mask, between(context, 0.7, 0.75)),
-  );
+  const mask = within(config.mask, 0.2, 0.95, 0.75);
+  const compact = within(config.compact, mask, 0.97, Math.max(mask, 0.9));
   const off = new Set(config.off ?? []);
   return {
     result,
@@ -124,18 +151,17 @@ export function contextBudget(
       within(config.recentRounds, 1, 20, between(context, 4, 6)),
     ),
     mask,
-    maskTo: Math.max(0.15, mask - 0.2),
+    maskTo: mask * 0.6,
     minReclaim: Math.round(
-      within(config.minReclaim, 0, context / 2, context * 0.1),
+      within(config.minReclaim, 0, context / 2, context * 0.07),
     ),
     compact,
-    handoff: within(
-      config.handoff,
-      compact,
-      0.99,
-      Math.max(compact, between(context, 0.8, 0.85)),
-    ),
+    handoff: within(config.handoff, compact, 1, 1),
     watchdog: Math.round(within(config.watchdog, 2, 50, 6)),
+    readingThought:
+      config.readingThought === undefined
+        ? undefined
+        : Math.round(within(config.readingThought, 0, 100_000, 0)),
     statePlace: config.statePlace ?? "auto",
     on: (stage) => !off.has(stage),
   };

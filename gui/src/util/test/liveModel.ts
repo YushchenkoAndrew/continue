@@ -13,6 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parse } from "yaml";
 
+import { takesNoteAfterResults } from "core/llm/noteTemplate";
 import { findRouterModel, RouterModel } from "core/llm/unloadModel";
 import type { ModelStream } from "./replayHarness";
 import { makeLlm } from "./wireModel";
@@ -41,6 +42,8 @@ export interface LiveModel {
   /** As configured: decides when old results are shortened. */
   contextLength?: number;
   stream: ModelStream;
+  /** Asked of the server itself, as the extension does (see core/llm/noteTemplate.ts). */
+  takesNote(reasoning: boolean): Promise<boolean>;
 }
 
 async function listedModels(apiBase?: string): Promise<RouterModel[]> {
@@ -98,6 +101,7 @@ export async function liveModel(): Promise<LiveModel> {
   return {
     label: `${entry.name} (${entry.model}${served})${others.length ? `; ${wanted ? "LIVE_MODEL also fits" : "not used:"} ${others.join(", ")}` : ""}`,
     contextLength,
+    takesNote: (reasoning) => takesNoteAfterResults(llm, reasoning),
     stream: async function* (messages, options) {
       for await (const chunk of llm.streamChat(
         messages,

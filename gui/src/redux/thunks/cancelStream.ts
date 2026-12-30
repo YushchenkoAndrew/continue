@@ -4,9 +4,11 @@ import { runtimeStopped } from "../../util/agentRuntime";
 import { endCustomTools } from "../../util/customTools";
 import {
   abortStream,
+  cancelOpenToolCalls,
   clearDanglingMessages,
   setInactive,
 } from "../slices/sessionSlice";
+import { selectCurrentToolCalls } from "../selectors/selectToolCalls";
 import { ThunkApiType } from "../store";
 
 export const cancelStream = createAsyncThunk<void, undefined, ThunkApiType>(
@@ -21,6 +23,8 @@ export const cancelStream = createAsyncThunk<void, undefined, ThunkApiType>(
     endCustomTools(extra.ideMessenger, getState().session.history);
     dispatch(setInactive());
     dispatch(abortStream());
+    if (selectCurrentToolCalls(getState()).some((c) => c.status !== "done"))
+      dispatch(cancelOpenToolCalls());
 
     // Clear any dangling incomplete tool calls, thinking messages, etc.
     dispatch(clearDanglingMessages());

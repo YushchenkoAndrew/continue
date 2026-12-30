@@ -5,6 +5,7 @@ import {
   stripLedger,
 } from "core/util/compactionLedger";
 import { renderChatMessage } from "core/util/messageContent";
+import { estimateTokens } from "core/util/tokenEstimate";
 
 /** Compact when the prompt uses this share of the usable context, or core already pruned. */
 export const COMPACTION_THRESHOLD = 0.7;
@@ -49,6 +50,48 @@ export function pickCompactionIndex(
   const idx = firstKept - 1;
   // Must contain at least a user message and one assistant step to summarise.
   return idx >= 1 ? idx : undefined;
+}
+
+/** More than this many of the latest steps are not kept, however short they are. */
+const MOST_STEPS = 12;
+
+/**
+ * How many of the latest steps can stay as they are when the older conversation is replaced: as many
+ * as fit into `tokens`, at least the usual number. What stays does not have to be read again.
+ */
+export function stepsThatFit(
+  history: ChatHistoryItem[],
+  replaced: ReadonlyMap<string, string>,
+  tokens: number,
+): number {
+  let left = tokens;
+  let steps = 0;
+  for (let i = history.length - 1; i > 0 && steps < MOST_STEPS; i--) {
+    const h = history[i];
+    if (h.conversationSummary || h.message.role === "user") break;
+    if (h.message.role !== "assistant") continue;
+    const calls = h.toolCallStates ?? [];
+    left -= estimateTokens(
+      [
+        renderChatMessage(h.message),
+        ...calls.map((c) => c.toolCall.function?.arguments ?? ""),
+        ...calls.map(
+          (c) =>
+            replaced.get(c.toolCall.id ?? c.toolCallId) ??
+            (c.output ?? []).map((o) => o.content).join("\n"),
+        ),
+      ].join("\n"),
+    );
+    if (left < 0) break;
+    steps++;
+  }
+  // something older has to be left to replace
+  while (
+    steps > KEEP_RECENT_ASSISTANT_STEPS &&
+    pickCompactionIndex(history, steps) === undefined
+  )
+    steps--;
+  return Math.max(KEEP_RECENT_ASSISTANT_STEPS, steps);
 }
 
 function clip(text: string, max: number): string {

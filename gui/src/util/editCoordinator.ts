@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ToolCallState } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { editedPathsOf } from "core/util/compactionLedger";
 import { normPath } from "core/util/runtimeState";
+import { verificationOf } from "core/util/taskLedger";
 
 /**
  * Edits the model asks for in one step run in parallel, but a file can only be reviewed in one
@@ -14,7 +15,7 @@ import { normPath } from "core/util/runtimeState";
  * block anyone, and an edit that is no longer `calling` (stopped, rejected) stops waiting.
  */
 
-const POLL_MS = 250;
+const POLL_MS = 50;
 /** Safety net: a review left open this long stops holding up later edits. */
 const MAX_WAIT_MS = 15 * 60 * 1000;
 
@@ -56,10 +57,149 @@ export function earlierEdits(
   return [];
 }
 
+const TESTS_AND_CHECKS = new Set<string>([
+  BuiltInToolNames.RunTests,
+  BuiltInToolNames.RunChecks,
+]);
+/** Notes of the agent to itself. */
+const RECORDS = new Set<string>([
+  BuiltInToolNames.UpdatePlan,
+  BuiltInToolNames.SaveTaskState,
+  BuiltInToolNames.UpdateProjectMemory,
+]);
+
+/** What a call does to the others of its step: nothing, a file, a note, or possibly anything. */
+export type Effect = "read" | "edit" | "record" | "run";
+
+export function effectOf(st: ToolCallState): Effect {
+  const name = st.toolCall.function.name;
+  if (RECORDS.has(name)) return "record";
+  if (pathsOf(st).length > 0) return "edit";
+  // a question to the user is one, too: what comes after it may depend on the answer
+  if (TESTS_AND_CHECKS.has(name) || name === BuiltInToolNames.AskUser)
+    return "run";
+  return st.tool?.readonly ? "read" : "run";
+}
+
+const OPEN = new Set<ToolCallState["status"]>(["generated", "calling"]);
+
+/**
+ * The earlier calls of the same step this one has to wait for. The model wrote them in this order,
+ * knowing no result of any: reads do not disturb each other and run together. A read waits for an
+ * edit of its file; a command, tests and an entry in the plan wait for every change before them; an
+ * edit waits for a command and for edits of its file.
+ *
+ * Calls only ever wait for earlier ones, so they cannot wait for each other in a circle.
+ */
+export function mustWaitFor(
+  history: ChatHistoryItem[],
+  toolCallId: string,
+): ToolCallState[] {
+  const states = history.findLast((h) =>
+    h.toolCallStates?.some((s) => s.toolCallId === toolCallId),
+  )?.toolCallStates;
+  if (!states) return [];
+  const i = states.findIndex((s) => s.toolCallId === toolCallId);
+  const me = states[i];
+  const effect = effectOf(me);
+  const target = [me.parsedArgs?.filepath, me.parsedArgs?.path].find(
+    (p) => typeof p === "string",
+  );
+  return states.slice(0, i).filter((other) => {
+    if (!OPEN.has(other.status)) return false;
+    const theirs = effectOf(other);
+    if (theirs === "read" || theirs === "record") return false;
+    // still waits for the user: only what would run on top of it is held back
+    if (other.status === "generated" && effect !== "run") return false;
+    if (theirs === "run") return true;
+    if (effect === "run" || effect === "record") return true;
+    // without a file (a search, Git) it may see any
+    const files =
+      effect === "edit" ? pathsOf(me) : target && [normPath(target)];
+    return (
+      !files ||
+      pathsOf(other).some((p) => files.some((f: string) => sameFile(p, f)))
+    );
+  });
+}
+
+/** Files that calls before this one in the same step have changed. */
+export function changedBefore(
+  history: ChatHistoryItem[],
+  toolCallId: string,
+): string[] {
+  const states = history.findLast((h) =>
+    h.toolCallStates?.some((s) => s.toolCallId === toolCallId),
+  )?.toolCallStates;
+  const i = states?.findIndex((s) => s.toolCallId === toolCallId) ?? -1;
+  return (states ?? [])
+    .slice(0, i)
+    .filter((s) => s.status === "done")
+    .flatMap(pathsOf);
+}
+
+/** Whether calls before this one in the same step change something. */
+export function changesBefore(
+  history: ChatHistoryItem[],
+  toolCallId: string,
+): boolean {
+  const states = history.findLast((h) =>
+    h.toolCallStates?.some((s) => s.toolCallId === toolCallId),
+  )?.toolCallStates;
+  const i = states?.findIndex((s) => s.toolCallId === toolCallId) ?? -1;
+  return !!states
+    ?.slice(0, i)
+    .some((s) => ["edit", "run"].includes(effectOf(s)));
+}
+
+/** Tests or checks after an edit of the same step that did not happen: they would test the old code. */
+export function runWithoutItsEdit(
+  history: ChatHistoryItem[],
+  toolCallId: string,
+): string | undefined {
+  const states = history.findLast((h) =>
+    h.toolCallStates?.some((s) => s.toolCallId === toolCallId),
+  )?.toolCallStates;
+  if (!states) return undefined;
+  const i = states.findIndex((s) => s.toolCallId === toolCallId);
+  const me = states[i];
+  const name = me.toolCall.function.name;
+  const tests =
+    TESTS_AND_CHECKS.has(name) ||
+    (name === BuiltInToolNames.RunTerminalCommand &&
+      !!verificationOf(String(me.parsedArgs?.command ?? ""), ""));
+  if (!tests || me.parsedArgs?.logId) return undefined;
+  const missing = states
+    .slice(0, i)
+    .find(
+      (s) =>
+        effectOf(s) === "edit" &&
+        (s.status === "errored" || s.status === "canceled"),
+    );
+  return missing
+    ? `Not run: the edit of ${pathsOf(missing)[0]} before it in the same step ${missing.status === "canceled" ? "was rejected" : "failed"}, so this would have tested the code without it.`
+    : undefined;
+}
+
+/** Runs the calls together, a few at a time, started in the order the model wrote them. */
+export async function runTogether<T>(
+  calls: T[],
+  run: (call: T) => Promise<void>,
+  limit = 6,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < calls.length) await run(calls[next++]);
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, calls.length) }, worker),
+  );
+}
+
 export type WaitResult = "free" | "waited" | "stopped";
 
-/** Resolves when every earlier edit to my files has been decided (or when I was stopped). */
-export async function waitForEarlierEdits(
+/** Resolves when nothing I depend on is open any more (or when I was stopped). */
+export async function waitForEarlierCalls(
   getHistory: () => ChatHistoryItem[],
   toolCallId: string,
 ): Promise<WaitResult> {
@@ -71,10 +211,8 @@ export async function waitForEarlierEdits(
       .flatMap((h) => h.toolCallStates ?? [])
       .find((s) => s.toolCallId === toolCallId);
     if (!me || me.status !== "calling") return "stopped";
-    const blocking = earlierEdits(history, toolCallId).filter(
-      (s) => s.status === "calling",
-    );
-    if (blocking.length === 0) return waited ? "waited" : "free";
+    if (mustWaitFor(history, toolCallId).length === 0)
+      return waited ? "waited" : "free";
     if (Date.now() - started > MAX_WAIT_MS) return "waited";
     waited = true;
     await new Promise((r) => setTimeout(r, POLL_MS));

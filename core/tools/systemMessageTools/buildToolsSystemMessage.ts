@@ -1,4 +1,5 @@
 import { Tool } from "../..";
+import { SEVERAL_CALLS_INSTRUCTION } from "../../llm/defaultSystemMessages";
 import { closeTag } from "./systemToolUtils";
 import { SystemMessageToolsFramework } from "./types";
 
@@ -69,7 +70,7 @@ export function addSystemMessageToolsToSystemMessage(
   baseSystemMessage: string,
   systemMessageTools: Tool[],
 ): string {
-  let systemMessage = baseSystemMessage;
+  let systemMessage = baseSystemMessage.replace(SEVERAL_CALLS_INSTRUCTION, "");
   if (systemMessageTools.length > 0) {
     const toolsSystemMessage = generateToolsSystemMessage(
       systemMessageTools,

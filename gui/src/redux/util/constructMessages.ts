@@ -9,7 +9,10 @@ import {
   UserChatMessage,
 } from "core";
 import { chatMessageIsEmpty } from "core/llm/messages";
-import { getSystemMessageWithRules } from "core/llm/rules/getSystemMessageWithRules";
+import {
+  getSystemMessageWithRules,
+  withRules,
+} from "core/llm/rules/getSystemMessageWithRules";
 import { RulePolicies } from "core/llm/rules/types";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import {
@@ -26,6 +29,8 @@ import {
   renderContextItems,
   renderContextItemsWithStatus,
 } from "core/util/messageContent";
+import { stripAnsi } from "core/util/ansi";
+import { placeRules, withLaterRules } from "./placeRules";
 import { toolCallStateToContextItems } from "../../pages/gui/ToolCallDiv/utils";
 
 // Helper function to render context items and append status information
@@ -61,10 +66,15 @@ export function constructMessages(
   useSystemToolsFramework?: SystemMessageToolsFramework,
   /** Tool-call id -> text sent instead of that call's output (superseded reads). */
   stubbedToolOutputs?: ReadonlyMap<string, string>,
-  /** The model's reasoning is ours to shorten: a local server, which needs no signed blocks. */
+  /**
+   * A local server: the model's reasoning is ours to shorten (no signed blocks), and what was sent
+   * before should stay as it was, because processing it again takes long.
+   */
   localReasoning = false,
   /** Reasoning before this place in the history is kept much shorter. */
   recentFrom = 0,
+  /** The template of the model keeps the reasoning of earlier turns, so it stays in the request. */
+  keepsReasoning = false,
 ): {
   messages: ChatMessage[];
   appliedRules: RuleMetadata[];
@@ -132,7 +142,7 @@ export function constructMessages(
     } else if (item.message.role === "thinking") {
       if (localReasoning) {
         // of earlier turns only the answer counts, as in the chat templates of reasoning models
-        if (index > turnStart)
+        if (keepsReasoning || index > turnStart)
           msgs.push({
             ctxItems: [],
             message: {
@@ -179,7 +189,11 @@ export function constructMessages(
         continue;
       }
 
-      if (localReasoning && item.reasoning?.text && index > turnStart)
+      if (
+        localReasoning &&
+        item.reasoning?.text &&
+        (keepsReasoning || index > turnStart)
+      )
         msgs.push({
           ctxItems: [],
           message: {
@@ -202,14 +216,13 @@ export function constructMessages(
           if (status === "canceled") {
             content = CANCELLED_TOOL_CALL_MESSAGE;
           } else if (output) {
-            if (
+            // colours are for the chat; the model would pay for them and read past them
+            content = stripAnsi(
               toolCall.function?.name == BuiltInToolNames.RunTerminalCommand
-            ) {
-              // Add status for tools containing detailed status outcomes per context item
-              content = renderContextItemsWithStatus(output);
-            } else {
-              content = renderContextItems(output);
-            }
+                ? // Add status for tools containing detailed status outcomes per context item
+                  renderContextItemsWithStatus(output)
+                : renderContextItems(output),
+            );
           } else if (toolCallState.status === "errored") {
             content = ERRORED_TOOL_CALL_OUTPUT_MESSAGE;
           }
@@ -266,13 +279,36 @@ export function constructMessages(
     .map((item) => item.ctxItems)
     .flat();
 
-  const { systemMessage, appliedRules } = getSystemMessageWithRules({
-    baseSystemMessage,
-    availableRules,
-    userMessage: lastUserOrToolMsg,
-    contextItems: rulesContextItems,
-    rulePolicies,
-  });
+  const placed = localReasoning
+    ? placeRules(
+        msgs,
+        history
+          .slice(0, skipped)
+          .flatMap((h) => [
+            ...(h.contextItems ?? []),
+            ...(h.toolCallStates ?? []).flatMap(toolCallStateToContextItems),
+          ]),
+        availableRules,
+        rulePolicies,
+      )
+    : undefined;
+  for (const [i, rules] of placed?.later ?? [])
+    msgs[i] = { ...msgs[i], message: withLaterRules(msgs[i].message, rules) };
+  const { systemMessage, appliedRules } = placed
+    ? {
+        ...withRules(baseSystemMessage, placed.system),
+        appliedRules: withRules("", [
+          ...placed.system,
+          ...[...placed.later.values()].flat(),
+        ]).appliedRules,
+      }
+    : getSystemMessageWithRules({
+        baseSystemMessage,
+        availableRules,
+        userMessage: lastUserOrToolMsg,
+        contextItems: rulesContextItems,
+        rulePolicies,
+      });
 
   // Append conversation summary to system message if it exists
   let finalSystemMessage = systemMessage;

@@ -473,6 +473,7 @@ class OpenAI extends BaseLLM {
     }
 
     if (body.tools?.length) {
+      const asked = body.parallel_tool_calls;
       if (this.isFireworksAiModel(body.model)) {
         // fireworks.ai does not support parallel tool calls, but their api expects this to be true anyway otherwise they return an error.
         // tooling works with them as a inference provider once this is set to true.
@@ -483,7 +484,8 @@ class OpenAI extends BaseLLM {
       // In practice, setting this to true and asking for multiple tool calls
       // leads to "arguments" being something like '{"file": "test.ts"}{"file": "test.js"}'
       // o3 does not support this
-      if (!body.model.startsWith("o3")) {
+      // Asked for explicitly only where the server is known to do it (see serverSupport)
+      if (!body.model.startsWith("o3") && asked === undefined) {
         body.parallel_tool_calls = false;
       }
     }

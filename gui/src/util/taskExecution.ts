@@ -35,7 +35,13 @@ import {
   LoopFinding,
   OpTrace,
 } from "core/util/loopControl";
-import { excerpt, TaskTargets, taskTargets } from "core/util/relevance";
+import {
+  codeNames,
+  excerpt,
+  focus,
+  TaskTargets,
+  taskTargets,
+} from "core/util/relevance";
 import { RuntimeState } from "core/util/runtimeState";
 import {
   addCommits,
@@ -53,7 +59,7 @@ import {
   HYPOTHESIS_STATES,
   HypothesisState,
   invalidateOp,
-  investigationsSinceReady,
+  readyToImplement,
   isUnfinished,
   LedgerStatus,
   lookupProblem,
@@ -71,6 +77,7 @@ import {
   setLedgerStatus,
   reviewOf,
   setUnknowns,
+  speed,
   showFinding,
   showReview,
   stepProblem,
@@ -78,12 +85,17 @@ import {
   TASK_BRIEF_HEADER,
   TaskLedger,
   TaskSummary,
+  isSpec,
+  isTestTask,
   testConvention,
   verificationOf,
+  stageOf,
 } from "core/util/taskLedger";
 import type { InspectedChange } from "core/edit/journal/inspect";
 import { inferRole } from "core/util/contextMap";
 import { ContextBudget, contextBudget } from "core/util/contextBudget";
+import { stripAnsi } from "core/util/ansi";
+import { summaryOf } from "core/tools/verification/testResult";
 import { viewOf } from "core/util/resultView";
 import { estimateTokens } from "core/util/tokenEstimate";
 import { v4 as uuidv4 } from "uuid";
@@ -91,7 +103,9 @@ import { v4 as uuidv4 } from "uuid";
 import { IIdeMessenger } from "../context/IdeMessenger";
 import { ALREADY_KNOWN, CondenseHelp } from "../redux/util/condense";
 import { RECORD_START } from "../redux/util/constructMessages";
+import type { ServerSupport } from "core/llm/serverSupport";
 import { lastUserIndex, userMessageText } from "./agentPlan";
+import { effectOf } from "./editCoordinator";
 import { onRuntimeChange, peekRuntime, userTaskId } from "./agentRuntime";
 import { fileFingerprint } from "./staleFileGuard";
 import { serverCounted, tokenFactor } from "./tokenFactor";
@@ -129,6 +143,8 @@ interface Session {
   takenOver: boolean;
   /** Several unfinished tasks fit; the user has to say which one. */
   choice?: TaskSummary[];
+  /** Message in which the model was told that running a test is asked by calling the tool. */
+  toldToAsk?: string;
   /** The plan as it was last copied to the ledger. */
   planSeen?: string;
   /** Picked by the user before sending a message. */
@@ -144,6 +160,14 @@ interface Session {
   since: Set<string>;
   /** Which calls carry the result with an id: the one that ran, and those it was handed back to. */
   holders: Map<string, Set<string>>;
+  /** The record that took the place of the older conversation; it holds results, too. */
+  recordId?: string;
+  /** Request of the task from which on there was enough to start the change. */
+  readySince?: number;
+  /** By file: lines that were asked for again. */
+  asked: Map<string, Set<number>>;
+  /** Tokens for the conversation: without system message, rules, tools and the reserve. */
+  room?: number;
   /** Counter for ids where there is no task. */
   refs: number;
   /** State of the workspace the evidence was last checked against. */
@@ -166,6 +190,8 @@ interface Session {
   sent?: { estimated: number; counted: number };
   /** When the older conversation was replaced, and how far the task was then. */
   compactions: { request: number; done: string }[];
+  /** The calls the extension made itself at the start, until the next request. */
+  first?: { callIds: string[]; considered: number; at: number };
   /** Of a result that was only shown in part: the part a repetition gets. */
   nextPart: Map<string, number>;
   /** The estimate its parts were cut by: with another one they would begin somewhere else. */
@@ -196,6 +222,7 @@ function sessionFor(id: string): Session {
       visible: new Set(),
       since: new Set(),
       holders: new Map(),
+      asked: new Map(),
       refs: 0,
       heads: new Map(),
       refreshed: new Map(),
@@ -336,6 +363,9 @@ function leaveCurrent(s: Session, now: number) {
 function forgetEvidence(s: Session) {
   s.registry.clear();
   s.holders.clear();
+  s.recordId = undefined;
+  s.readySince = undefined;
+  s.asked.clear();
   s.nextPart.clear();
   s.cutBy.clear();
 }
@@ -366,6 +396,7 @@ export async function taskRequestStarted(
   s.stuck = false;
   s.refreshed.clear();
   s.restored.clear();
+  s.readySince = undefined;
   s.targets = taskTargets(text);
   // the user has spoken: what failed before may have been put right
   s.trace = s.trace.filter((o) => o.outcome !== "failed");
@@ -1035,6 +1066,7 @@ function known(
   now: number,
 ): ToolDecision | undefined {
   if (d.action !== "reuse" && d.action !== "visible") return undefined;
+  noteAsked(s, tool, call.parsedArgs, d.summary);
   const since = d.survived?.length
     ? `Changed since, without touching it: ${d.survived.join(", ")}.`
     : "Nothing it depends on has changed since.";
@@ -1079,11 +1111,24 @@ function known(
         content:
           d.times > 1
             ? blockedText(s, tool, `${d.ref}, ${d.summary}`, d.times)
-            : `${d.ref}: this was collected already and is above in this conversation, so nothing was run. ${d.summary}. ${since}${lines ? `\nLines of it that matter for the task:\n${lines}` : ""}`,
+            : `${d.ref}: this was collected already and is ${s.recordId && s.holders.get(d.ref)?.has(s.recordId) ? "in the record at the beginning" : "above"} in this conversation, so nothing was run. ${d.summary}. ${since}${lines ? `\nLines of it that matter for the task:\n${lines}` : ""}`,
       },
     ],
   };
 }
+
+/** Blocks that were asked for again: they stay when a record has no room for whole files. */
+function noteAsked(s: Session, tool: string, args: any, summary: string) {
+  const at = /^read_/.test(tool) && /lines (\d+)-(\d+)/.exec(summary);
+  if (!at || !args?.filepath) return;
+  const [from, to] = [Number(at[1]), Number(at[2])];
+  if (to - from >= BLOCK_LINES) return;
+  const path = normalizePathArg(String(args.filepath));
+  const lines = s.asked.get(path) ?? new Set<number>();
+  for (let l = from; l <= to; l++) lines.add(l);
+  s.asked.set(path, lines);
+}
+const BLOCK_LINES = 60;
 
 /** So many further parts of one result are handed out for the same call in a row. */
 const MAX_PARTS = 4;
@@ -1263,7 +1308,14 @@ export async function beforeTool(
     );
     if (given) return ticket(given, v, done);
   }
-  const problem = s.ledger && !s.wantsFresh && lookupProblem(s.ledger);
+  const steps =
+    s.ledger && s.budget.on("watchdog") ? stepsSinceReady(s, s.ledger) : 0;
+  const problem =
+    s.ledger &&
+    !s.wantsFresh &&
+    (steps >= READY.refuse
+      ? `Not run: ${steps} steps since there was enough to start, and nothing is written yet. ${DECIDE} What was read already can still be asked for.`
+      : lookupProblem(s.ledger, tool));
   if (problem) {
     repeated(s, key, "blocked", `${tool} ${targetOf(tool, args)}`, now);
     return ticket({ action: "refuse", message: problem }, v, done);
@@ -1474,7 +1526,7 @@ export function afterTool(
     return output;
   }
 
-  const content = renderContextItems(items);
+  const content = stripAnsi(renderContextItems(items));
   const complete = items;
   if (tool === T.ReadSymbol && ticket.version?.key) {
     const short = s.registry.withoutShown(
@@ -1507,7 +1559,7 @@ export function afterTool(
   if (mixed) items = withNote(items, mixed);
   if (ticket.decision.note) items = withNote(items, ticket.decision.note);
 
-  const verification = verificationIn(tool, args, content);
+  const verification = verificationIn(tool, args, content, complete);
   push(
     s,
     { key, outcome: "ran", progress: novel || !!verification, summary },
@@ -1674,11 +1726,34 @@ const EDITING = new Set<string>([
 ]);
 const isEditing = (tool: string) => EDITING.has(tool);
 
-function verificationIn(tool: string, args: any, content: string) {
-  if (tool === T.RunTerminalCommand)
-    return verificationOf(String(args?.command ?? ""), content);
+function verificationIn(
+  tool: string,
+  args: any,
+  content: string,
+  items: ContextItem[],
+) {
+  if (tool === T.RunTerminalCommand) {
+    const command = String(args?.command ?? "");
+    // behind a pipe the exit code is that of `tail` or `grep`, not of the tests
+    const status = /\|/.test(command.replace(/\|\|/g, ""))
+      ? ""
+      : items.map((i) => (i as { status?: string }).status ?? "").join("\n");
+    return verificationOf(command, `${content}\n${status}`);
+  }
   if ((tool !== T.RunTests && tool !== T.RunChecks) || args?.logId)
     return undefined;
+  const run = items.find((i) => i.testResult)?.testResult;
+  if (run)
+    return {
+      kind: "tests" as const,
+      label: run.command,
+      // decided by the exit code (see core/tools/verification/testResult.ts)
+      passed: run.status === "passed",
+      ...(["passed", "failed", "timed_out"].includes(run.status)
+        ? {}
+        : { unclear: true }),
+      summary: summaryOf(run),
+    };
   const m = /^(.+?) → (PASSED|FAILED|TIMED OUT)(.*)$/m.exec(content);
   if (!m) return undefined;
   const second = content.split("\n")[1] ?? "";
@@ -1987,8 +2062,21 @@ export async function inspectEdits(
 const BRIEF_FROM_OPS = 2;
 /** Every so many operations without a recorded conclusion, one line asks for it. */
 const RECORD_NOTE_FROM_OPS = 6;
-const READY_NOTE_AFTER = 2;
-const READY_INSIST_AFTER = 5;
+/**
+ * Steps of the model since there was enough to start. "Name the one thing that is missing" is no good
+ * as a hint: a model that is unsure names one with every step.
+ */
+const READY = { note: 5, decide: 14, firm: 24, refuse: 34 };
+function stepsSinceReady(s: Session, t: TaskLedger): number {
+  if (!readyToImplement(t) || t.changes.some((c) => c.state === "applied")) {
+    s.readySince = undefined;
+    return 0;
+  }
+  s.readySince ??= t.metrics.requests;
+  return t.metrics.requests - s.readySince;
+}
+const DECIDE =
+  "Do not go through the same question again. Decide now, one of two: (1) make the change with your best reading of the request and say in the final answer what you assumed; (2) if the request contradicts the code, so that two different changes are possible, ask the user once with ask_user and name both.";
 
 // ------------------------------------------- what the model really gets to see
 
@@ -2008,12 +2096,19 @@ function whereRefsAre(
   const hidden: string[] = [];
   const present = new Set<string>();
   for (const [ref, ids] of s.holders) {
-    if ([...ids].some((id) => there.has(id) || isResumed(id))) present.add(ref);
+    if (
+      [...ids].some(
+        (id) =>
+          there.has(id) || isResumed(id) || (from > 0 && id === s.recordId),
+      )
+    )
+      present.add(ref);
     else if (s.registry.byRef(ref)) hidden.push(ref);
   }
   return { hidden, present };
 }
 const isResumed = (callId: string) => callId.startsWith("resume-");
+const isRecord = (callId: string) => callId.startsWith("record-");
 
 export interface RequestShape {
   at: number;
@@ -2038,7 +2133,12 @@ export interface RequestShape {
   /** Where the tokens are (estimated). */
   parts?: { system: number; tools: number; results: number; state: number };
   /** As the server counted it, where it does; and what it did not have to process again. */
-  served?: { tokens: number; cached?: number; firstTokenMs: number };
+  served?: {
+    tokens: number;
+    cached?: number;
+    firstTokenMs: number;
+    written?: { tokens: number; ms: number };
+  };
 }
 const MAX_SHAPES = 60;
 const shapes = new Map<string, RequestShape[]>();
@@ -2062,6 +2162,7 @@ export function requestCompiled(
 ): void {
   const s = sessions.get(sessionId);
   if (!s) return;
+  noteFirstCalls(s);
   const calls = new Set<string>();
   const results = new Set<string>();
   const roles: Record<string, number> = {};
@@ -2083,6 +2184,7 @@ export function requestCompiled(
     ),
   );
   s.since.clear();
+  if (s.recordId && text.includes(`[${s.recordId}]`)) s.visible.add(s.recordId);
   const resumedThere = text.includes(RESUMED_CODE);
   const full: string[] = [];
   const short: string[] = [];
@@ -2158,7 +2260,7 @@ export function requestCompiled(
 
 /** The tools are the same objects from step to step. */
 const measuredTools = new WeakMap<object, number>();
-function toolTokens(tools: unknown[]): number {
+export function toolTokens(tools: unknown[]): number {
   let n = 0;
   for (const tool of tools as { function: object }[]) {
     let size = measuredTools.get(tool.function);
@@ -2189,6 +2291,102 @@ export function serverAnswered(
   if (cached !== undefined) t.metrics.cachedTokens += cached;
 }
 
+export function serverWrote(sessionId: string, tokens: number, ms: number) {
+  const s = sessions.get(sessionId);
+  const served = shapes.get(sessionId)?.at(-1)?.served;
+  if (!s || !served || !(ms > 0)) return;
+  served.written = { tokens, ms: Math.round(ms) };
+  if (!s.ledger) return;
+  const m = s.ledger.metrics;
+  m.writtenTokens = (m.writtenTokens ?? 0) + tokens;
+  m.writingMs = (m.writingMs ?? 0) + Math.round(ms);
+}
+
+/** An answer of the model with this many tool calls. */
+export function answerCalled(sessionId: string, calls: number) {
+  const m = sessions.get(sessionId)?.ledger?.metrics;
+  if (!m || calls === 0) return;
+  m.answers = (m.answers ?? 0) + 1;
+  m.callsAsked = (m.callsAsked ?? 0) + calls;
+  m.mostCalls = Math.max(m.mostCalls ?? 0, calls);
+  if (calls > 1) m.answersWithSeveral = (m.answersWithSeveral ?? 0) + 1;
+}
+
+/** What the server does with the requests of this session, for the report. */
+const servers = new Map<string, ServerSupport>();
+export const serverSays = (sessionId: string, support: ServerSupport) =>
+  servers.set(sessionId, support);
+
+/** Room for a first look: at most an eighth of the context, and only before anything was done. */
+export function startBudget(
+  sessionId: string,
+): { request: string; budget: number; perFile: number } | undefined {
+  const s = sessions.get(sessionId);
+  const t = s?.ledger;
+  if (
+    !s ||
+    !t ||
+    !s.budget.on("start") ||
+    s.takenOver ||
+    s.choice?.length ||
+    !t.implementation ||
+    t.metrics.start ||
+    t.ops.length > 0 ||
+    t.changes.length > 0
+  )
+    return undefined;
+  return {
+    request: t.request,
+    budget: Math.min(10_000, Math.round(s.contextLength / 8)),
+    perFile: s.budget.wholeFile,
+  };
+}
+
+/** The extension makes the first calls itself; which results they bring is noted with the next request. */
+export function firstCalls(
+  sessionId: string,
+  callIds: string[],
+  considered: number,
+) {
+  const s = sessions.get(sessionId);
+  if (s) s.first = { callIds, considered, at: Date.now() };
+}
+
+function noteFirstCalls(s: Session) {
+  if (!s.first || !s.ledger) return;
+  const { callIds, considered, at } = s.first;
+  s.first = undefined;
+  s.ledger.metrics.start = {
+    refs: [...s.holders]
+      .filter(([, ids]) => callIds.some((id) => ids.has(id)))
+      .map(([ref]) => ref),
+    considered,
+    ms: Date.now() - at,
+  };
+}
+
+/**
+ * How much the model may think in this step, where the user has set a limit for collecting: after
+ * reads that all went well, before there is enough to start. Everything else is thought through:
+ * the first step, planning, the change itself, a failure, the tests.
+ */
+export function thinkingLimit(
+  sessionId: string,
+  history: ChatHistoryItem[],
+): number | undefined {
+  const s = sessions.get(sessionId);
+  if (s?.budget.readingThought === undefined || !s.ledger || s.loop)
+    return undefined;
+  if (stageOf(s.ledger) !== "inspect") return undefined;
+  const last = history.findLast((h) => h.toolCallStates?.length);
+  if (!last || history.indexOf(last) < lastUserIndex(history)) return undefined;
+  return last.toolCallStates!.every(
+    (c) => c.status === "done" && effectOf(c) === "read",
+  )
+    ? s.budget.readingThought
+    : undefined;
+}
+
 export function taskModelTime(sessionId: string, ms: number) {
   const t = sessions.get(sessionId)?.ledger;
   if (t) t.metrics.modelMs += Math.round(ms);
@@ -2211,8 +2409,12 @@ export function taskCompacted(
 }
 
 /** What shortening an old result needs to know about it (see redux/util/condense.ts). */
-export function condenseHelp(sessionId: string): CondenseHelp {
+export function condenseHelp(
+  sessionId: string,
+  history: ChatHistoryItem[] = [],
+): CondenseHelp {
   const s = sessionFor(sessionId);
+  const inUse = namesInUse(history);
   const refOf = (callId: string) =>
     [...s.holders].find(([, ids]) => ids.has(callId))?.[0];
   return {
@@ -2238,6 +2440,7 @@ export function condenseHelp(sessionId: string): CondenseHelp {
       };
     },
     excerpt: (text, max) => relevantLines(s, text, max),
+    focus: (text, max) => (s.targets ? focus(text, s.targets, inUse, max) : ""),
     needed: (callId, tool, args) => {
       if (!s.budget.on("masking")) return false;
       const ref = refOf(callId);
@@ -2247,6 +2450,26 @@ export function condenseHelp(sessionId: string): CondenseHelp {
       return stillNeeded(s, callId) || (!kept && !again);
     },
   };
+}
+
+const NAMES_IN_USE = { steps: 8, names: 40 };
+/** Names in the code that the model wrote, thought or asked about in its last steps. */
+export function namesInUse(history: ChatHistoryItem[]): string[] {
+  const names = new Set<string>();
+  const steps = history
+    .filter((h) => h.message.role !== "user" && h.message.role !== "tool")
+    .slice(-2 * NAMES_IN_USE.steps)
+    .reverse();
+  for (const h of steps) {
+    const said = [
+      renderChatMessage(h.message),
+      h.reasoning?.text ?? "",
+      ...(h.toolCallStates ?? []).map((c) => JSON.stringify(c.parsedArgs)),
+    ].join("\n");
+    for (const name of codeNames(said)) names.add(name);
+    if (names.size >= NAMES_IN_USE.names) break;
+  }
+  return [...names].slice(0, NAMES_IN_USE.names);
 }
 
 /** The last thing that went wrong, until something was run or changed after it. */
@@ -2262,36 +2485,71 @@ function stillNeeded(s: Session, callId: string): boolean {
 }
 
 const CARRIED_CHARS = 3000;
+/**
+ * Of the room for the conversation: source, and what else was found. What a small context gets back by
+ * a record has to be enough for some more steps, or there is one with every step.
+ */
+const carriedShare = (room: number) => Math.min(0.55, 0.35 + room / 250_000);
+const LISTED = { share: 0.08, chars: 6000 };
 
 /**
  * What a summary of the older conversation has to carry besides the summariser's words: the user's
  * request as it was, and what was found, by id and with the lines that matter.
  */
-export function carriedEvidence(sessionId: string): {
+export function carriedEvidence(
+  sessionId: string,
+  history: ChatHistoryItem[] = [],
+  /** The last item that goes: what comes after it stays in the conversation as it is. */
+  endIdx = history.length - 1,
+): {
   request?: string;
   evidence: string;
+  /** What of it is there in full, for `carriedBy`. */
+  files: FileInRecord[];
+  whole: string[];
 } {
   const s = sessions.get(sessionId);
-  if (!s) return { evidence: "" };
+  if (!s) return { evidence: "", files: [], whole: [] };
   const parts: string[] = [];
   const wide = s.budget.on("compaction");
-  // about one result: the lines the task was found to be about, from the latest reads on
-  let left = wide ? s.budget.result * 3 : CARRIED_CHARS;
-  // what was read says more than how it was found
+  const forAll = s.room ?? s.contextLength * 0.6;
+  const room = carriedShare(forAll) * forAll;
+  // for everything that is not source
+  let left = wide
+    ? Math.min(LISTED.chars, LISTED.share * forAll * 3.2)
+    : CARRIED_CHARS;
   const all = s.registry.list().reverse();
-  const reads = all.filter((e) => /^read_/.test(e.tool));
+  const stays = new Set(
+    history
+      .slice(endIdx + 1)
+      .flatMap((h) =>
+        (h.toolCallStates ?? []).map((c) => c.toolCall.id ?? c.toolCallId),
+      ),
+  );
+  const there = (ref: string) =>
+    [...(s.holders.get(ref) ?? [])].some((id) => stays.has(id));
+  const reads = all.filter((e) => /^read_/.test(e.tool) && !there(e.ref));
+  // what was read says more than how it was found
+  const files = wide ? filesRead(s, reads, namesInUse(history), room) : [];
+  parts.push(...files.map((f) => f.text));
+  const whole = files.flatMap((f) => f.whole);
+  const told = new Set(files.flatMap((f) => f.refs));
   for (const e of [...reads, ...all.filter((x) => !reads.includes(x))]) {
-    // a few lines that were asked for are taken along as they are
-    const whole = renderContextItems(e.items);
-    // of searches, lists and outlines it is enough to know that they were made and what came of it
+    if (told.has(e.ref) || there(e.ref)) continue;
+    // of searches and lists it is enough to know that they were made and what came of it
     const listed =
-      wide &&
-      (/^outline of/.test(e.summary) ||
-        !/^(read_|git_show|git_diff|run_|find_|get_)/.test(e.tool));
+      wide && !/^(read_|git_show|git_diff|run_|find_|get_)/.test(e.tool);
+    // the change the task may be about
+    const all =
+      wide && /^git_(show|diff)$/.test(e.tool)
+        ? renderContextItems(e.items)
+        : "";
+    const full = !!all && all.length <= Math.min(5000, left - 200);
+    if (full) whole.push(e.ref);
     const lines = listed
       ? ""
-      : wide && whole.length <= 500 && reads.includes(e)
-        ? whole
+      : full
+        ? all
         : relevant(s, e.items, wide ? 900 : 700);
     const text = `${e.ref} ${e.tool}: ${e.summary}${lines ? `\n${lines}` : ""}`;
     if (text.length > left) continue;
@@ -2299,6 +2557,8 @@ export function carriedEvidence(sessionId: string): {
     parts.push(text);
   }
   return {
+    files,
+    whole,
     request: s.ledger?.request,
     evidence: parts.length
       ? `EVIDENCE COLLECTED SO FAR (current; get_task_state evidence="E…" returns one in full):\n${parts.join("\n\n")}`
@@ -2306,19 +2566,162 @@ export function carriedEvidence(sessionId: string): {
   };
 }
 
-const COMPACTED = {
-  /** Requests within which a second compaction counts as going round. */
-  window: 6,
-  assistant: 3,
+interface FileInRecord {
+  /** Results of which every line is in the record. */
+  whole: string[];
+  refs: string[];
+  path: string;
+  lines: number[];
+  text: string;
+}
+
+const rangesOf = (numbers: number[]): string => {
+  const out: [number, number][] = [];
+  for (const n of numbers) {
+    const last = out.at(-1);
+    if (last && n === last[1] + 1) last[1] = n;
+    else out.push([n, n]);
+  }
+  return out.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(", ");
 };
 
-/** What the task has achieved, apart from looking: changes, runs, conclusions, finished steps. */
+/**
+ * What was read, once and by file, however many calls it came with. As long as it fits it is there
+ * line by line: what a change needs of a file cannot be told from the words of the request. If it does
+ * not fit, the longest files give way first; of those stay the blocks that were asked for, the parts
+ * the task and the model work with, and what was read last. Files are in the order they were read in,
+ * so that the next record begins like this one and the server has processed that already.
+ */
+function filesRead(
+  s: Session,
+  reads: { ref: string; args: any; items: ContextItem[] }[],
+  inUse: string[],
+  /** Tokens. */
+  room: number,
+): FileInRecord[] {
+  interface Seen {
+    calls: { ref: string; lines: number[]; part: boolean }[];
+    lines: Map<number, string>;
+  }
+  const byFile = new Map<string, Seen>();
+  // the first call first
+  for (const e of [...reads].reverse()) {
+    const file = e.args?.filepath && normalizePathArg(String(e.args.filepath));
+    const lines = [
+      ...renderContextItems(e.items).matchAll(/^\s*(\d+)\| ?.*$/gm),
+    ];
+    if (!file || lines.length === 0) continue;
+    const seen: Seen = byFile.get(file) ?? { calls: [], lines: new Map() };
+    seen.calls.push({
+      ref: e.ref,
+      lines: lines.map((m) => Number(m[1])),
+      // a block or a few lines that were asked for, not a file to see what is in it
+      part:
+        lines.length <= BLOCK_LINES && !!(e.args.startLine ?? e.args.symbol),
+    });
+    for (const m of lines) seen.lines.set(Number(m[1]), m[0]);
+    byFile.set(file, seen);
+  }
+  const tokens = (text: string) => estimateTokens(text, tokenFactor());
+  const render = (seen: Seen, numbers: number[]) =>
+    numbers
+      .flatMap((n, i) =>
+        i > 0 && n > numbers[i - 1] + 1
+          ? ["  …", seen.lines.get(n)!]
+          : [seen.lines.get(n)!],
+      )
+      .join("\n");
+  const files = [...byFile].map(([path, seen]) => {
+    const numbers = [...seen.lines.keys()].sort((x, y) => x - y);
+    const text = render(seen, numbers);
+    return { path, seen, numbers, text, size: tokens(text) + 40 };
+  });
+  // so much each may take that all of it fits
+  let left = room;
+  let cap = Infinity;
+  const bySize = [...files].sort((x, y) => x.size - y.size);
+  bySize.forEach((f, i) => {
+    const share = left / (bySize.length - i);
+    if (f.size > share) cap = Math.min(cap, share);
+    left -= Math.min(f.size, share);
+  });
+  return files.map(({ path, seen, numbers, text, size }) => {
+    let kept = numbers;
+    if (size > cap) {
+      const most = cap - 40;
+      const keep = new Set<number>();
+      let used = 0;
+      const perLine = (n: number) => tokens(`${seen.lines.get(n)!}\n`);
+      const add = (n: number) => {
+        if (keep.has(n) || !seen.lines.has(n)) return true;
+        const more = perLine(n);
+        if (used + more > most) return false;
+        keep.add(n);
+        used += more;
+        return true;
+      };
+      for (const n of s.asked.get(path) ?? []) add(n);
+      for (const c of [...seen.calls].reverse())
+        if (c.part) for (const n of c.lines) if (!add(n)) break;
+      const chosen = s.targets
+        ? focus(
+            // a line that was not read ends a part
+            numbers
+              .flatMap((n, i) =>
+                i > 0 && n > numbers[i - 1] + 1
+                  ? ["", seen.lines.get(n)!]
+                  : [seen.lines.get(n)!],
+              )
+              .join("\n"),
+            s.targets,
+            inUse,
+            most * 0.6 * (text.length / size),
+          )
+        : "";
+      for (const m of chosen.matchAll(/^\s*(\d+)\| /gm)) add(Number(m[1]));
+      for (const c of [...seen.calls].reverse())
+        for (const n of c.lines) if (!add(n)) break;
+      kept = [...keep].sort((x, y) => x - y);
+    }
+    const there = new Set(kept);
+    const refs = seen.calls.map((c) => c.ref);
+    const gone = numbers.filter((n) => !there.has(n));
+    return {
+      refs,
+      path,
+      lines: kept,
+      whole: seen.calls
+        .filter((c) => c.lines.every((n) => there.has(n)))
+        .map((c) => c.ref),
+      text: `${refs[0]} ${path}${refs.length > 1 ? ` (also ${refs.slice(1).join(", ")})` : ""}, lines ${rangesOf(kept)}${gone.length ? ` (${rangesOf(gone)} were read too and left out here; read_file gives them back)` : ", all that was read"}:\n${render(seen, kept)}`,
+    };
+  });
+}
+
+/** Tokens the conversation can have in the requests of a session (see contextBudget). */
+export function useRoom(sessionId: string, tokens: number) {
+  sessionFor(sessionId).room = tokens;
+}
+
+const COMPACTED = {
+  /** Requests within which compactions without progress are counted. */
+  window: 8,
+  /** So often it may happen in that window. */
+  again: 2,
+  /** Conclusions of the model that are taken along, and how much of each. */
+  assistant: 4,
+  chars: 700,
+};
+
+/** What the task has achieved: changes, runs, conclusions, finished steps, and what was new to it. */
 const achieved = (t: TaskLedger) =>
   [
     t.changes.filter((c) => c.state === "applied").length,
     t.verifications.length,
     t.lastFinding,
     t.steps.filter((x) => x.state === "completed").length,
+    // a long task fills the room more than once; what does not help is filling it with the same
+    t.ops.filter((o) => o.novel).length,
   ].join("/");
 
 /**
@@ -2336,12 +2739,14 @@ export function compactionPlan(
   const same = s.compactions.filter(
     (c) => now.request - c.request <= COMPACTED.window && c.done === now.done,
   );
-  if (same.length === 0) return "usual";
-  if (same.length === 1) {
+  // one request can take two of them
+  const times = new Set(same.map((c) => c.request)).size;
+  if (times < COMPACTED.again) return "usual";
+  if (times === COMPACTED.again) {
     addEvent(
       t,
       "compaction",
-      "the conversation filled up twice without progress: continued from the recorded state",
+      "the conversation filled up again and again without progress: continued from the recorded state",
       Date.now(),
     );
     return "handoff";
@@ -2366,7 +2771,7 @@ export function recordedConversation(
   sessionId: string,
   history: ChatHistoryItem[],
   endIdx: number,
-): { text: string; problem?: string } | undefined {
+): { text: string; problem?: string; use(): void } | undefined {
   const s = sessions.get(sessionId);
   const t = s?.ledger;
   if (!s || !t) return undefined;
@@ -2377,14 +2782,32 @@ export function recordedConversation(
     .filter(Boolean);
   const request = s.takenOver || said.length === 0 ? t.request : said[0];
   const later = said.slice(1).slice(-4);
+  // what it said, or else thought: the end, where the conclusions are. Without them it draws them anew.
   const concluded = gone
-    .filter((h) => h.message.role === "assistant")
-    .map((h) => renderChatMessage(h.message).trim())
-    .filter((x) => x.length > 40)
-    .slice(-COMPACTED.assistant);
-  const { evidence } = carriedEvidence(sessionId);
+    .filter(
+      (h) => h.message.role === "assistant" || h.message.role === "thinking",
+    )
+    .map((h) =>
+      [
+        renderChatMessage(h.message).trim(),
+        h.reasoning?.text?.trim() ?? "",
+      ].find((x) => x.length > 80),
+    )
+    .filter((x) => x !== undefined)
+    .slice(-COMPACTED.assistant)
+    .map((x) => x.replace(/\s+/g, " "))
+    .map((x) =>
+      x.length > COMPACTED.chars ? `…${x.slice(-COMPACTED.chars)}` : x,
+    );
+  const kept = notRunAgain(sessionId, gone);
+  const { evidence, files, whole } = carriedEvidence(
+    sessionId,
+    history,
+    endIdx,
+  );
+  const id = `record-${history.length}-${endIdx}`;
   const text = [
-    `${RECORD_START} The current state of the task (plan, changes, findings, next step) is at the end of this request.`,
+    `${RECORD_START} The current state of the task (plan, changes, findings, next step) is at the end of this request. [${id}]`,
     `REQUEST THIS TASK STARTED WITH (verbatim):\n${request.slice(0, 6000)}`,
     ...(later.length > 0
       ? [
@@ -2392,13 +2815,57 @@ export function recordedConversation(
         ]
       : []),
     ...(evidence ? [evidence] : []),
+    ...(kept.length > 0
+      ? [`RESULTS THAT ARE NOT RUN AGAIN:\n${kept.join("\n\n")}`]
+      : []),
     ...(concluded.length > 0
       ? [
-          `WHAT THE ASSISTANT WROTE (not checked):\n${concluded.map((x) => `- ${x.replace(/\s+/g, " ").slice(0, 300)}`).join("\n")}`,
+          `WHAT THE ASSISTANT WROTE (not checked):\n${concluded.map((x) => `- ${x}`).join("\n")}`,
         ]
       : []),
   ].join("\n\n");
-  return { text, problem: recordProblem(s, t, text, later) };
+  return {
+    text,
+    problem: recordProblem(s, t, text, later),
+    use() {
+      for (const ids of s.holders.values())
+        for (const x of ids) if (isRecord(x)) ids.delete(x);
+      s.recordId = id;
+      for (const f of files) s.registry.carriedBy(id, f.whole, f.path, f.lines);
+      s.registry.carriedBy(id, whole);
+      for (const ref of whole)
+        s.holders.set(ref, (s.holders.get(ref) ?? new Set()).add(id));
+    },
+  };
+}
+
+const EDITS =
+  /^(edit_|multi_edit|single_find|create_new_file|apply_patch|replace_lines|insert_lines|rename_symbol)/;
+const NOT_AGAIN = { results: 6, chars: 2500 };
+/**
+ * What commands and tools of the user returned, and the last failure: it would take running them once
+ * more to see that again, and they may have done something.
+ */
+function notRunAgain(sessionId: string, gone: ChatHistoryItem[]): string[] {
+  const s = sessionFor(sessionId);
+  const help = condenseHelp(sessionId);
+  return gone
+    .flatMap((h) => h.toolCallStates ?? [])
+    .filter((c) => {
+      const tool = c.toolCall.function?.name ?? "";
+      return (
+        !!c.output?.length &&
+        !BOOKKEEPING.has(tool) &&
+        !EDITS.test(tool) &&
+        help.needed!(c.toolCall.id ?? c.toolCallId, tool, c.parsedArgs)
+      );
+    })
+    .slice(-NOT_AGAIN.results)
+    .map((c) => {
+      const text = stripAnsi(renderContextItems(c.output!)).trim();
+      const args = JSON.stringify(c.parsedArgs ?? {}).slice(0, 160);
+      return `${c.toolCall.function?.name} ${args}:\n${text.length > NOT_AGAIN.chars ? relevantLines(s, text, NOT_AGAIN.chars) || text.slice(-NOT_AGAIN.chars) : text}`;
+    });
 }
 
 /** Why a record must not take the place of the conversation. */
@@ -2451,13 +2918,20 @@ export function taskReport(sessionId: string): string | undefined {
   const s = sessions.get(sessionId);
   if (!s?.ledger) return undefined;
   const list = requestShapes(sessionId).slice(-12);
+  const says = servers.get(sessionId);
   return [
     renderTaskReport(s.ledger),
+    ...(says
+      ? [
+          `Several tool calls per answer: ${says.severalCalls.on ? "asked for" : "not asked for"} (${{ config: "set in config.yaml", template: "as the model's template on the server says", "no answer": "the server did not say whether the model can", "not a local server": "not a local server" }[says.severalCalls.from]})`,
+          `Thinking while collecting: ${s.budget.readingThought === undefined ? "no limit set" : says.thinkingBudget ? `at most ${s.budget.readingThought} tokens` : "limit set, but this server does not take one, or config.yaml sets its own"}`,
+        ]
+      : []),
     "",
     "Last requests (results in full / shortened / missing)",
     ...list.map(
       (r, i) =>
-        `- ${i - list.length + 1}: ${r.tokens} tokens (${Math.round(r.share * 100)}%), ${r.full.join(" ") || "-"} / ${r.short.join(" ") || "-"} / ${r.missing.join(" ") || "-"}${r.reasoning ? `, reasoning of ${r.reasoning} steps` : ""}${r.parts ? `; about ${r.parts.system} system, ${r.parts.tools} tools, ${r.parts.results} results, ${r.parts.state} state${r.stateApart ? " in its own message" : ""} (version ${r.state ?? "-"})` : ""}${r.served ? `; server: ${r.served.tokens} tokens${r.served.cached !== undefined ? `, ${r.served.cached} of them cached` : ""}, first token after ${r.served.firstTokenMs} ms` : ""}${r.trimmed ? ", trimmed" : ""}${r.hasUserRequest ? "" : ", WITHOUT the request"}${r.unpaired.length ? `, unpaired: ${r.unpaired.length}` : ""}`,
+        `- ${i - list.length + 1}: ${r.tokens} tokens (${Math.round(r.share * 100)}%), ${r.full.join(" ") || "-"} / ${r.short.join(" ") || "-"} / ${r.missing.join(" ") || "-"}${r.reasoning ? `, reasoning of ${r.reasoning} steps` : ""}${r.parts ? `; about ${r.parts.system} system, ${r.parts.tools} tools, ${r.parts.results} results, ${r.parts.state} state${r.stateApart ? " in its own message" : ""} (version ${r.state ?? "-"})` : ""}${r.served ? `; server: ${r.served.tokens} tokens${r.served.cached !== undefined ? `, ${r.served.cached} of them cached` : ""}, first token after ${r.served.firstTokenMs} ms${r.served.written ? `, wrote ${r.served.written.tokens} at ${speed(r.served.written.tokens, r.served.written.ms)}` : ""}` : ""}${r.trimmed ? ", trimmed" : ""}${r.hasUserRequest ? "" : ", WITHOUT the request"}${r.unpaired.length ? `, unpaired: ${r.unpaired.length}` : ""}`,
     ),
   ].join("\n");
 }
@@ -2509,6 +2983,8 @@ export function taskNote(
       hidden,
       present,
       reviews: s.budget.on("reviews"),
+      // a loop or a summing-up needs the list itself
+      short: s.budget.on("short") && !s.loop,
       ...(s.budget.on("state")
         ? {
             // the first request after a break may take more, once
@@ -2540,14 +3016,14 @@ export function taskNote(
         )}. These will not be run again. Do something else now: ${nextStep(t)} If that is not possible, name the one thing that stops you (update_plan with a blocked step, or ask_user).`,
     );
   } else {
-    const n = investigationsSinceReady(t);
-    if (n >= READY_INSIST_AFTER)
+    const n = stepsSinceReady(s, t);
+    if (n >= READY.decide)
       parts.push(
-        `You have had enough to start for ${n} calls. Make the change with your next call, or name the one specific thing that is missing.`,
+        `${n} steps since there was enough to start, and nothing is written yet. ${DECIDE}${n >= READY.firm ? " Your next call has to be the change itself or ask_user." : ""}`,
       );
-    else if (n >= READY_NOTE_AFTER)
+    else if (n >= READY.note)
       parts.push(
-        "You have what this change needs. Start it now; look something up only if the change itself requires it.",
+        "Read what the change itself still needs, several files in one step if you can, then make it.",
       );
   }
   return parts.join("\n");
@@ -2624,6 +3100,91 @@ export function changedEarlier(
   return !!sessions
     .get(sessionId)
     ?.ledger?.changes.some((c) => c.state === "applied" && !here.has(c.op));
+}
+
+const NOT_TO_RUN =
+  /\b(?:do not|don't|dont|without|no need to|never)\s+(?:run|execut)\w*/i;
+const ABOUT_A_RUN =
+  /\b(?:re)?(?:run|execut)\w*\b[^.\n]*\b(?:tests?|specs?|suite)\b|\b(?:tests?|specs?|suite)\b[^.\n]*\b(?:run|execut)\w*/i;
+
+/**
+ * A test was written and nobody has decided about running it. Calling the tool is how the user is
+ * asked, so waiting for permission, or ending the turn, is not the next step. Undefined once it
+ * ran, was tried, or the user was asked, whatever they answered.
+ */
+export function testRunDue(
+  sessionId: string,
+  history: ChatHistoryItem[],
+  can: { runTests?: "asks" | "runs"; askUser: boolean },
+): string | undefined {
+  const t = sessions.get(sessionId)?.ledger;
+  if (!t || !(isTestTask(t.request) || isTestTask(t.deliverable)))
+    return undefined;
+  const request = history[lastUserIndex(history)];
+  if (
+    NOT_TO_RUN.test(t.request) ||
+    (request && NOT_TO_RUN.test(userMessageText(request)))
+  )
+    return undefined;
+  const specs = changedTestFiles(sessionId).filter(isSpec).slice(0, 5);
+  if (
+    specs.length === 0 ||
+    currentVerifications(t).some((v) => v.kind === "tests")
+  )
+    return undefined;
+  const calls = history
+    .slice(lastUserIndex(history) + 1)
+    .flatMap((h) => h.toolCallStates ?? []);
+  const lastEdit = calls.findLastIndex((c) =>
+    t.changes.some((x) => x.op === c.toolCallId && x.state === "applied"),
+  );
+  const decided = calls.some((c, i) => {
+    const name = c.toolCall.function?.name;
+    const isRun =
+      (name === T.RunTests && !c.parsedArgs?.logId) ||
+      (name === T.RunTerminalCommand &&
+        verificationOf(String(c.parsedArgs?.command ?? ""), "")?.kind ===
+          "tests");
+    // a no counts for the whole request, a run only for what it has seen
+    if (isRun) return c.status === "canceled" || i > lastEdit;
+    return name === T.AskUser && i > lastEdit;
+  });
+  if (decided) return undefined;
+  const files = JSON.stringify(specs);
+  const start = `The test is written and was not run, and the user was not asked about it.`;
+  if (can.runTests === "asks")
+    return `${start} Call run_tests files=${files} now. That is how the user is asked: they see the call with Accept and Reject, and nothing runs before they accept. So it does not break a rule against running tests unasked. If they reject it, report that the test was not run.`;
+  if (can.runTests === "runs")
+    return `${start} Call run_tests files=${files} now: the user allowed this tool to run without being asked each time.`;
+  return can.askUser
+    ? `${start} Ask them now with ask_user whether to run ${files}, and do what they answer.`
+    : undefined;
+}
+
+/** `update_plan` that marks the run of the test as blocked, although nobody was asked; once per request. */
+export function blockedWithoutAsking(
+  sessionId: string,
+  history: ChatHistoryItem[],
+  args: any,
+  can: Parameters<typeof testRunDue>[2],
+): string | undefined {
+  const s = sessions.get(sessionId);
+  if (!s?.ledger || s.toldToAsk === s.messageId) return undefined;
+  const steps = s.ledger.steps;
+  const waits = [
+    ...(Array.isArray(args?.set) ? args.set : []),
+    ...(Array.isArray(args?.steps) ? args.steps : []),
+  ].some(
+    (x) =>
+      x?.status === "blocked" &&
+      ABOUT_A_RUN.test(
+        `${x.text ?? steps[Number(x.step) - 1]?.text ?? ""} ${x.note ?? ""}`,
+      ),
+  );
+  const due = waits ? testRunDue(sessionId, history, can) : undefined;
+  if (!due) return undefined;
+  s.toldToAsk = s.messageId;
+  return `Not marked blocked. ${due}`;
 }
 
 /** Test files this task changed: the agent may run these without being asked to. */

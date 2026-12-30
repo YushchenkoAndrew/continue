@@ -434,9 +434,11 @@ function spawnGit(full: string[], opts: RunOptions): Promise<RunResult> {
       clearTimeout(timer);
       reject(
         new GitUserError(
-          e.code === "ENOENT"
-            ? "git is not installed or not on PATH"
-            : `could not run git: ${e.message}`,
+          e.code === "ENOENT" && opts.cwd && !fs.existsSync(opts.cwd)
+            ? `the folder ${opts.cwd} does not exist (any more)`
+            : e.code === "ENOENT"
+              ? "git is not installed or not on PATH"
+              : `could not run git: ${e.message}`,
         ),
       );
     });
@@ -671,6 +673,11 @@ export function clearRepoCache(): void {
 }
 
 async function repoForDir(dir: string): Promise<GitRepo | null> {
+  // a worktree or repository can be deleted while it is remembered
+  if (!fs.existsSync(dir)) {
+    repoCache.delete(dir);
+    return null;
+  }
   const hit = repoCache.get(dir);
   if (hit && Date.now() - hit.at < REPO_TTL_MS) return hit.repo;
   let repo: GitRepo | null = null;

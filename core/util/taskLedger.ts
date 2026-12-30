@@ -1,6 +1,7 @@
 import { redactSecretText, similarity } from "../tools/memory/memoryStore";
 import { BuiltInToolNames } from "../tools/builtIn";
 import { PlanStep } from "../tools/memory/plan";
+import { stripAnsi } from "./ansi";
 import { inferRole } from "./contextMap";
 import { FileReview, renderReview, reviewed, SeenFile } from "./fileReview";
 import { estimateTokens } from "./tokenEstimate";
@@ -158,6 +159,8 @@ export interface Verification {
   kind: "tests" | "checks";
   label: string;
   passed: boolean;
+  /** It ran, but the output does not say how it ended. Not taken for passed. */
+  unclear?: boolean;
   summary: string;
   at: number;
 }
@@ -217,6 +220,16 @@ export interface LedgerMetrics {
   /** As the server counted them, and those it still had processed; 0 where it does not say. */
   promptTokens: number;
   cachedTokens: number;
+  /** What the model wrote, and the time from its first token to its last. */
+  writtenTokens?: number;
+  writingMs?: number;
+  /** Answers with tool calls, those with more than one, all their calls, and the most in one. */
+  answers?: number;
+  answersWithSeveral?: number;
+  callsAsked?: number;
+  mostCalls?: number;
+  /** What the extension read before the first step. */
+  start?: { refs: string[]; considered: number; ms: number };
 }
 
 export interface TaskLedger {
@@ -297,7 +310,7 @@ const line = (s: string, max = MAX.text) =>
   clip(redactSecretText(s).replace(/\s+/g, " ").trim(), max);
 const isTestFile = (p: string) => inferRole(p) === "test";
 /** A test, as opposed to what tests are built from: a new one can be modelled on it. */
-const isSpec = (p: string) =>
+export const isSpec = (p: string) =>
   isTestFile(p) &&
   !/(^|[/._-])(fixtures?|seeds?|mocks?|support|helpers?|utils?|factor(y|ies)|setup)([/._-]|$)/i.test(
     p,
@@ -320,7 +333,7 @@ export function isImplementationRequest(text: string): boolean {
 const TEST_NOUN =
   "(?:e2e|unit|integration|regression)?[\\s-]*(?:tests?|specs?)";
 const TEST_TASK = new RegExp(
-  `\\b(?:add|create|write|implement|extend|cover)\\b[^.\\n]{0,60}\\b${TEST_NOUN}\\b`,
+  `\\b(?:add|create|write|implement|extend|cover)\\b[^.\\n]{0,60}\\b(?:auto)?${TEST_NOUN}\\b`,
   "i",
 );
 export function isTestTask(text: string): boolean {
@@ -333,8 +346,15 @@ function deliverableOf(request: string): string {
     .split(/\n+|(?<=[.!?])\s+/)
     .map((s) => s.replace(/^[\s#>*\-\d.)]+/, "").trim())
     .filter((s) => s.length > 3);
+  // "create me a test" says less than the title of the ticket that follows
+  const says = (x: string) =>
+    new Set(x.toLowerCase().match(/[\p{L}\p{N}_/:.-]{4,}/gu) ?? []).size;
+  const tests = parts.filter((s) => TEST_TASK.test(s));
+  const first = tests[0];
   const asking =
-    parts.find((s) => TEST_TASK.test(s)) ??
+    (first && says(first) < 4
+      ? [...tests].sort((a, b) => says(b) - says(a))[0]
+      : first) ??
     parts.find((s) => IMPLEMENT_VERB.test(s) && !ANALYSIS_LEAD.test(s));
   const said = (asking ?? parts[0] ?? request).replace(
     /^(?:then|and|also|please|now)[, ]+/i,
@@ -742,14 +762,28 @@ export function recordVerification(
   t.verifications.splice(0, t.verifications.length - MAX.verifications);
   progressed(t, now);
   if (!v.passed)
-    addFailure(t, `${v.label}: ${v.summary}${v.ref ? ` [${v.ref}]` : ""}`);
+    addFailure(
+      t,
+      `${v.label}: ${v.unclear ? "outcome unclear, " : ""}${v.summary}${v.ref ? ` [${v.ref}]` : ""}`,
+    );
   const wantsPass = t.criteria.some((c) => c.kind === "tests-pass");
   for (const s of t.steps) {
     if (s.needs !== "run" && s.needs !== "edit") continue;
     // a test that shows the bug may fail; it is in doubt only where it has to pass
     if (!v.passed && (wantsPass || !isTestTask(t.request)))
-      reopen(t, s, `${v.label} failed: ${v.summary}`, now);
-    else if (s.state === "needs_verification") {
+      reopen(
+        t,
+        s,
+        `${v.label}: ${outcomeOf(v).toLowerCase()}, ${v.summary}`,
+        now,
+      );
+    else if (
+      s.state === "needs_verification" ||
+      // it waited for this run
+      (s.state === "blocked" && s.needs === "run" && !v.unclear)
+    ) {
+      if (s.state === "blocked" && t.blocker?.startsWith(clip(s.text, 60)))
+        t.blocker = undefined;
       s.state = "completed";
       s.note = undefined;
       s.evidence = [clip(`${line(v.label, 80)}: ${v.summary}`, 120)];
@@ -762,13 +796,22 @@ export function recordVerification(
   touch(t, now);
 }
 
+export const speed = (tokens: number, ms: number) =>
+  `${((tokens / Math.max(1, ms)) * 1000).toFixed(1)} per second`;
+
+export const outcomeOf = (v: Pick<Verification, "passed" | "unclear">) =>
+  v.passed ? "PASSED" : v.unclear ? "OUTCOME UNCLEAR" : "FAILED";
+
 /** Tests or checks started through the terminal, recognised by the command and its output. */
 export function verificationOf(
   command: string,
-  output: string,
+  coloured: string,
 ): Omit<Verification, "op" | "at"> | undefined {
+  // "ESC[32m24 passed": the m is a letter, so the number would not begin a word
+  const output = stripAnsi(coloured);
+  // `npm run test:db:bootstrap` prepares a test run, it is none
   const tests =
-    /\b(jest|vitest|mocha|pytest|phpunit|rspec|playwright test|go test|cargo test|(npm|pnpm|yarn|bun)( run)? test\S*)\b/.test(
+    /\b(jest|vitest|mocha|pytest|phpunit|rspec|playwright test|go test|cargo test|(npm|pnpm|yarn|bun)( run)? test(?!\S*:(db|seed|setup|migrat|bootstrap|prepare|clean|reset|teardown|down|up)\b)\S*)\b/.test(
       command,
     );
   const checks =
@@ -786,17 +829,23 @@ export function verificationOf(
   const passed = tests
     ? /\b[1-9]\d* (passed|passing)\b|^ok\s/im.test(output) && !failed
     : !failed;
+  const results = output
+    .split("\n")
+    .filter((l) => /\b\d+ (passed|failed|passing|failing|errors?)\b/i.test(l));
   const shown =
-    output
-      .split("\n")
-      .find((l) =>
-        /\b\d+ (passed|failed|passing|failing|errors?)\b/i.test(l),
-      ) ??
-    (passed ? "no errors reported" : "no result line found in the output");
+    // Jest and Vitest count the files first; the tests say more
+    results.find((l) => /^\s*Tests\b/.test(l)) ??
+    results[0] ??
+    (passed
+      ? "no errors reported"
+      : failed
+        ? "failed, without a line that counts the results"
+        : "the output does not say how it ended");
   return {
     kind: tests ? "tests" : "checks",
     label: command,
     passed,
+    ...(!passed && !failed ? { unclear: true } : {}),
     summary: shown.trim(),
   };
 }
@@ -854,7 +903,7 @@ export function criteriaState(t: TaskLedger): CriterionState[] {
           ...c,
           met:
             !!v && applied.length > 0 && (c.kind === "tests-run" || v.passed),
-          evidence: v && `${v.passed ? "PASSED" : "FAILED"}: ${v.summary}`,
+          evidence: v && `${outcomeOf(v)}: ${v.summary}`,
         };
       }
       case "checks-pass": {
@@ -1300,7 +1349,7 @@ function evidenceNow(t: TaskLedger): { text: string; ref?: string }[] {
       })),
     ...t.verifications.map((v) => ({
       at: v.at,
-      text: `${v.label}: ${v.passed ? "passed" : "failed"}`,
+      text: `${v.label}: ${outcomeOf(v).toLowerCase()}`,
       ref: undefined,
     })),
     ...t.ops
@@ -1351,31 +1400,46 @@ export function stageOf(t: TaskLedger): Stage {
   return readyToImplement(t) ? "decide" : "inspect";
 }
 
-/** Distinct investigation since there was enough to start changing something. */
-export function investigationsSinceReady(t: TaskLedger): number {
+function sinceReady(t: TaskLedger): LedgerOp[] {
   if (!readyToImplement(t) || t.changes.some((c) => c.state === "applied"))
-    return 0;
+    return [];
   const probe: TaskLedger = { ...t, ops: [] };
   for (const [i, op] of t.ops.entries()) {
     probe.ops = [...probe.ops, op];
-    if (readyToImplement(probe)) return t.ops.length - i - 1;
+    if (readyToImplement(probe)) return t.ops.slice(i + 1);
   }
-  return 0;
+  return [];
 }
 
+/** Reading source that was not read yet is work on the task; searching and listing may be drifting. */
+const READING = /^(read_|file_outline)/;
+
+/** Searches, lists and history looked at since there was enough to start changing something. */
+export const investigationsSinceReady = (t: TaskLedger): number =>
+  sinceReady(t).filter((o) => !READING.test(o.tool)).length;
+
 /** Looking on this long after there was enough to start needs a question that is still open. */
-const LOOKUPS_AFTER_READY = { test: 8, other: 14 };
+const LOOKUPS_AFTER_READY = { test: 10, other: 14 };
+/**
+ * With reading. How much a change takes cannot be told from the number of files read, so this only
+ * ends a run through the whole repository. What was read already never counts: it is answered from
+ * what is known.
+ */
+const ALL_AFTER_READY = 40;
 const LOOKUPS_PER_QUESTION = 4;
 
 /** Why nothing more should be looked up before the change is made, or undefined. */
-export function lookupProblem(t: TaskLedger): string | undefined {
+export function lookupProblem(t: TaskLedger, tool: string): string | undefined {
   const allowed =
     LOOKUPS_AFTER_READY[
       isTestTask(t.request) || isTestTask(t.deliverable) ? "test" : "other"
     ] + t.extraLookups;
-  const n = investigationsSinceReady(t);
-  if (n < allowed) return undefined;
-  return `Not run: ${n} lookups were made since there was enough to start, and nothing was changed yet. ${nextStep(t)} If one specific thing is missing, name it with save_task_state unknowns=["…"] and go on looking for that; if something stops you, tell the user what.`;
+  const all = sinceReady(t).length;
+  const looked = investigationsSinceReady(t);
+  const tooMany = all >= ALL_AFTER_READY + t.extraLookups;
+  if (!tooMany && (READING.test(tool) || looked < allowed)) return undefined;
+  const n = tooMany ? all : looked;
+  return `Not run: ${n} lookups were made since there was enough to start, and nothing was changed yet.${tooMany ? "" : " Files can still be read."} ${nextStep(t)} If one specific thing is missing, name it with save_task_state unknowns=["…"] and go on looking for that; if something stops you, tell the user what.`;
 }
 
 export function nextStep(t: TaskLedger): string {
@@ -1413,7 +1477,8 @@ export function nextStep(t: TaskLedger): string {
       return step?.text ?? "Finish the change.";
     case "verify": {
       const open = criteriaState(t).find((c) => !c.met);
-      const tests = changed.filter(isTestFile);
+      const specs = changed.filter(isSpec);
+      const tests = specs.length ? specs : changed.filter(isTestFile);
       if (open && /^tests/.test(open.kind))
         return `Run the affected test${tests.length ? `: run_tests files=${JSON.stringify(tests.slice(0, 3))}` : ""}.`;
       return open
@@ -1508,6 +1573,8 @@ interface Section {
 }
 
 export interface BriefOptions {
+  /** Leave out what the request shows anyway: the results that are in it in full. */
+  short?: boolean;
   /** Results that are not (or not in full) in the conversation any more. */
   hidden?: string[];
   /** Results that are in the conversation; without it none is taken to be. */
@@ -1526,6 +1593,18 @@ export interface BriefOptions {
  * short, because it goes with every step. What does not fit the limit is left out from the least
  * important end, and it is said where it can be had.
  */
+/** E1, E2, E3, E5 as "E1-E3 E5". */
+function span(refs: string[]): string {
+  const n = refs.map((r) => Number(r.slice(1))).sort((a, b) => a - b);
+  const out: string[] = [];
+  for (let i = 0; i < n.length; i++) {
+    const from = n[i];
+    while (n[i + 1] === n[i] + 1) i++;
+    out.push(n[i] === from ? `E${from}` : `E${from}-E${n[i]}`);
+  }
+  return out.join(" ");
+}
+
 export function renderBrief(
   t: TaskLedger,
   full = false,
@@ -1599,7 +1678,7 @@ export function renderBrief(
     const v = currentVerifications(t).at(-1);
     always(
       v
-        ? `Verified since the last change: ${v.label}: ${v.passed ? "PASSED" : "FAILED"} (${v.summary})${v.ref ? ` [${v.ref}]` : ""}`
+        ? `Verified since the last change: ${v.label}: ${outcomeOf(v)} (${v.summary})${v.ref ? ` [${v.ref}]` : ""}${v.unclear ? ". Read the end of its output before you say that it passed." : ""}`
         : "Verified since the last change: nothing was run. Do not say that tests pass.",
     );
   }
@@ -1618,13 +1697,30 @@ export function renderBrief(
     full ? 16 : 10,
     reviews.map((r) => r.path),
   );
+  const inFull = (ref?: string) =>
+    !!ref && !!options.present?.has(ref) && !hidden.includes(ref);
+  const inView = t.ops.filter(
+    (o) => o.status === "ok" && !o.stale && inFull(o.ref),
+  );
+  // the list repeats what stands above it, and the server has to process it with every step
+  const listed =
+    !options.short || full || inView.length === 0
+      ? known
+      : known.filter((l) => {
+          const ref = /^- (E\d+)\b/.exec(l)?.[1];
+          return !!ref && !inFull(ref);
+        });
+  if (listed.length < known.length)
+    always(
+      `Already looked up, and in this conversation: ${span(inView.map((o) => o.ref!))}. Look there before you read or search again.`,
+    );
   list(
     4,
     2,
     full
       ? "Already found out (read a file again only for the lines you need now):"
       : "Already found out (do not look these up again):",
-    known,
+    listed,
   );
   list(
     3,
@@ -1657,15 +1753,19 @@ export function renderBrief(
     9,
     1,
     "Commits looked at:",
-    t.commits.slice(full ? -8 : -3).map((c) => {
-      const touches = c.files.some((f) =>
-        read.some((r) => r === f || r.endsWith(`/${f}`) || f.endsWith(`/${r}`)),
-      );
-      const files = c.files.length
-        ? `: ${c.files.slice(0, 4).join(", ")}${c.files.length > 4 ? ", …" : ""}${read.length > 0 && !touches ? " (none of the files read so far)" : ""}`
-        : "";
-      return `- ${c.hash} ${clip(c.subject, 80)}${files}`;
-    }),
+    (listed.length < known.length ? [] : t.commits.slice(full ? -8 : -3)).map(
+      (c) => {
+        const touches = c.files.some((f) =>
+          read.some(
+            (r) => r === f || r.endsWith(`/${f}`) || f.endsWith(`/${r}`),
+          ),
+        );
+        const files = c.files.length
+          ? `: ${c.files.slice(0, 4).join(", ")}${c.files.length > 4 ? ", …" : ""}${read.length > 0 && !touches ? " (none of the files read so far)" : ""}`
+          : "";
+        return `- ${c.hash} ${clip(c.subject, 80)}${files}`;
+      },
+    ),
   );
   const unknowns = t.findings.filter((f) => f.kind === "unknown");
   if (unknowns.length > 0)
@@ -1769,10 +1869,20 @@ export function renderMetrics(t: TaskLedger): string[] {
     `Repeats answered from known results: ${m.reused}; repeats refused: ${m.prevented}; file lines not read again: ${m.linesNotReread}`,
     `Results that became out of date: ${m.invalidated}; known calls made again for a reason: ${m.retries}; handed back after leaving the conversation: ${m.restored}`,
     `Requests to the model: ${m.requests}, largest ${m.maxTokens} tokens, latest ${m.lastTokens}; results shortened: ${m.condensed}; compactions: ${m.compactions}`,
+    ...(m.answers
+      ? [
+          `Calls per answer: ${((m.callsAsked ?? 0) / m.answers).toFixed(1)} on average, ${m.mostCalls} at most; ${m.answersWithSeveral ?? 0} of ${m.answers} answers with calls had several`,
+        ]
+      : []),
+    ...(m.start
+      ? [
+          `Read before the first step: ${m.start.refs.join(" ") || "nothing"} (${m.start.considered} files considered, ${m.start.ms} ms); asked for again by the model: ${t.ops.filter((o) => o.ref && m.start!.refs.includes(o.ref) && o.asked > 1).length}`,
+        ]
+      : []),
     `Left out of results before they were sent: about ${m.capped} tokens`,
     ...(m.promptTokens > 0
       ? [
-          `Counted by the server: ${m.promptTokens} prompt tokens in all${m.cachedTokens > 0 ? `, ${m.cachedTokens} of them from its cache` : ""}`,
+          `Counted by the server: ${m.promptTokens} prompt tokens in all${m.cachedTokens > 0 ? `, ${m.cachedTokens} of them from its cache` : ""}${m.writtenTokens && m.writingMs ? `; written: ${m.writtenTokens} tokens, ${speed(m.writtenTokens, m.writingMs)}` : ""}`,
         ]
       : []),
     `Time: tools ${seconds(m.toolMs)}, model ${seconds(m.modelMs)}`,

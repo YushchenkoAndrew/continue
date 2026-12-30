@@ -29,6 +29,8 @@ export interface CondenseHelp {
   refOf(callId: string): string | undefined;
   info(callId: string, tool: string, args: any, output: string): OutputInfo;
   excerpt(text: string, maxChars: number): string;
+  /** The parts of source that are worked with, whole; "" if that cannot be told. */
+  focus?(text: string, maxChars: number): string;
   /** Results can be asked for by id; Chat mode does not have the tool for that. */
   byId: boolean;
   /** Has to stay as it is: the last failure, and what could not be had back. */
@@ -44,8 +46,10 @@ export interface CondenseLimits {
 
 const CHARS_PER_TOKEN = 3.2;
 const EXCERPT = { lookup: 400, read: 900 };
-/** Shorter results are not worth a change of the request. */
-const MIN_CHARS = { withExcerpt: 700, withoutExcerpt: 260 };
+/** Of source that was read, so much stays at first; only if that is not enough the lines above. */
+const FOCUS = { chars: 2800, share: 0.35 };
+/** Shorter results are not worth a change of the request; a few lines of source least of all. */
+const MIN_CHARS = { parts: 1600, withExcerpt: 700, withoutExcerpt: 260 };
 /** The first to go: what mostly served to find the next step. */
 const LOOKUPS = new Set<string>([
   T.UpdatePlan,
@@ -70,7 +74,13 @@ const READS = new Set<string>([T.ReadFile, T.ReadFileRange, T.ReadSymbol]);
 interface Done {
   text: string;
   chars: number;
-  excerpt: boolean;
+  /** What is left of it: parts of the source, single lines, or only what it was. */
+  level: Level;
+}
+const enum Level {
+  nothing,
+  lines,
+  parts,
 }
 const bySession = new Map<string, Map<string, Done>>();
 const MAX_SESSIONS = 5;
@@ -100,8 +110,8 @@ const reasoningOf = (h: ChatHistoryItem) =>
     : (h.reasoning?.text ?? "");
 
 /**
- * Shortens results until about `wanted` tokens are freed, the least useful first. Only where that
- * does not even free what is `needed` do the kept lines go, too. The results of the last step stay
+ * Shortens results until about `wanted` tokens are freed, the least useful first. Of source the parts
+ * that are worked with stay. Only where that does not even free what is `needed` do they go, too. The results of the last step stay
  * as they are, unless `protect: 0` says that they alone do not fit. Everything is decided before
  * anything is changed: a small gain is not worth having the server process the conversation again.
  * Returns how many changed.
@@ -123,11 +133,14 @@ export function condense(
     .filter((h) => h.toolCallStates?.some((c) => c.output?.length));
   // of a result that was handed back later, the later one counts
   const lastWith = new Map<string, string>();
+  const askedFor = new Map<string, number>();
   for (const step of steps)
     for (const c of step.toolCallStates!) {
       const id = c.toolCall.id ?? c.toolCallId;
       const ref = help.refOf(id);
-      if (ref) lastWith.set(ref, id);
+      if (!ref) continue;
+      lastWith.set(ref, id);
+      askedFor.set(ref, (askedFor.get(ref) ?? 0) + 1);
     }
   const open = steps.flatMap((step, i) =>
     i >= steps.length - protect
@@ -147,7 +160,16 @@ export function condense(
               : c.output?.[0]?.name === ALREADY_KNOWN
                 ? "[a repeated call, answered from what was known]"
                 : undefined;
-          const rank = LOOKUPS.has(tool) || again ? 0 : READS.has(tool) ? 2 : 1;
+          // it went out before and was asked for again: the task needs it
+          const missed = !again && !!ref && askedFor.get(ref)! > 1;
+          const rank =
+            LOOKUPS.has(tool) || again
+              ? 0
+              : missed
+                ? 6
+                : READS.has(tool)
+                  ? 2
+                  : 1;
           return [
             { id, tool, text, again, args: c.parsedArgs, order: rank + near },
           ];
@@ -170,14 +192,23 @@ export function condense(
           OLD_REASONING_CHARS,
       ) / CHARS_PER_TOKEN;
   if (freed > 0) n++;
-  const shorten = (x: (typeof open)[number], excerpt: boolean) => {
+  const shorten = (x: (typeof open)[number], level: Level) => {
     const now = done.get(x.id);
-    if (now && (!now.excerpt || excerpt)) return;
+    if (now && now.level <= level) return;
     const chars = now?.text.length ?? x.text.length;
-    if (chars < (excerpt ? MIN_CHARS.withExcerpt : MIN_CHARS.withoutExcerpt))
-      return;
+    const least =
+      level === Level.parts && READS.has(x.tool)
+        ? MIN_CHARS.parts
+        : level
+          ? MIN_CHARS.withExcerpt
+          : MIN_CHARS.withoutExcerpt;
+    if (!x.again && chars < least) return;
     if (x.again) {
-      done.set(x.id, { text: x.again, chars: x.text.length, excerpt: false });
+      done.set(x.id, {
+        text: x.again,
+        chars: x.text.length,
+        level: Level.nothing,
+      });
       freed += (chars - x.again.length) / CHARS_PER_TOKEN;
       n++;
       return;
@@ -188,9 +219,19 @@ export function condense(
       x.args,
       x.text,
     );
-    const lines = excerpt
-      ? help.excerpt(x.text, READS.has(x.tool) ? EXCERPT.read : EXCERPT.lookup)
-      : "";
+    const reading = READS.has(x.tool);
+    const parts =
+      level === Level.parts && reading
+        ? (help.focus?.(
+            x.text,
+            Math.min(FOCUS.chars, x.text.length * FOCUS.share),
+          ) ?? "")
+        : "";
+    const lines =
+      parts ||
+      (level
+        ? help.excerpt(x.text, reading ? EXCERPT.read : EXCERPT.lookup)
+        : "");
     const back = !ref
       ? ""
       : READS.has(x.tool) && help.byId
@@ -199,16 +240,21 @@ export function condense(
           ? ` In full, without running it again: get_task_state evidence="${ref}".`
           : " The same call returns it in full, without running it again.";
     const text = [
-      `[${ref ? `${ref}, ` : ""}shortened to make room: ${x.tool} ${summary}${version ? `, version ${version}` : ""}${review ? `, file review ${review}` : ""}.${back}${lines ? " Lines that matter for the task:" : ""}]`,
+      `[${ref ? `${ref}, ` : ""}shortened to make room: ${x.tool} ${summary}${version ? `, version ${version}` : ""}${review ? `, file review ${review}` : ""}.${back}${parts ? " The parts of it that the task is about, unchanged:" : lines ? " Lines that matter for the task:" : ""}]`,
       ...(lines ? [lines] : []),
     ].join("\n");
     if (text.length > chars * 0.8) return;
-    done.set(x.id, { text, chars: x.text.length, excerpt: !!lines });
+    done.set(x.id, {
+      text,
+      chars: x.text.length,
+      level: parts ? Level.parts : lines ? Level.lines : Level.nothing,
+    });
     freed += (chars - text.length) / CHARS_PER_TOKEN;
     n++;
   };
-  for (const x of open) if (freed < tokens.wanted) shorten(x, true);
-  for (const x of open) if (freed < tokens.needed) shorten(x, false);
+  for (const x of open) if (freed < tokens.wanted) shorten(x, Level.parts);
+  for (const x of open) if (freed < tokens.needed) shorten(x, Level.lines);
+  for (const x of open) if (freed < tokens.needed) shorten(x, Level.nothing);
   if (n === 0 || freed < minimum) return 0;
 
   if (until > before) recentFrom.set(sessionId, until);

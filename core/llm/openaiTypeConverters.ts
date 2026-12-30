@@ -260,6 +260,10 @@ export function toChatBody(
     tool_choice: options.toolChoice,
   };
 
+  if (options.thinkingBudgetTokens !== undefined)
+    (params as unknown as Record<string, unknown>).thinking_budget_tokens =
+      options.thinkingBudgetTokens;
+
   if (options.tools?.length) {
     params.tools = options.tools
       .filter((tool) => !tool.type || tool.type === "function")
@@ -272,6 +276,8 @@ export function toChatBody(
           strict: tool.function.strict,
         },
       }));
+    if (options.parallelToolCalls !== undefined)
+      params.parallel_tool_calls = options.parallelToolCalls;
   }
 
   return params;
@@ -393,6 +399,9 @@ export function fromChatCompletionChunk(
       .filter((tool_call) => !tool_call.type || tool_call.type === "function")
       .map((tool_call) => ({
         id: tool_call.id,
+        ...(typeof tool_call.index === "number"
+          ? { index: tool_call.index }
+          : {}),
         type: "function" as const,
         function: {
           name: (tool_call as any).function?.name,

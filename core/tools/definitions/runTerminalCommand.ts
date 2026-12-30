@@ -25,7 +25,7 @@ function getPreferredShell(): string {
 
 const PLATFORM_INFO = `Choose terminal commands and scripts optimized for ${os.platform()} and ${os.arch()} and shell ${getPreferredShell()}.`;
 
-const RUN_COMMAND_NOTES = `Stateless shell. Not for reading, searching or editing files: use read_file, grep_search, codebase and the edit tools (such commands are rejected). For builds/tests only when the user asked. Not for Git history or status (log, status, diff, show, blame, branches): the git_* tools do that without cd. Avoid admin privileges. ${PLATFORM_INFO}`;
+const RUN_COMMAND_NOTES = `Stateless shell. Not for reading, searching or editing files: use read_file, grep_search, codebase and the edit tools (such commands are rejected). For builds/tests only when the user asked, or for a test you changed that run_tests cannot run. Not for Git history or status (log, status, diff, show, blame, branches): the git_* tools do that without cd. Avoid admin privileges. ${PLATFORM_INFO}`;
 
 export const runTerminalCommandTool: Tool = {
   type: "function",

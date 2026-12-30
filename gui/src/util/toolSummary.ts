@@ -285,6 +285,9 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
     case T.RunTerminalCommand:
     case T.RunTests:
     case T.RunChecks: {
+      // the panel below the call says it all
+      if (items?.some((i) => i.testResult))
+        return { summary: undefined, sources: [] };
       const n = lineCount(text);
       return {
         summary: n ? `Output: ${plural(n, "line")}` : "Finished",

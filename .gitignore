@@ -183,3 +183,5 @@ keys
 # leftovers of patch and merge tools
 *.orig
 *.rej
+
+trial-results/

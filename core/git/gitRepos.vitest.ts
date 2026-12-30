@@ -5,7 +5,13 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { GitUserError, WorkspaceIde, clearRepoCache } from "./gitCore";
+import {
+  GitUserError,
+  WorkspaceIde,
+  clearRepoCache,
+  listRepos,
+  runGit,
+} from "./gitCore";
 import {
   gitBlame,
   gitBranches,
@@ -337,5 +343,24 @@ describe("branches, uncommitted files and unstaged diffs", () => {
     expect(await gitLog(ide([dir]), { all_branches: true })).toContain(
       "topic work",
     );
+  });
+});
+
+describe("a repository that was deleted a moment ago", () => {
+  it("is not used any more, and Git is not said to be missing", async () => {
+    const both = path.join(tmp, "both");
+    makeRepo(path.join(both, "kept"), "kept first commit");
+    makeRepo(path.join(both, "gone"), "gone first commit");
+    const at = ide([both]);
+    expect((await listRepos(at)).repos.map((r) => r.name)).toEqual([
+      "gone",
+      "kept",
+    ]);
+    fs.rmSync(path.join(both, "gone"), { recursive: true });
+    // both are still remembered
+    expect((await listRepos(at)).repos.map((r) => r.name)).toEqual(["kept"]);
+    await expect(
+      runGit(["status"], { cwd: path.join(both, "gone") }),
+    ).rejects.toThrow("does not exist");
   });
 });

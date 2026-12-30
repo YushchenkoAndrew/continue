@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextBudget } from "./contextBudget";
+import { contextBudget, limitAt } from "./contextBudget";
 import { calibrate, estimateTokens } from "./tokenEstimate";
 
 /** Text, and the number of tokens the vocabulary of Qwen3.5 makes of it. */
@@ -49,9 +49,9 @@ describe("contextBudget", () => {
       state: 1000,
       reserve: 5000,
       recentRounds: 4,
-      mask: 0.55,
-      compact: 0.7,
-      handoff: 0.8,
+      mask: 0.75,
+      compact: 0.9,
+      handoff: 1,
       watchdog: 6,
       statePlace: "auto",
     });
@@ -61,9 +61,6 @@ describe("contextBudget", () => {
       state: 1500,
       reserve: 8000,
       recentRounds: 6,
-      mask: 0.6,
-      compact: 0.75,
-      handoff: 0.85,
     });
   });
 
@@ -88,7 +85,7 @@ describe("contextBudget", () => {
     // the steps stay in their order
     expect(b.mask).toBeLessThanOrEqual(b.compact);
     expect(b.compact).toBeLessThanOrEqual(b.handoff);
-    expect(b.handoff).toBeLessThan(1);
+    expect(b.handoff).toBeLessThanOrEqual(1);
     expect(b.state).toBe(32_768 / 8);
     expect(b.on("watchdog")).toBe(false);
     expect(b.on("masking")).toBe(true);
@@ -110,5 +107,26 @@ describe("estimateTokens", () => {
     expect(calibrate(1.1, 10_000, 90_000)).toBe(1.1);
     expect(calibrate(1.1, 100, 130)).toBe(1.1);
     expect(calibrate(1.1, 10_000, 0)).toBe(1.1);
+  });
+});
+
+describe("limitAt", () => {
+  const budget = contextBudget(32_768);
+  const at = (share: number, fixed: number) =>
+    limitAt(share, budget, 32_768, fixed);
+
+  it("leaves the conversation its share, however long rules and tools are", () => {
+    for (const fixed of [6_000, 9_500, 13_000]) {
+      const room = 32_768 - budget.reserve - fixed;
+      expect(at(budget.mask, fixed) - fixed).toBeCloseTo(room * 0.75, 0);
+      expect(at(budget.maskTo, fixed) - fixed).toBeCloseTo(room * 0.45, 0);
+      // the answer keeps its room
+      expect(at(budget.handoff, fixed)).toBeCloseTo(32_768 - budget.reserve, 0);
+    }
+  });
+
+  it("stays within the context when the fixed part leaves no room", () => {
+    expect(at(1, 31_000)).toBe(32_768);
+    expect(at(0.5, 29_000)).toBeGreaterThan(29_000);
   });
 });

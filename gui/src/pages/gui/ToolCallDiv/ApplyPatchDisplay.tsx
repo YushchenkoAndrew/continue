@@ -28,14 +28,19 @@ export function ApplyPatchDisplay({
   return (
     <div className="text-description flex flex-col gap-1 px-3 py-2 text-xs">
       <div className="flex items-center gap-1">
-        {toolCallState && getStatusIcon(toolCallState.status)}
+        {toolCallState && (
+          <div className="h-3 w-3 flex-shrink-0">
+            {getStatusIcon(toolCallState.status)}
+          </div>
+        )}
         <span>
-          Patch affecting {lines.length} file(s). Review each diff in the
-          editor.
+          {lines.length === 1
+            ? "Patch affecting 1 file. Review the diff in the editor."
+            : `Patch affecting ${lines.length} files. Review each diff in the editor.`}
         </span>
       </div>
       {lines.map((l, i) => (
-        <div key={i} className="font-mono">
+        <div key={i} className="break-words font-mono">
           {l}
         </div>
       ))}
