@@ -14,8 +14,12 @@ import {
 
 export const patchNestedMarkdown = (source: string): string => {
   // Early return if no markdown codeblock pattern is found (including GitHub variants)
-  if (!source.match(/```(\w*|.*)(md|markdown|gfm|github-markdown)/))
-    return source;
+  // Line by line from the first fence: a pattern over all of it takes the square of a row of backticks
+  const named = source.split("\n").some((line) => {
+    const at = line.indexOf("```");
+    return at >= 0 && /md|markdown|gfm/.test(line.slice(at + 3));
+  });
+  if (!named) return source;
 
   let nestCount = 0;
   const lines = source.split("\n");

@@ -118,6 +118,12 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
         : "";
   const base = await existingText(extras.ide, project);
   const doc: Doc = parseDoc(base ?? "", PROJECT_SECTIONS);
+  // before looking for files in a text that is not going to be stored
+  const wrong =
+    op !== "remove" && typeof args?.text === "string"
+      ? validateEntryText(args.text)
+      : undefined;
+  if (wrong) throw new Error(wrong);
   const { from, missing } =
     op === "remove"
       ? { from: undefined, missing: [] }

@@ -44,7 +44,11 @@ import {
   runChecksImpl,
   runTestsImpl,
 } from "./implementations/verification";
-import { fetchUrlImpl, webSearchImpl } from "./implementations/webResearch";
+import {
+  fetchUrlImpl,
+  researchImpl,
+  webSearchImpl,
+} from "./implementations/webResearch";
 
 import { readFileRangeImpl } from "./implementations/readFileRange";
 import {
@@ -67,11 +71,42 @@ import {
   gitShowImpl,
   gitStatusImpl,
 } from "./implementations/git";
+import {
+  dbConnectImpl,
+  dbInspectImpl,
+  dbQueryImpl,
+  dbWriteImpl,
+} from "./implementations/database";
+import { apiInspectImpl, apiRequestImpl } from "./implementations/apiTools";
+import { fileInspectImpl } from "./implementations/fileInspect";
+import { gitInspectImpl } from "./implementations/gitInspect";
+import { testInspectImpl } from "./implementations/testInspect";
+import { projectInspectImpl } from "./implementations/projectInspect";
+import { systemInspectImpl } from "./implementations/systemInspect";
+import {
+  dbFindConfigImpl,
+  dbUseConfigImpl,
+} from "./implementations/databaseConfig";
+import {
+  dbProjectImpl,
+  dbSchematicImpl,
+} from "./implementations/databaseProject";
+import {
+  dataAnalyzeImpl,
+  dataChartImpl,
+  dataTableImpl,
+  dataExportImpl,
+  dataInspectImpl,
+  dataQueryImpl,
+  dataReportImpl,
+} from "./implementations/data";
 import { viewDiffImpl } from "./implementations/viewDiff";
 import { viewRepoMapImpl } from "./implementations/viewRepoMap";
 import { viewSubdirectoryImpl } from "./implementations/viewSubdirectory";
 import { coerceArgsToSchema, parseToolCallArgs } from "./parseArgs";
 import { noteFacts } from "./callFacts";
+import { runBounded } from "./running";
+import { toolError } from "./toolError";
 import { checkArgs, ignoredNote } from "./toolArgs";
 
 async function callHttpTool(
@@ -375,6 +410,52 @@ export async function callBuiltInTool(
       return await webSearchImpl(args, extras);
     case BuiltInToolNames.FetchUrl:
       return await fetchUrlImpl(args, extras);
+    case BuiltInToolNames.DbConnect:
+      return await dbConnectImpl(args, extras);
+    case BuiltInToolNames.DbInspect:
+      return await dbInspectImpl(args, extras);
+    case BuiltInToolNames.SystemInspect:
+      return await systemInspectImpl(args, extras);
+    case BuiltInToolNames.GitInspect:
+      return await gitInspectImpl(args, extras);
+    case BuiltInToolNames.TestInspect:
+      return await testInspectImpl(args, extras);
+    case BuiltInToolNames.FileInspect:
+      return await fileInspectImpl(args, extras);
+    case BuiltInToolNames.ProjectInspect:
+      return await projectInspectImpl(args, extras);
+    case BuiltInToolNames.ApiInspect:
+      return await apiInspectImpl(args, extras);
+    case BuiltInToolNames.ApiRequest:
+      return await apiRequestImpl(args, extras);
+    case BuiltInToolNames.DbFindConfig:
+      return await dbFindConfigImpl(args, extras);
+    case BuiltInToolNames.DbUseConfig:
+      return await dbUseConfigImpl(args, extras);
+    case BuiltInToolNames.DbProject:
+      return await dbProjectImpl(args, extras);
+    case BuiltInToolNames.DbSchematic:
+      return await dbSchematicImpl(args, extras);
+    case BuiltInToolNames.DbQuery:
+      return await dbQueryImpl(args, extras);
+    case BuiltInToolNames.DbWrite:
+      return await dbWriteImpl(args, extras);
+    case BuiltInToolNames.DataInspect:
+      return await dataInspectImpl(args, extras);
+    case BuiltInToolNames.DataQuery:
+      return await dataQueryImpl(args, extras);
+    case BuiltInToolNames.DataAnalyze:
+      return await dataAnalyzeImpl(args, extras);
+    case BuiltInToolNames.DataChart:
+      return await dataChartImpl(args, extras);
+    case BuiltInToolNames.DataTable:
+      return await dataTableImpl(args, extras);
+    case BuiltInToolNames.DataReport:
+      return await dataReportImpl(args, extras);
+    case BuiltInToolNames.DataExport:
+      return await dataExportImpl(args, extras);
+    case BuiltInToolNames.Research:
+      return await researchImpl(args, extras);
     case BuiltInToolNames.FindTests:
       return await findTestsImpl(args, extras);
     case BuiltInToolNames.RunTests:
@@ -432,7 +513,11 @@ export async function callTool(
     const { contextItems, mcpUiState } = tool.uri
       ? await callRemote(tool.uri, args, extras)
       : {
-          contextItems: await callBuiltInTool(tool.function.name, args, extras),
+          contextItems: await runBounded(
+            tool.function.name,
+            extras.toolCallId,
+            () => callBuiltInTool(tool.function.name, args, extras),
+          ),
         };
     if (ignored.length > 0)
       contextItems.push({
@@ -452,20 +537,6 @@ export async function callTool(
       mcpUiState,
     };
   } catch (e) {
-    let errorMessage = `${e}`;
-    let errorReason: ContinueErrorReason | undefined;
-
-    if (e instanceof ContinueError) {
-      errorMessage = e.message;
-      errorReason = e.reason;
-    } else if (e instanceof Error) {
-      errorMessage = e.message;
-    }
-
-    return {
-      contextItems: [],
-      errorMessage,
-      errorReason,
-    };
+    return { contextItems: [], ...toolError(e, tool) };
   }
 }

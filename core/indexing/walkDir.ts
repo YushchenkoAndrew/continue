@@ -47,27 +47,41 @@ class WalkDirCache {
       entries: Promise<[string, FileType][]>;
     }
   > = new Map();
-  dirIgnoreCache: Map<
-    string,
-    {
-      time: number;
-      ignore: Promise<Ignore>;
-    }
-  > = new Map();
+  /**
+   * By what is ignored besides the ignore files, then by folder: `ls` shows folders that the index
+   * leaves out, and what one of them found out must not decide what the other gets to see.
+   */
+  private ignores = new WeakMap<
+    Ignore,
+    Map<string, { time: number; ignore: Promise<Ignore> }>
+  >();
+  ignoresFor(base: Ignore) {
+    let of = this.ignores.get(base);
+    if (!of) this.ignores.set(base, (of = new Map()));
+    return of;
+  }
   // The super safe approach for now
   invalidate() {
     this.dirListCache.clear();
-    this.dirIgnoreCache.clear();
+    this.ignores = new WeakMap();
   }
-  // invalidateIgnore(uri: string) {
-  //   this.dirIgnoreCache.delete(uri);
-  // }
-  // invalidateParent(uri: string) {
-  //   const splitUri = fileUri.split("/");
-  //   splitUri.pop();
-  //   const parent = splitUri.join("/");
-  //   this.dirListCache.delete(uri);
-  // }
+  /**
+   * A file was saved. What the folders hold is the same as before, unless this file is not listed yet
+   * or says what is ignored: reading all of them again takes most of a second in a large project.
+   */
+  saved(uri: string) {
+    const at = uri.lastIndexOf("/");
+    const name = decodeURIComponent(uri.slice(at + 1));
+    const listed = this.dirListCache.get(uri.slice(0, at));
+    if (!listed || /^\.(?:git|continue)ignore$/.test(name))
+      return this.invalidate();
+    void listed.entries.then(
+      (entries) => {
+        if (!entries.some(([n]) => n === name)) this.invalidate();
+      },
+      () => this.invalidate(),
+    );
+  }
 }
 export const walkDirCache = new WalkDirCache(); // TODO - singleton approach better?
 
@@ -89,9 +103,11 @@ class DFSWalker {
     let ignoreCacheHits = 0;
 
     let section = Date.now();
-    const defaultAndGlobalIgnores = ignore()
-      .add(this.options.overrideDefaultIgnores ?? defaultIgnoreFileAndDir)
-      .add(getGlobalContinueIgArray());
+    const defaultAndGlobalIgnores = this.options.overrideDefaultIgnores
+      ? ignore()
+          .add(this.options.overrideDefaultIgnores)
+          .add(getGlobalContinueIgArray())
+      : baseIgnores();
     ignoreFileTime += Date.now() - section;
 
     const rootContext: WalkContext = {
@@ -142,9 +158,8 @@ class DFSWalker {
 
       section = Date.now();
       let newIgnore: Ignore;
-      const cachedIgnore = walkDirCache.dirIgnoreCache.get(
-        cur.walkableEntry.uri,
-      );
+      const dirIgnores = walkDirCache.ignoresFor(defaultAndGlobalIgnores);
+      const cachedIgnore = dirIgnores.get(cur.walkableEntry.uri);
       if (
         cachedIgnore &&
         cachedIgnore.time > Date.now() - IGNORE_FILE_CACHE_TIME
@@ -158,7 +173,7 @@ class DFSWalker {
           this.ide,
           defaultAndGlobalIgnores,
         );
-        walkDirCache.dirIgnoreCache.set(cur.walkableEntry.uri, {
+        dirIgnores.set(cur.walkableEntry.uri, {
           time: Date.now(),
           ignore: ignorePromise,
         });
@@ -296,6 +311,26 @@ export async function walkDirs(
   return results.flat();
 }
 
+let base: { key: string; ignores: Ignore } | undefined;
+/** The built-in patterns and the user's own. The same object for as long as they are the same. */
+export function baseIgnores(): Ignore {
+  const own = getGlobalContinueIgArray();
+  const key = own.join("\n");
+  if (base?.key !== key)
+    base = {
+      key,
+      ignores: ignore().add(defaultIgnoreFileAndDir).add(own),
+    };
+  return base.ignores;
+}
+
+/**
+ * What ignore files say, by their text. An `Ignore` remembers each path it has looked at, and looking
+ * takes most of the time of a walk: with new ones after every change, each path was looked at again.
+ */
+const byText = new WeakMap<Ignore, Map<string, Ignore>>();
+const MOST_TEXTS = 200;
+
 export async function getIgnoreContext(
   currentDir: string,
   currentDirEntries: Entry[],
@@ -337,11 +372,20 @@ export async function getIgnoreContext(
     return defaultAndGlobalIgnores;
   }
 
+  const texts =
+    byText.get(defaultAndGlobalIgnores) ?? new Map<string, Ignore>();
+  byText.set(defaultAndGlobalIgnores, texts);
+  const key = JSON.stringify(ignoreArrays);
+  const known = texts.get(key);
+  if (known) return known;
+  if (texts.size >= MOST_TEXTS) texts.clear();
+
   // Note precedence here!
   const ignoreContext = ignore()
     .add(ignoreArrays[0]) // gitignore
     .add(defaultAndGlobalIgnores) // default file/folder ignores followed by global .continueignore - this is combined for speed
     .add(ignoreArrays[1]); // local .continueignore
 
+  texts.set(key, ignoreContext);
   return ignoreContext;
 }

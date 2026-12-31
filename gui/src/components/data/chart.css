@@ -1,0 +1,38 @@
+/* Colors that can be told apart, also by people who do not see all of them: the order is part of
+   that (checked for both themes). A fixed place is a fixed color; there is no ninth. */
+.data-chart {
+  --c1: #338ced;
+  --c2: #e76624;
+  --c3: #00a888;
+  --c4: #d28e05;
+  --c5: #e24d8b;
+  --c6: #0aac23;
+  --c7: #9887ef;
+  --c8: #eb6263;
+  --c-rest: #7d7d7d;
+}
+body.vscode-light .data-chart,
+body.vscode-high-contrast-light .data-chart {
+  --c1: #257de0;
+  --c2: #f47230;
+  --c3: #00b894;
+  --c4: #f2a600;
+  --c5: #ee7fac;
+  --c6: #008a17;
+  --c7: #6a4ce2;
+  --c8: #ec4647;
+}
+.data-chart text {
+  fill: var(--vscode-descriptionForeground, #9c9c9c);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.data-chart .grid {
+  stroke: var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.25));
+  stroke-width: 1;
+}
+.data-chart .base {
+  stroke: var(--vscode-descriptionForeground, #9c9c9c);
+  stroke-width: 1;
+  opacity: 0.6;
+}

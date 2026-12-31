@@ -1,4 +1,5 @@
 import { ContextItem, ToolCallState } from "core";
+import type { DataView } from "core/datasets/types";
 import { BuiltInToolNames as T } from "core/tools/builtIn";
 import {
   base,
@@ -27,6 +28,7 @@ export type ActivityKind =
   | "explore"
   | "review"
   | "ask"
+  | "data"
   | "other";
 
 export type ActivityStatus =
@@ -172,6 +174,8 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
   const args = (st.parsedArgs ?? {}) as Record<string, any>;
   const sources = sourcesOf(items);
   const text = outputText(items);
+  const view = items?.find((i) => i.view)?.view;
+  if (view) return { summary: ofView(view), sources: [] };
 
   switch (name) {
     case T.ReadFile:
@@ -252,6 +256,38 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
     }
     case T.CreateNewFile:
       return { summary: "Created the file", sources: [] };
+    case T.DbWrite: {
+      const done = text
+        .split("\n")
+        .filter((l) => /: (\d[\d,]* rows|done)$/.test(l));
+      return {
+        summary: short(["Committed", ...done].join(" · "), 120),
+        sources: [],
+      };
+    }
+    case T.DbFindConfig: {
+      const n = text.split("\n").filter((l) => /: [A-Z]{7,}$/.test(l)).length;
+      return {
+        summary: n
+          ? `${plural(n, "configuration")} found`
+          : "No configuration found",
+        sources: [],
+      };
+    }
+    case T.DbInspect:
+    case T.DbProject:
+    case T.DbSchematic:
+    case T.DbUseConfig:
+    case T.SystemInspect:
+    case T.ProjectInspect:
+    case T.ApiInspect:
+    case T.GitInspect:
+    case T.TestInspect:
+    case T.FileInspect:
+    case T.DataInspect:
+    case T.DbQuery:
+    case T.DataExport:
+      return { summary: short(text.split("\n")[0], 110), sources: [] };
     case T.EditExistingFile:
     case T.ReplaceLines:
     case T.InsertLines:
@@ -317,6 +353,115 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
   }
 }
 
+const INSPECT: Record<string, string> = {
+  overview: "Getting to know the database",
+  tables: "Listing tables",
+  table: "Looking at a table",
+  relationships: "Looking at relations",
+  stats: "Counting rows",
+  quality: "Checking the data",
+  slow: "Looking for what is slow",
+  compare: "Comparing tables",
+  schemas: "Listing schemas",
+  databases: "Listing databases",
+  history: "Looking at earlier queries",
+  dependencies: "Looking at what uses a table",
+  views: "Listing views",
+  triggers: "Listing triggers",
+  functions: "Listing functions",
+  sequences: "Listing sequences",
+  constraints: "Looking at constraints",
+  types: "Listing types",
+  compare_schemas: "Comparing schemas",
+};
+/** For tools with several operations: what each of them is called while it runs. */
+const OPERATION: Record<string, Record<string, string>> = {
+  [T.DbProject]: {
+    map: "Mapping tables to models",
+    table: "Explaining a table",
+    schema: "Explaining the database",
+    relations: "Comparing relations",
+    drift: "Comparing database and source",
+    unmapped: "Looking for tables without a model",
+    unused: "Looking for tables that nothing names",
+  },
+  [T.SystemInspect]: {
+    overview: "Measuring this computer",
+    memory: "Measuring memory",
+    cpu: "Measuring the processor",
+    disk: "Measuring disk space",
+    gpu: "Measuring the GPU",
+    processes: "Looking at processes",
+    ports: "Checking ports",
+    runtimes: "Checking versions",
+    dependencies: "Checking installed packages",
+    service: "Checking a service",
+    containers: "Looking at containers",
+  },
+  [T.ProjectInspect]: {
+    feature: "Tracing a feature",
+    routes: "Listing routes",
+    environment: "Looking for environment variables",
+    dependency: "Looking at a package",
+    configuration: "Looking for configuration",
+    untested: "Looking for untested code",
+  },
+  [T.ApiInspect]: {
+    overview: "Reading the API description",
+    endpoints: "Listing endpoints",
+    endpoint: "Looking at an endpoint",
+    compare: "Comparing API and source",
+    compare_versions: "Comparing API versions",
+    callers: "Looking for callers",
+    routes: "Listing routes",
+  },
+  [T.GitInspect]: {
+    changes: "Explaining changes",
+    trace: "Tracing the history",
+    introduced: "Looking for the commit",
+  },
+  [T.TestInspect]: {
+    failure: "Explaining a failure",
+    compare: "Comparing test runs",
+    flaky: "Looking for unreliable tests",
+    runs: "Listing test runs",
+    error: "Tracing an error",
+  },
+  [T.FileInspect]: {
+    structure: "Reading the structure",
+    section: "Reading a section",
+    tables: "Reading tables",
+    references: "Checking links",
+    compare: "Comparing files",
+    related: "Looking for related files",
+    large: "Looking for large files",
+    duplicates: "Looking for copies",
+  },
+};
+
+/** From the numbers of the result itself. */
+function ofView(view: DataView): string {
+  switch (view.kind) {
+    case "table":
+      return view.shown;
+    case "chart":
+      return view.title;
+    case "report":
+      return view.title;
+    case "sources": {
+      if (!Array.isArray(view.sources)) return "";
+      const read = view.sources.filter((s) => s.opened).length;
+      const other = view.sources.length - read;
+      return [
+        read > 0 && `${plural(read, "page")} read`,
+        other > 0 && `${other} ${read > 0 ? "more " : ""}found`,
+      ]
+        .filter(Boolean)
+        .join(", ");
+    }
+  }
+}
+
 export function describeActivity(st: ToolCallState): ToolActivity {
   const name = st.toolCall.function?.name;
   const args = (st.parsedArgs ?? {}) as Record<string, unknown>;
@@ -347,6 +492,95 @@ export function describeActivity(st: ToolCallState): ToolActivity {
   };
 
   switch (name) {
+    case T.DbConnect:
+      return args.connection || args.file
+        ? make(
+            "data",
+            "Connecting to",
+            pick(args, ["connection"]) || base(pick(args, ["file"])),
+          )
+        : make(
+            "data",
+            args.disconnect ? "Disconnecting" : "Looking at connections",
+            pick(args, ["disconnect"]),
+          );
+    case T.DbInspect:
+      return make(
+        "data",
+        INSPECT[String(args.what)] ?? "Inspecting the database",
+        pick(args, ["table", "schema", "search"]),
+      );
+    case T.DbFindConfig:
+      return make("data", "Looking for the database configuration");
+    case T.DbUseConfig:
+      return make("data", "Connecting to", pick(args, ["config"]));
+    case T.DbSchematic:
+      return make(
+        "data",
+        args.from ? "Looking for a way to join" : "Looking at the tables for",
+        args.from
+          ? `${short(args.from, 30)} and ${short(args.to, 30)}`
+          : short(pick(args, ["task"]), 60) || String(args.tables ?? ""),
+      );
+    case T.DbProject:
+      return make(
+        "data",
+        OPERATION[name][String(args.what)] ?? "Comparing database and source",
+        pick(args, ["table", "schema"]),
+      );
+    case T.SystemInspect:
+    case T.ProjectInspect:
+    case T.ApiInspect:
+    case T.GitInspect:
+    case T.TestInspect:
+    case T.FileInspect:
+      return make(
+        name === T.GitInspect ? "review" : "explore",
+        OPERATION[name][String(args.what)] ?? "Looking into it",
+        short(
+          pick(args, ["name", "endpoint", "symbol", "path", "search"]) ||
+            (Array.isArray(args.ports) ? args.ports.join(", ") : ""),
+          60,
+        ),
+      );
+    case T.ApiRequest:
+      return make(
+        "web",
+        `Sending ${short(args.method, 8) || "GET"}`,
+        short(pick(args, ["url"]), 60),
+      );
+    case T.DbQuery:
+      return make(
+        "data",
+        args.explain ? "Looking at the query plan" : "Querying",
+        short(pick(args, ["sql"]), 60),
+      );
+    case T.DbWrite:
+      return make("edit", "Changing the database", pick(args, ["connection"]));
+    case T.DataInspect:
+      return make("data", "Looking at data", base(pick(args, ["source"])));
+    case T.DataQuery:
+      return make("data", "Querying data", short(pick(args, ["sql"]), 60));
+    case T.DataAnalyze:
+      return make(
+        "data",
+        `Analyzing (${short(args.operation, 20) || "data"})`,
+        base(pick(args, ["source"])),
+      );
+    case T.DataChart:
+      return make(
+        "data",
+        `Drawing ${args.type === "area" ? "an" : "a"} ${short(args.type, 12)} chart`,
+        base(pick(args, ["source"])),
+      );
+    case T.DataTable:
+      return make("data", "Making a table", short(pick(args, ["title"]), 60));
+    case T.DataReport:
+      return make("data", "Writing the report");
+    case T.DataExport:
+      return make("create", "Writing", file);
+    case T.Research:
+      return make("web", "Researching", short(pick(args, ["question"]), 60));
     case T.ReadFile:
     case T.ReadFileRange:
     case T.ReadCurrentlyOpenFile:
@@ -481,6 +715,7 @@ const KIND_NOUN: Record<ActivityKind, [string, string]> = {
   explore: ["exploration", "explorations"],
   review: ["review", "reviews"],
   ask: ["question", "questions"],
+  data: ["data step", "data steps"],
   other: ["other call", "other calls"],
 };
 

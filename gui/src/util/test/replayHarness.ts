@@ -1,11 +1,14 @@
 import { ContinueError, ContinueErrorReason } from "core/util/errors";
 import { cancelVerification } from "core/tools/implementations/verification";
+import { DatabaseManager } from "core/database/manager";
+import { DatasetStore } from "core/datasets/store";
 import { testResultOf } from "core/tools/verification/testResult";
 import { startingPoints } from "core/tools/projectIndex/startingPoints";
 import type { ServerSupport } from "core/llm/serverSupport";
 import { getTaskJournal } from "core/edit/journal";
 import { inspectChanges } from "core/edit/journal/inspect";
 import { checkResults, keepResults, loadResult } from "core/util/evidenceStore";
+import { cancelCall } from "core/tools/running";
 import {
   ChatHistoryItem,
   ChatMessage,
@@ -164,7 +167,7 @@ export function createReplay(tmp: string) {
         .readdirSync(dir, { withFileTypes: true })
         .sort((a, b) => (a.name < b.name ? -1 : 1));
       for (const e of entries) {
-        if (e.name.startsWith(".")) continue;
+        if (e.name.startsWith(".") || e.isSymbolicLink()) continue;
         const p = path.join(dir, e.name);
         if (e.isDirectory()) {
           walk(p);
@@ -199,7 +202,7 @@ export function createReplay(tmp: string) {
   const files = (dir: string): string[] =>
     fs
       .readdirSync(dir, { withFileTypes: true })
-      .filter((e) => !e.name.startsWith("."))
+      .filter((e) => !e.name.startsWith(".") && !e.isSymbolicLink())
       .flatMap((e) =>
         e.isDirectory()
           ? files(path.join(dir, e.name))
@@ -226,6 +229,7 @@ export function createReplay(tmp: string) {
 
   const fsPath = (uri: string) =>
     uri.startsWith("file:") ? fileURLToPath(uri) : uri;
+  const secrets = new Map<string, string>();
   const ide: any = {
     getWorkspaceDirs: async () => [pathToFileURL(repo).toString()],
     fileExists: async (u: string) => fs.existsSync(fsPath(u)),
@@ -237,6 +241,7 @@ export function createReplay(tmp: string) {
     },
     saveFile: async () => {},
     openFile: async () => {},
+    getOpenFiles: async () => [],
     getCurrentFile: async () =>
       world.openFile
         ? { path: pathToFileURL(world.openFile).toString(), isUntitled: false }
@@ -251,10 +256,20 @@ export function createReplay(tmp: string) {
         ]),
       ),
     getProblems: async () => [],
+    // as the editor keeps them: apart from everything that is written or sent
+    readSecrets: async (keys: string[]) =>
+      Object.fromEntries(
+        keys.flatMap((k) => (secrets.has(k) ? [[k, secrets.get(k)]] : [])),
+      ),
+    writeSecrets: async (values: Record<string, string>) =>
+      Object.entries(values).forEach(([k, v]) => secrets.set(k, v)),
     listDir: async (u: string) =>
       fs
         .readdirSync(fsPath(u), { withFileTypes: true })
-        .map((e) => [e.name, e.isDirectory() ? 2 : 1]),
+        .map((e) => [
+          e.name,
+          e.isSymbolicLink() ? 64 : e.isDirectory() ? 2 : 1,
+        ]),
     getFileResults: async (pattern: string, max = Infinity) =>
       files(repo)
         .map((p) => path.relative(repo, p))
@@ -308,6 +323,8 @@ export function createReplay(tmp: string) {
     openFile: undefined as string | undefined,
     /** Tools of the user, next to the built-in ones. */
     customTools: [] as Tool[],
+    /** For the tools that look at the web; without it nothing leaves the machine. */
+    fetch: undefined as ((url: any, init?: any) => Promise<any>) | undefined,
     /** Tools that are not simply allowed. */
     policies: {} as Record<string, "allowedWithPermission" | "disabled">,
     /** Accepted edits stay in the editor, as with a file that could not be saved. */
@@ -427,6 +444,10 @@ export function createReplay(tmp: string) {
           tool,
           ledgerId,
           toolPolicies: policies,
+          fetch: (u: any, init: any) => {
+            if (!world.fetch) throw new Error("no network in tests");
+            return world.fetch(u, init);
+          },
           toolCallId: toolCall.id,
           onPartialOutput: (p: any) =>
             store.dispatch(updateToolCallOutput(p) as any),
@@ -513,6 +534,9 @@ export function createReplay(tmp: string) {
     m.post = ((type: any, data: any) => {
       if (type === "tools/cancel") {
         cancelVerification(data.toolCallId);
+        cancelCall(data.toolCallId);
+        DatabaseManager.getInstance().cancel(data.toolCallId);
+        DatasetStore.getInstance().cancel(data.toolCallId);
         dropPlan(data.toolCallId);
       }
       return post(type, data);
@@ -631,12 +655,14 @@ export function createReplay(tmp: string) {
   }
 
   function reset() {
+    secrets.clear();
     world.executed = [];
     world.timeline = [];
     world.delay = undefined;
     world.pieces = undefined;
     world.callId = undefined;
     world.fail = undefined;
+    world.fetch = undefined;
     world.acceptEdits = true;
     world.thinking = undefined;
     world.customTools = [];

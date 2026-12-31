@@ -1,5 +1,8 @@
+import { forAll } from "../running";
 import type { IDE } from "../..";
 import { walkDirs } from "../../indexing/walkDir";
+import { coreStats } from "../../util/coreStats";
+import { isWatched, workspaceCounter } from "../../util/workspaceVersion";
 import { factsFrom, FileFacts } from "./facts";
 import { readGraph, writeGraph } from "./graphStore";
 import {
@@ -56,7 +59,13 @@ export interface ProjectIndex {
 }
 
 export const MAX_SOURCE_FILES = 20_000;
+/**
+ * How long an index is taken as it is. Only while nothing is known to have changed: a file that the
+ * agent, Git or a generator has just written is looked at right away. Where the editor watches the
+ * folder, "nothing is known" means that nothing has.
+ */
 const FRESH_MS = 5000;
+const FRESH_WATCHED_MS = 60_000;
 const GENERATED =
   /(^|\/)(dist|build|out|target|vendor|coverage|\.next|\.nuxt|__pycache__|generated|\.venv|venv)\/|\.min\.(js|css)$|\.d\.ts$|\.pb\.go$|_pb2\.py$|\.generated\./;
 
@@ -92,6 +101,8 @@ interface CacheState {
   fingerprint: string;
   statFingerprint: string;
   index: ProjectIndex;
+  /** Of the workspace, when the update began. */
+  version: number;
 }
 
 const caches = new Map<string, CacheState>();
@@ -138,11 +149,11 @@ export async function getProjectIndex(
   if (!rootUri) throw new Error("No workspace folder is open.");
   const under = updating.get(rootUri);
   if (under && !opts.force) return under;
-  const update = updateIndex(ide, rootUri, !!opts.force).finally(() =>
-    updating.delete(rootUri),
+  const job = forAll(() => updateIndex(ide, rootUri, !!opts.force)).finally(
+    () => updating.delete(rootUri),
   );
-  updating.set(rootUri, update);
-  return update;
+  updating.set(rootUri, job);
+  return job;
 }
 
 const MAX_ROOTS = 8;
@@ -180,11 +191,34 @@ async function updateIndex(
   force: boolean,
 ): Promise<ProjectIndex> {
   const cached = caches.get(rootUri);
-  if (cached && !force && Date.now() - cached.index.builtAt < FRESH_MS) {
+  const version = workspaceCounter();
+  if (
+    cached &&
+    !force &&
+    cached.version === version &&
+    Date.now() - cached.index.builtAt <
+      (isWatched() ? FRESH_WATCHED_MS : FRESH_MS)
+  ) {
+    coreStats.cache("project index", true);
     return cached.index;
   }
+  coreStats.cache("project index", false);
   const began = Date.now();
+  try {
+    return await update(ide, rootUri, cached, version, force);
+  } finally {
+    coreStats.took("update of the index", Date.now() - began);
+  }
+}
 
+async function update(
+  ide: IDE,
+  rootUri: string,
+  cached: CacheState | undefined,
+  version: number,
+  force: boolean,
+): Promise<ProjectIndex> {
+  const began = Date.now();
   const walked = await walkDirs(
     ide,
     { returnRelativeUrisPaths: true, include: "files" },
@@ -240,6 +274,7 @@ async function updateIndex(
     !force
   ) {
     cached.index.builtAt = Date.now();
+    cached.version = version;
     return cached.index;
   }
 
@@ -260,7 +295,8 @@ async function updateIndex(
       perFile.set(rel, {
         mtime: stats.get(rel) ?? 0,
         imports: [],
-        facts: NO_FACTS,
+        // an object of its own: what is taken from a file is kept by it (derived.ts)
+        facts: { ...NO_FACTS },
       });
     }
   });
@@ -307,7 +343,10 @@ async function updateIndex(
   /** What was imported from an `index` file, to follow it further. */
   const passed: { from: string; to: string; line: number; names: string[] }[] =
     [];
-  for (const [from, entry] of perFile) {
+  // in the order of the files, not in that in which they happened to be read
+  for (const from of sourceFiles) {
+    const entry = perFile.get(from);
+    if (!entry) continue;
     const seen = new Set<string>();
     for (const imp of entry.imports) {
       const to = resolveImport(imp.spec, from, fileSet, {
@@ -343,7 +382,12 @@ async function updateIndex(
     resolveImport(spec, from, fileSet, { byBase, byDir, tsConfigs }),
   );
 
-  const facts = new Map([...perFile].map(([f, e]) => [f, e.facts]));
+  const facts = new Map(
+    sourceFiles.flatMap((f) => {
+      const e = perFile.get(f);
+      return e ? [[f, e.facts] as const] : [];
+    }),
+  );
   const index: ProjectIndex = {
     rootUri,
     files,
@@ -371,7 +415,13 @@ async function updateIndex(
     truncated,
     builtAt: Date.now(),
   };
-  caches.set(rootUri, { perFile, fingerprint, statFingerprint, index });
+  caches.set(rootUri, {
+    perFile,
+    fingerprint,
+    statFingerprint,
+    index,
+    version,
+  });
   return index;
 }
 

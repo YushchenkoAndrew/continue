@@ -1,3 +1,4 @@
+import { keepRun, stampOf } from "../verification/runs";
 import { stripAnsi } from "../../util/ansi";
 import { spawn } from "node:child_process";
 import { readdir, readFile } from "node:fs/promises";
@@ -13,6 +14,7 @@ import { BuiltInToolNames as T } from "../builtIn";
 import { countOf, hashWord, wordsIn } from "../projectIndex/facts";
 import { getProjectIndex, indexOf } from "../projectIndex/projectIndex";
 import { noteFacts } from "../callFacts";
+import { hasTestName, isTestPath, testSubject } from "../../util/testFile";
 import { OutputBuffer } from "../verification/outputBuffer";
 import { endsWithExtension, killTree } from "../verification/processTree";
 import {
@@ -211,6 +213,15 @@ function run(
       clearTimeout(leftOpen);
       over();
       if (o.toolCallId) running.delete(o.toolCallId);
+      const missing =
+        /npx canceled due to missing packages[^[]*\["([^"]+)"/.exec(
+          stderr.text(),
+        )?.[1];
+      if (missing) {
+        const said = `\n${missing.replace(/(?<=.)@.*$/, "")} is not installed in this project, so nothing was run. Nothing was downloaded either: ask the user to install the dependencies.\n`;
+        output.add(said);
+        stderr.add(said);
+      }
       resolve({
         code,
         signal,
@@ -311,6 +322,12 @@ async function executeTests(
     startError: res.startError,
     logId,
   });
+  keepRun(
+    result,
+    await getProjectIndex(extras.ide)
+      .then((index) => stampOf(extras.ide, index, result))
+      .catch(() => ""),
+  );
   let text = forModel(result);
   // a runner whose output is not taken apart: the lines that look like a problem, as before
   if (result.parser.completeness === "none" && !res.startError) {
@@ -497,9 +514,6 @@ export const runChecksImpl: ToolImpl = async (args, extras) => {
   return execute(plan, plan.cwd, max, extras);
 };
 
-const TEST_FILE =
-  /(\.|_)(test|spec)\.[a-z]+$|(^|\/)test_[^/]+\.py$|_test\.go$|(^|\/)(tests?|__tests__|spec)\//i;
-
 function testTitles(content: string): string[] {
   const out: string[] = [];
   const lines = content.split(/\r?\n/);
@@ -512,6 +526,10 @@ function testTitles(content: string): string[] {
   }
   return out;
 }
+
+const MOST_TESTS = 12;
+const SUPPORT =
+  /(?:^|[/._-])(?:seeds?|fixtures?|factor(?:y|ies)|mocks?|stubs?|builders?|helpers?|__init__|conftest|setup|utils?)(?=[/._-])/i;
 
 export const findTestsImpl: ToolImpl = async (args, extras) => {
   const files = sanitizeRelativePaths(args?.files);
@@ -530,39 +548,53 @@ export const findTestsImpl: ToolImpl = async (args, extras) => {
   if (files.length === 0 && symbols.length === 0)
     throw new Error("Pass `files` and/or `symbols`.");
 
-  const tests = index.files.filter((f) => TEST_FILE.test(f));
-  const found = new Map<string, string[]>();
-  const add = (t: string, why: string) =>
-    (found.get(t) ?? found.set(t, []).get(t)!).push(why);
+  // fixtures and helpers stand between the tests and are none
+  const tests = index.files.filter(
+    (f) => hasTestName(f) || (isTestPath(f) && !SUPPORT.test(f)),
+  );
+  const found = new Map<string, { why: string[]; weight: number }>();
+  const add = (t: string, why: string, weight: number) => {
+    const e = found.get(t) ?? found.set(t, { why: [], weight: 0 }).get(t)!;
+    if (!e.why.includes(why)) {
+      e.why.push(why);
+      e.weight += weight;
+    }
+  };
+  const folderOf = (p: string) => p.slice(0, p.lastIndexOf("/") + 1);
 
   for (const f of files) {
     const base = (f.split("/").pop() ?? f).replace(/\.[^.]+$/, "");
+    // orders.service.ts: orders.e2e-spec.ts is about it too, a little less surely
+    const wide = base.split(".")[0];
     for (const t of tests) {
-      if (
-        (t.split("/").pop() ?? "")
-          .replace(/(\.|_)(test|spec)|^test_/g, "")
-          .replace(/\.[^.]+$/, "") === base
-      )
-        add(t, `name matches ${f}`);
+      const subject = testSubject(t);
+      if (subject !== base && (subject !== wide || wide.length < 4)) continue;
+      const near =
+        folderOf(t).startsWith(folderOf(f)) ||
+        folderOf(f).startsWith(
+          folderOf(t).replace(/(?:__tests__|tests?)\/$/, ""),
+        );
+      add(t, `name matches ${f}`, (subject === base ? 4 : 2) + (near ? 4 : 0));
     }
     const users = [
       ...(index.importedBy.get(f) ?? []),
       ...(index.behindBy.get(f) ?? []),
     ];
     for (const e of users) {
-      if (TEST_FILE.test(e.from))
-        add(e.from, `imports ${f} (line ${e.line}, verified)`);
+      if (isTestPath(e.from))
+        add(e.from, `imports ${f} (line ${e.line}, verified)`, 6);
     }
     // an e2e test imports the module, which has the controller, which has the service
-    for (const u of users.filter((e) => !TEST_FILE.test(e.from)).slice(0, 12))
+    for (const u of users.filter((e) => !isTestPath(e.from)).slice(0, 12))
       for (const e of [
         ...(index.importedBy.get(u.from) ?? []),
         ...(index.behindBy.get(u.from) ?? []),
       ])
-        if (TEST_FILE.test(e.from) && !found.has(e.from))
+        if (isTestPath(e.from) && !found.has(e.from))
           add(
             e.from,
             `imports ${u.from}, which imports ${f} (verified; whether it runs this code is not known)`,
+            1,
           );
   }
   if (symbols.length) {
@@ -585,7 +617,7 @@ export const findTestsImpl: ToolImpl = async (args, extras) => {
           `${index.rootUri.replace(/\/$/, "")}/${t.split("/").map(encodeURIComponent).join("/")}`,
         );
         const m = content.match(re);
-        if (m) add(t, `mentions ${m[1]}`);
+        if (m) add(t, `mentions ${m[1]}`, 3);
       } catch {
         /* skip */
       }
@@ -601,7 +633,11 @@ export const findTestsImpl: ToolImpl = async (args, extras) => {
     ];
 
   const rows: string[] = [];
-  for (const [t, why] of [...found.entries()].slice(0, 12)) {
+  // what is about these files before what only reaches them over others
+  const best = [...found].sort(
+    ([a, x], [b, y]) => y.weight - x.weight || (a < b ? -1 : 1),
+  );
+  for (const [t, { why }] of best.slice(0, MOST_TESTS)) {
     let titles = "";
     try {
       const content = await extras.ide.readFile(
@@ -612,13 +648,13 @@ export const findTestsImpl: ToolImpl = async (args, extras) => {
     } catch {
       /* skip */
     }
-    rows.push(`${t}  — ${[...new Set(why)].join("; ")}${titles}`);
+    rows.push(`${t}  — ${why.join("; ")}${titles}`);
   }
   return [
     {
       name: "Tests",
       description: "find_tests",
-      content: `${rows.join("\n")}\n(Not run. Run only if the user asks.)`,
+      content: `${rows.join("\n")}${best.length > MOST_TESTS ? `\n${best.length - MOST_TESTS} more are not shown; these fit best.` : ""}\n(Not run. Run only if the user asks.)`,
     },
   ];
 };

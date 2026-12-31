@@ -1,7 +1,7 @@
 import type { IDE, Tool, ToolCall, ToolExtras } from "../..";
 import { patchPaths } from "../../edit/applyPatch/parse";
 import { resolveEditPath } from "../../edit/resolveEditPath";
-import { ContinueError } from "../../util/errors";
+import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import type { CallFacts } from "../../util/toolHealth";
 import { placeInWorkspace } from "../../util/workspacePath";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "../builtIn";
@@ -11,6 +11,7 @@ import { refuseUnreadableText } from "../implementations/readText";
 import { refuseCapabilityFiles, refuseEditOutside } from "../policies/realPath";
 import { parseToolCallArgs } from "../parseArgs";
 import { checkArgs } from "../toolArgs";
+import { toolError } from "../toolError";
 import type { ExecutionPlan } from "./plan";
 import { Approval, claimPlan, needsPlan, planCall } from "./registry";
 
@@ -20,6 +21,21 @@ import { Approval, claimPlan, needsPlan, planCall } from "./registry";
  */
 
 export async function checkCall(
+  ...call: Parameters<typeof check>
+): Promise<Record<string, unknown> | undefined> {
+  try {
+    return await check(...call);
+  } catch (e) {
+    // the same words and the same kind of error as from the call itself
+    const { errorMessage, errorReason } = toolError(e, call[0]);
+    throw new ContinueError(
+      errorReason ?? ContinueErrorReason.Unspecified,
+      errorMessage,
+    );
+  }
+}
+
+async function check(
   tool: Tool,
   args: Record<string, unknown>,
   ide: IDE,
@@ -81,11 +97,7 @@ async function runChecked(
     if ("ask" in claim) return { contextItems: [], ask: claim.ask };
     plan = claim.run;
   } catch (e) {
-    return {
-      contextItems: [],
-      errorMessage: e instanceof Error ? e.message : String(e),
-      errorReason: e instanceof ContinueError ? e.reason : undefined,
-    };
+    return { contextItems: [], ...toolError(e, tool) };
   }
   return callTool(tool, toolCall, { ...extras, plan });
 }

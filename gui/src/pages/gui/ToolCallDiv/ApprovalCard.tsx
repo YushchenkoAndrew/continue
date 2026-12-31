@@ -1,7 +1,10 @@
 import {
   ArrowDownTrayIcon,
   ArrowsRightLeftIcon,
+  CircleStackIcon,
   DocumentPlusIcon,
+  GlobeAltIcon,
+  LinkIcon,
   PencilSquareIcon,
   PlayIcon,
   PuzzlePieceIcon,
@@ -23,6 +26,8 @@ import {
   useState,
 } from "react";
 import { CapabilityDetails } from "../../../components/CapabilityDetails";
+import { AccessBadge } from "../../../components/data/DataPanel";
+import { FoundConnection } from "../../../components/data/FoundConnection";
 import { useMainEditor } from "../../../components/mainInput/TipTapEditor";
 import { Button } from "../../../components/ui";
 import { IdeMessengerContext } from "../../../context/IdeMessenger";
@@ -306,6 +311,14 @@ function aboutPlan(plan: ExecutionPlan): string | undefined {
       return plan.shown.git.actions.join(", ");
     case "create":
       return plan.shown.lines ? plural(plan.shown.lines, "line") : "empty";
+    case "connection":
+      return plan.shown.connection.environment === "Unknown"
+        ? undefined
+        : `${plan.shown.connection.environment} (inferred)`;
+    case "database":
+      return plan.shown.database.statements.length > 1
+        ? plural(plan.shown.database.statements.length, "statement")
+        : undefined;
     default:
       return undefined;
   }
@@ -346,8 +359,124 @@ function CommandMore({ plan }: { plan: CommandPlan }) {
 const Notes = ({ notes }: { notes: readonly string[] }) =>
   notes.map((n) => <Note key={n}>{n}</Note>);
 
+/** Where, and each statement as it will run: the text, its values, how many rows. */
+function DatabaseChange({
+  plan,
+}: {
+  plan: Extract<ExecutionPlan, { kind: "database" }>;
+}) {
+  const { connection, server, address, statements } = plan.shown.database;
+  return (
+    <div className="flex min-w-0 flex-col gap-2">
+      <Facts>
+        <Row name="Database">
+          <span className="font-medium">{connection}</span>
+          <span className="text-description"> · {server}</span>
+        </Row>
+        <Row name="At">
+          <Code>{address}</Code>
+        </Row>
+      </Facts>
+      {statements.map((s, i) => (
+        <div key={i} className="flex min-w-0 flex-col gap-1">
+          <div>
+            {statements.length > 1 && (
+              <span className="text-description">{i + 1}. </span>
+            )}
+            <span className="font-medium">{s.what}</span>
+            {s.rows && (
+              <span className="text-description">
+                {" · "}
+                {s.rows.exact ? "" : "about "}
+                {plural(s.rows.n, "row")}
+                {s.rows.exact ? "" : " (estimate)"}
+              </span>
+            )}
+          </div>
+          <TextBlock label="SQL" text={s.sql} testId="approval-sql" />
+          {s.values.length > 0 && (
+            <Facts>
+              <Row name="Values">
+                {s.values.map((v, k) => (
+                  <div key={k}>
+                    <span className="text-description">{k + 1}: </span>
+                    <Code>{v}</Code>
+                  </div>
+                ))}
+              </Row>
+            </Facts>
+          )}
+          <Notes notes={s.warnings} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ConnectionDetails({
+  plan,
+}: {
+  plan: Extract<ExecutionPlan, { kind: "connection" }>;
+}) {
+  const { connection: c } = plan.shown;
+  return (
+    <div
+      className="flex min-w-0 flex-col gap-1.5"
+      data-testid="approval-connection"
+    >
+      <div className="flex min-w-0 flex-wrap items-baseline gap-2">
+        <span className="font-medium [overflow-wrap:anywhere]">{c.as}</span>
+        <AccessBadge write={false} />
+      </div>
+      <FoundConnection c={c} />
+      <Notes notes={[...c.warnings, ...c.notes]} />
+    </div>
+  );
+}
+
+function RequestDetails({
+  plan,
+}: {
+  plan: Extract<ExecutionPlan, { kind: "request" }>;
+}) {
+  const { method, url, headers, body, local } = plan.shown.request;
+  return (
+    <div
+      className="flex min-w-0 flex-col gap-1.5"
+      data-testid="approval-request"
+    >
+      <TextBlock
+        label="Request"
+        text={`${method} ${url}`}
+        testId="approval-url"
+      />
+      <Facts>
+        <Row name="Goes to">
+          {local ? "This computer" : "A server on the network"}
+        </Row>
+        {headers.length > 0 && (
+          <Row name="Headers">
+            {headers.map((h) => (
+              <div key={h.name}>
+                <span className="text-description">{h.name}: </span>
+                <Code>{h.value}</Code>
+              </div>
+            ))}
+          </Row>
+        )}
+      </Facts>
+      {body !== undefined && (
+        <TextBlock label="Body" text={body} testId="approval-body" />
+      )}
+    </div>
+  );
+}
+
 /** What was run, below a call that is over. */
 export function PlanDetails({ plan }: { plan: ExecutionPlan }) {
+  if (plan.kind === "database") return <DatabaseChange plan={plan} />;
+  if (plan.kind === "connection") return <ConnectionDetails plan={plan} />;
+  if (plan.kind === "request") return <RequestDetails plan={plan} />;
   if (!isCommand(plan)) return null;
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
@@ -369,6 +498,10 @@ const PLAN_ICON: Record<ExecutionPlan["kind"], Icon> = {
   create: DocumentPlusIcon,
   capability: PuzzlePieceIcon,
   workflow: QueueListIcon,
+  database: CircleStackIcon,
+  connection: LinkIcon,
+  request: GlobeAltIcon,
+  export: DocumentPlusIcon,
 };
 
 /**
@@ -464,6 +597,17 @@ function PlanCard({
         </>
       )}
       {facts && <CapabilityDetails facts={facts} />}
+      {plan.kind === "database" && <DatabaseChange plan={plan} />}
+      {plan.kind === "connection" && <ConnectionDetails plan={plan} />}
+      {plan.kind === "request" && <RequestDetails plan={plan} />}
+      {plan.kind === "export" && (
+        <Facts>
+          <Row name="File">
+            <Code>{plan.shown.path}</Code>
+          </Row>
+          <Row name="Content">{plan.shown.what}</Row>
+        </Facts>
+      )}
       {plan.kind === "create" && (
         <ChangeExcerpt
           changes={[

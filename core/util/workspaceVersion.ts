@@ -4,6 +4,7 @@ import * as path from "node:path";
 import type { IDE } from "..";
 import { GitRepo, listRepos } from "../git/gitCore";
 import { gitDirs, headOf } from "../git/head";
+import { walkDirCache } from "../indexing/walkDir";
 import { BuiltInToolNames as T } from "../tools/builtIn";
 import { EvidenceVersion, RepoVersion } from "./evidence";
 import { findInWorkspace } from "./workspacePath";
@@ -18,6 +19,7 @@ import { findInWorkspace } from "./workspacePath";
 
 let counter = 1;
 let watched = false;
+let reported = false;
 
 /**
  * Changes that say nothing about source: git's own files (versioned below), output, our notes. The
@@ -41,6 +43,8 @@ export function workspaceChanged(uris?: string[], structure = true): void {
   const real = uris?.filter((u) => !IGNORED.test(u));
   if (uris && uris.length > 0 && real?.length === 0) return;
   counter++;
+  // or files of another branch, or of a generator, would be looked for in the old listing
+  if (structure) walkDirCache.invalidate();
   recent.push({
     version: counter,
     uris: real?.length && !real.includes("*") ? real : undefined,
@@ -48,6 +52,16 @@ export function workspaceChanged(uris?: string[], structure = true): void {
   });
   if (recent.length > MAX_RECENT) recent.shift();
 }
+
+/** Where the workspace is now. The same number later on: nothing has changed that anybody has seen. */
+export const workspaceCounter = () => counter;
+/**
+ * Whether changes from outside of the editor are seen too. Only once one was: where the system has no
+ * watchers left, the editor says nothing about it, and silence would be taken for "nothing changed".
+ */
+export const isWatched = () => watched && reported;
+/** The watcher of the editor has told about a change. */
+export const watcherReported = () => void (reported = true);
 
 /** What changed after `version`, or undefined when that is not known. */
 export function changedSince(
@@ -90,6 +104,7 @@ export async function toolChangedWorkspace(
 /** The editor watches the workspace, so changes made outside it are reported too. */
 export function setWorkspaceWatched(value: boolean): void {
   watched = value;
+  if (!value) reported = false;
 }
 
 function stamp(file: string): string {

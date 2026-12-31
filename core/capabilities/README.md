@@ -170,3 +170,28 @@ Changes behind your back: the code of a tool in the workspace, or of one install
 ## For developers
 
 `types.ts` shapes · `skill.ts`, `toolPackage.ts`, `workflow.ts` read and check each kind · `fakeHost.ts` the made-up surroundings · `store.ts` record, versions, drafts, pins · `manager.ts` everything that changes something, in one place · `workflowRun.ts` what comes next in a run, without side effects · `procedure.ts` a finished task as an outline · `guide.ts` what the agent is told, with tested examples. The chat side of workflows is `gui/src/util/workflowSteps.ts`.
+
+## The catalog
+
+`find_capabilities` looks into one catalog: what the built-in tools can do, and your skills, custom tools and workflows.
+
+An entry is an operation, not a tool. Seventy-one tools carry about 130 of them, because each tool in a request costs tokens and an entry of the catalog costs nothing until it is found.
+
+```
+Agent:  find_capabilities   query="which commit changed this function"
+        → git_trace_change  use git_inspect with what="trace", path, symbol · reads only
+Agent:  git_inspect         what=trace path=src/orders.ts symbol=total
+```
+
+| Asked for                  | Answer                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------- |
+| `query="find a free port"` | The entries that fit best, with tool and arguments                           |
+| `category="api"`           | All of one subject                                                           |
+| `name="trace_feature"`     | One entry in full: when to use it, when not, limits, permissions, an example |
+| nothing                    | The subjects                                                                 |
+
+The tools that an answer names with certainty are in the next request; guesses are marked and add nothing. The list of tools only grows during a chat and keeps its order, so the prompt cache of the server breaks once for each addition and not in between.
+
+**To add an operation** to a built-in tool: a value of its `what`, and a line in `OPERATIONS` of `catalog.ts`. For a new tool also a line in `ABOUT` (what it does to the world, whether it asks, its limits). `catalog.vitest.ts` fails if an entry names a tool, an argument or a value that does not exist, if a tool has no entry, or if an entry says something else about permission than the tool does.
+
+**The catalog describes, it does not permit.** Whether a call runs, asks or is refused is decided when it runs, by the policy of the tool and, for changes, by a plan that you approved (`core/tools/approval`). A skill or tool that calls itself harmless gets nothing from that.

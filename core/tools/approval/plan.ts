@@ -1,5 +1,6 @@
 import type { ApprovedChange } from "../../capabilities/manager";
 import type { CapabilityFacts } from "../../capabilities/types";
+import type { FoundConfig } from "../../database/config/types";
 import type { TestRunner } from "../verification/testResult";
 
 /**
@@ -24,6 +25,10 @@ export type ExecutionPlan = Base &
     | CapabilityPlan
     | WorkflowPlan
     | WorkflowResumePlan
+    | DatabasePlan
+    | ConnectionPlan
+    | RequestPlan
+    | ExportPlan
   );
 
 interface Base {
@@ -116,6 +121,104 @@ interface LogPlan {
   readonly kind: "log";
   readonly run: { readonly by: "none" };
   readonly shown: ShownFacts;
+}
+
+/** Statements for a database, all in one transaction (tools/implementations/database.ts). */
+interface DatabasePlan {
+  readonly kind: "database";
+  readonly run: {
+    readonly by: "database";
+    /** Id of the profile, and what the server says it is: both have to be the same when it runs. */
+    readonly connection: string;
+    readonly server: string;
+    readonly address: string;
+    readonly steps: readonly {
+      readonly sql: string;
+      readonly values: readonly unknown[];
+      /** More rows than were shown are not changed: then all is taken back. */
+      readonly most?: number;
+    }[];
+  };
+  readonly shown: ShownFacts & { readonly database: DatabaseFacts };
+}
+export interface DatabaseFacts {
+  readonly connection: string;
+  /** PostgreSQL 16, database shop, user app */
+  readonly server: string;
+  /** db.example.com:5432, or the file */
+  readonly address: string;
+  readonly statements: readonly {
+    readonly sql: string;
+    readonly values: readonly string[];
+    /** Update public.orders */
+    readonly what: string;
+    readonly rows?: { readonly n: number; readonly exact: boolean };
+    readonly warnings: readonly string[];
+  }[];
+}
+/** Connects to a database with what a configuration of the project says (core/database/config). */
+interface ConnectionPlan {
+  readonly kind: "connection";
+  readonly run: {
+    readonly by: "connection";
+    readonly config: string;
+    /** Stands for all its values, the password too, without saying anything about them. */
+    readonly token: string;
+    readonly name: string;
+    /** Id of the connection that gets the new values. */
+    readonly replaces?: string;
+  };
+  readonly shown: ShownFacts & {
+    readonly connection: Readonly<FoundConfig> & {
+      /** What the connection is called. */
+      readonly as: string;
+      readonly update?: true;
+      readonly warnings: readonly string[];
+    };
+  };
+}
+/** One HTTP request (tools/implementations/apiTools.ts). */
+interface RequestPlan {
+  readonly kind: "request";
+  readonly run: {
+    readonly by: "request";
+    readonly method: string;
+    readonly url: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body?: string;
+  };
+  readonly shown: ShownFacts & {
+    readonly request: {
+      readonly method: string;
+      readonly url: string;
+      readonly headers: readonly {
+        readonly name: string;
+        readonly value: string;
+      }[];
+      readonly body?: string;
+      /** To this computer. */
+      readonly local: boolean;
+    };
+  };
+}
+/** Writes a dataset or a report to a file. */
+interface ExportPlan {
+  readonly kind: "export";
+  readonly run: {
+    readonly by: "export";
+    readonly file: string;
+    readonly source: string;
+    readonly format: string;
+    /** Of the dataset: it can be filled again under the same name. */
+    readonly version: number;
+    /** A file is replaced: as it was when the user was asked. */
+    readonly replaces?: string;
+  };
+  readonly shown: ShownFacts & {
+    readonly path: string;
+    readonly what: string;
+    readonly replaces?: true;
+  };
 }
 
 /** Started directly, without a shell in between. */
@@ -280,7 +383,7 @@ export function maskSecrets(text: string): { text: string; masked: number } {
     // --password=x, --token x, -p for a password is not known to be one
     .replace(
       new RegExp(
-        `(--?[\\w-]*(?:password|passwd|secret|token|api-?key|credentials?)(?:=|\\s+))${VALUE}`,
+        `((?<![\\w-])--?[\\w-]*(?:password|passwd|secret|token|api-?key|credentials?)(?:=|\\s+))${VALUE}`,
         "gi",
       ),
       (all, head: string, value: string) =>
@@ -290,7 +393,7 @@ export function maskSecrets(text: string): { text: string; masked: number } {
     )
     // user:password@host
     .replace(
-      /([a-z][a-z0-9+.-]*:\/\/[^\s:/@"']*:)([^\s@"']+)(?=@)/gi,
+      /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s:/@"']*:)([^\s@"']+)(?=@)/gi,
       (all, head: string, value: string) => (value === MASK ? all : hide(head)),
     )
     .replace(

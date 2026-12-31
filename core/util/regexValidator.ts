@@ -112,6 +112,8 @@ export function escapeLiteralForRegex(literal: string): string {
  * @returns true if it appears to be a literal search
  */
 export function looksLikeLiteralSearch(query: string): boolean {
+  // what it is shows at its beginning
+  query = query.slice(0, 2000);
   // If it contains regex metacharacters but they're not escaped,
   // and it doesn't look like an intentional regex pattern
   const hasUnescapedMetachars = /[.*+?^${}()|[\]]/g.test(query);

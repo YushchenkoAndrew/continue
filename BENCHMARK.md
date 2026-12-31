@@ -161,3 +161,31 @@ Not measured here: real llama.cpp latency, VS Code's rendering of the suggestion
 ## Measuring on your machine
 
 Turn the inspector on (`Continue: Autocomplete Inspector`), work normally for a while, and open it again: counters and per-request reasons, with the stage timings (debounce, context, prompt, queue, time to first token, generation, post-processing) of the last requests. Compare with `contextProfile: fast` and with different `fimFormat` values using the same files.
+
+# The tools without a model (Phase 9)
+
+`core/bench/tools` calls the tools the way the chat does (check, then run), on a project you name and on a made-up database and CSV, and measures nothing else. One process is one cold run; what follows in it is warm. The two are never mixed.
+
+```bash
+cd core
+node bench/tools/bench.mjs --large /path/to/a/clone --runs 5          # prints both tables
+node bench/tools/bench.mjs --large /path/to/a/clone --runs 1 --keep before.jsonl
+node bench/tools/compare.mjs before.jsonl after.jsonl                  # two versions
+```
+
+- The project has to be a clone of this repository (the cases name its files). `core/util/errors.ts` in it is changed and put back.
+- For two versions, put `bench/tools` and `tools/reliability/world.ts` into a worktree of the other one, and run one process of each in turns, at least five times. `compare.mjs` marks a row only when the two ranges do not touch.
+- "blocks for" is the longest time that nothing else could run in the process. In the editor all extensions share it.
+
+# Whole tasks (Phase 9, scenarios A to G)
+
+Explaining, a feature in several files, a database, numbers, research, a failing test, and a long task that is closed in between. Project, requests and what counts as right are the same in both files and are in `gui/src/util/test/agentScenarios.ts`; right is judged by the files, a hidden test, the calls and the answer.
+
+```bash
+cd gui
+npx vitest run src/redux/thunks/agentTasks.test.ts                                   # written steps: that the extension does its part
+BENCH=out.jsonl TRIALS=5 npx vitest run src/redux/thunks/agentTasks.test.ts          # with numbers, the first run of each cold
+LIVE=1 TRIALS=3 OUT=live.jsonl npx vitest run src/redux/thunks/agentTasks.live.test.ts   # your model
+```
+
+The first two say nothing about a model.

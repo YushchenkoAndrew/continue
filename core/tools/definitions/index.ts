@@ -43,7 +43,26 @@ export {
   prepareContextTool,
   projectMapTool,
 } from "./projectContext";
-export { fetchUrlTool, webSearchTool } from "./webResearch";
+export {
+  dbConnectTool,
+  dbFindConfigTool,
+  dbInspectTool,
+  dbProjectTool,
+  dbQueryTool,
+  dbSchematicTool,
+  dbUseConfigTool,
+  dbWriteTool,
+} from "./database";
+export {
+  dataAnalyzeTool,
+  dataChartTool,
+  dataTableTool,
+  dataExportTool,
+  dataInspectTool,
+  dataQueryTool,
+  dataReportTool,
+} from "./data";
+export { fetchUrlTool, researchTool, webSearchTool } from "./webResearch";
 export { findTestsTool, runChecksTool, runTestsTool } from "./verification";
 export {
   gitBlameTool,
@@ -62,3 +81,12 @@ export {
   findCapabilitiesTool,
   runWorkflowTool,
 } from "./capabilities";
+export {
+  apiInspectTool,
+  apiRequestTool,
+  fileInspectTool,
+  gitInspectTool,
+  projectInspectTool,
+  testInspectTool,
+} from "./investigate";
+export { systemInspectTool } from "./system";

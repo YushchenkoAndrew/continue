@@ -268,7 +268,9 @@ const page = (
 const bytes = (s: string) => new TextEncoder().encode(s);
 
 it("fetch_url: an endless page ends, a slow one times out, and no private address", async () => {
-  const get = (p: any, url = "http://93.184.216.34/a") =>
+  let n = 0;
+  // another address each time: a page that was read is not loaded again
+  const get = (p: any, url = `http://93.184.216.34/${++n}`) =>
     call("fetch_url", { url }, {}, { fetch: async () => p });
   const cafe = bytes("Café");
   const split = await get(

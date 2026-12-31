@@ -37,7 +37,7 @@ export interface Entry {
 }
 
 /** `<!-- seen 2026-12-31: src/a.ts@1a2b3c4d -->` at the end of an entry. */
-const SEEN = /\s*<!-- seen (\d{4}-\d\d-\d\d): ([^>]*?) -->\s*$/;
+const SEEN = /(?<!\s)\s*<!-- seen (\d{4}-\d\d-\d\d): ([^>]*?) -->\s*$/;
 function seenOf(text: string): Pick<Entry, "text" | "from"> {
   const m = SEEN.exec(text);
   if (!m) return { text };
@@ -81,9 +81,12 @@ export function redactSecretText(text: string): string {
   );
 }
 
+const TOO_LONG = `entries must be short facts (max ${MAX_ENTRY_CHARS} chars, no code blocks or file contents). Store a pointer (path/symbol) instead.`;
+
 export function validateEntryText(text: string): string | undefined {
   const t = text.trim();
   if (!t) return "text is empty.";
+  if (t.length > 20 * MAX_ENTRY_CHARS) return TOO_LONG;
   if (SECRET_PATTERNS.some((r) => r.test(t))) {
     return "text looks like a credential or secret; secrets are never stored.";
   }
@@ -92,7 +95,7 @@ export function validateEntryText(text: string): string | undefined {
     t.split("\n").length > 3 ||
     t.length > MAX_ENTRY_CHARS
   ) {
-    return `entries must be short facts (max ${MAX_ENTRY_CHARS} chars, no code blocks or file contents). Store a pointer (path/symbol) instead.`;
+    return TOO_LONG;
   }
   return undefined;
 }

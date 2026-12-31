@@ -214,6 +214,11 @@ const TOOLS_WITH_PURPOSE = new Set<string>([
   BuiltInToolNames.RunTerminalCommand,
   BuiltInToolNames.ChangeCapability,
   BuiltInToolNames.RunWorkflow,
+  BuiltInToolNames.DbWrite,
+  BuiltInToolNames.DbUseConfig,
+  BuiltInToolNames.ApiRequest,
+  BuiltInToolNames.DataExport,
+  BuiltInToolNames.WebSearch,
 ]);
 
 export const sessionSlice = createSlice({

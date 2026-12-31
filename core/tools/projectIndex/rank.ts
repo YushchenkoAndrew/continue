@@ -6,6 +6,7 @@
  */
 import { extractTaskTerms } from "../../util/taskTerms";
 import { taskTargets } from "../../util/relevance";
+import { isTestPath } from "../../util/testFile";
 import { countOf, FileFacts, hashWord, wordsIn } from "./facts";
 import { Edge, ProjectIndex, toRelative } from "./projectIndex";
 
@@ -52,8 +53,8 @@ export interface Ranking {
   expanded: number;
 }
 
-export const TEST_FILE =
-  /[._-](?:test|spec|vitest)\.\w+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py|rb)$|(?:^|\/)(?:tests?|__tests__|e2e|testdata)\//i;
+const TESTDATA = /(?:^|\/)testdata\//i;
+const isTest = (path: string) => isTestPath(path) || TESTDATA.test(path);
 /** What tests are made of; shown with the tests. */
 const SUPPORT =
   /(?:^|[/._-])(?:seeds?|fixtures?|factor(?:y|ies)|mocks?|stubs?|builders?)(?=[/._-])/i;
@@ -187,7 +188,7 @@ export function rankFiles(
         path: r.path,
         score: 0,
         reasons: [],
-        test: TEST_FILE.test(r.path) || SUPPORT.test(r.path),
+        test: isTest(r.path) || SUPPORT.test(r.path),
         symbols: [],
       };
       out.set(r, e);
@@ -276,7 +277,7 @@ export function rankFiles(
   // --- what these files import and what imports them
   const before = out.size;
   const seeds = [...out.entries()]
-    .filter(([, e]) => !TEST_FILE.test(e.path))
+    .filter(([, e]) => !isTest(e.path))
     .sort((a, b) => b[1].score - a[1].score)
     .slice(0, 6)
     .map(([r, e]) => ({ r, s: e.score }));

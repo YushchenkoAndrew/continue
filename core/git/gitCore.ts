@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { endWithCall } from "../tools/running";
+
 /**
  * Read-only Git access for the agent tools and context providers.
  *
@@ -405,6 +407,7 @@ function spawnGit(full: string[], opts: RunOptions): Promise<RunResult> {
       reject(new GitUserError(`could not start git: ${(e as Error).message}`));
       return;
     }
+    const over = endWithCall(() => child.kill("SIGKILL"));
     const out: Buffer[] = [];
     let size = 0;
     let truncated = false;
@@ -431,6 +434,7 @@ function spawnGit(full: string[], opts: RunOptions): Promise<RunResult> {
       if (stderr.length < 4000) stderr += d.toString();
     });
     child.on("error", (e: NodeJS.ErrnoException) => {
+      over();
       clearTimeout(timer);
       reject(
         new GitUserError(
@@ -443,6 +447,7 @@ function spawnGit(full: string[], opts: RunOptions): Promise<RunResult> {
       );
     });
     child.on("close", (code) => {
+      over();
       clearTimeout(timer);
       if (timedOut) {
         reject(

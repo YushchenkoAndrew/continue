@@ -9,6 +9,10 @@ import {
   planRunWorkflow,
 } from "../implementations/capabilities";
 import { planCreateFile } from "../implementations/createNewFile";
+import { planDbWrite } from "../implementations/database";
+import { planApiRequest } from "../implementations/apiTools";
+import { planUseConfig } from "../implementations/databaseConfig";
+import { planDataExport } from "../implementations/data";
 import { ExecutionPlan, frozen } from "./plan";
 
 /**
@@ -39,7 +43,19 @@ const PLANNERS: Record<
   [T.CreateNewFile]: planCreateFile,
   [T.ChangeCapability]: planChangeCapability,
   [T.RunWorkflow]: planRunWorkflow,
+  [T.DbWrite]: planDbWrite,
+  [T.DbUseConfig]: planUseConfig,
+  [T.ApiRequest]: planApiRequest,
+  [T.DataExport]: planDataExport,
 };
+
+/** What the agent can do from now on, what is changed in a database, the use of credentials that it found, and what is sent to a server, is never decided without the user, whatever is set. */
+const ALWAYS_ASKED = new Set<string>([
+  T.ChangeCapability,
+  T.DbWrite,
+  T.DbUseConfig,
+  T.ApiRequest,
+]);
 
 export const needsPlan = (tool: string) => tool in PLANNERS;
 
@@ -97,9 +113,10 @@ export async function claimPlan(
   toolCallId: string | undefined,
   approval: Approval | undefined,
 ): Promise<Claim> {
-  // what the agent can do from now on is never decided without the user, whatever is set
-  if (approval?.auto && tool !== T.ChangeCapability) {
+  if (approval?.auto && !ALWAYS_ASKED.has(tool)) {
     const plan = await planCall(tool, args, ide, toolCallId);
+    // a file that is there is replaced only when the user has seen that it is
+    if (plan.kind === "export" && plan.run.replaces) return { ask: plan };
     kept.delete(plan.id);
     return { run: plan };
   }

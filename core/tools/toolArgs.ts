@@ -33,7 +33,90 @@ const NAMES: Record<string, Record<string, string[]>> = {
   [T.GitLog]: { limit: LIMIT },
   [T.GitSearchCommits]: { limit: LIMIT },
   [T.GitFileHistory]: { limit: LIMIT, path: ["filepath", "file_path", "file"] },
+  [T.FindCapabilities]: { query: ["task", "search", "goal", "need"] },
+  [T.DbFindConfig]: { search: ["query"] },
+  [T.DbUseConfig]: { config: ["name", "configuration"] },
+  [T.DbProject]: { table: ["model", "table_name", "tableName", "name"] },
+  [T.DbSchematic]: {
+    task: ["query", "question"],
+    from: ["from_table", "source"],
+    to: ["to_table", "target", "destination"],
+  },
+  [T.ProjectInspect]: { name: ["feature", "package", "query", "search"] },
+  [T.ApiInspect]: { endpoint: ["path", "route"], search: ["query"] },
+  [T.ApiRequest]: { body: ["data", "json", "payload"] },
+  [T.GitInspect]: {
+    path: ["filepath", "file_path", "file"],
+    symbol: ["name", "function"],
+  },
+  [T.TestInspect]: { text: ["error", "message", "stack"], name: ["test"] },
+  [T.SystemInspect]: { name: ["service", "process"], ports: ["port"] },
+  [T.FileInspect]: {
+    path: ["filepath", "file_path", "file"],
+    name: ["section", "heading"],
+    with: ["other", "compare_with"],
+  },
 };
+const SHOWN = {
+  source: ["dataset", "file", "path"],
+  sql: ["query"],
+  data: ["rows", "values", "dataPoints"],
+  from: ["data_source", "origin"],
+  note: ["subtitle", "description", "explanation", "caption"],
+};
+NAMES[T.DataChart] = {
+  ...SHOWN,
+  type: ["chart_type", "chartType", "kind"],
+  x: ["xKey", "x_key", "category", "column"],
+  y: ["yKey", "y_key", "value", "metric"],
+  group: ["group_by", "groupBy", "hue", "color"],
+  x_format: ["xFormat"],
+};
+NAMES[T.DataTable] = { ...SHOWN, sort: ["order_by", "orderBy", "sort_by"] };
+
+/**
+ * Chart libraries write a series as {dataKey, label}, and models have read a lot of that. It says
+ * the same as `y` with `labels`. A list of names or an object of columns is put into the form of the tool.
+ */
+function chartArgs(name: string, given: Args): Args {
+  if (name !== T.DataChart && name !== T.DataTable) return given;
+  const args = { ...given };
+  const labels: Args = { ...(isObject(args.labels) ? args.labels : {}) };
+  const listOf = (list: unknown) => {
+    if (!Array.isArray(list)) return undefined;
+    const names = list.map((s) => {
+      if (typeof s === "string") return s;
+      if (!isObject(s)) return undefined;
+      const key = s.dataKey ?? s.key ?? s.column ?? s.field ?? s.name;
+      const label =
+        s.label ?? s.header ?? (s.name !== key ? s.name : undefined);
+      if (typeof key === "string" && typeof label === "string")
+        labels[key] ??= label;
+      return typeof key === "string" ? key : undefined;
+    });
+    return names.every((n) => n !== undefined) ? names : undefined;
+  };
+  const of = name === T.DataChart ? "series" : "columns";
+  const names = listOf(args[of]);
+  if (names && name === T.DataTable) args.columns = names;
+  if (names && name === T.DataChart && isMissing(args.y)) {
+    args.y = names;
+    delete args.series;
+  }
+  if (Object.keys(labels).length > 0) args.labels = labels;
+  // {"month": [...], "revenue": [...]}: columns instead of rows
+  const d = args.data;
+  if (isObject(d) && Object.values(d).length > 0) {
+    const cols = Object.entries(d);
+    const n = Array.isArray(cols[0][1]) ? cols[0][1].length : -1;
+    if (cols.every(([, v]) => Array.isArray(v) && v.length === n))
+      args.data = Array.from({ length: n }, (_, i) =>
+        Object.fromEntries(cols.map(([k, v]) => [k, v[i]])),
+      );
+  }
+  return args;
+}
+
 for (const name of [
   T.FindDefinition,
   T.FindReferences,
@@ -192,6 +275,46 @@ function fields(args: Args, schema: Schema, prefix = ""): Args {
   return out;
 }
 
+/** A name or a path longer than this is something else that ended up in the wrong place. */
+const LONGEST_NAME = 4096;
+const LONGEST = 20_000;
+const IS_NAME =
+  /(?:path|file|dir|folder|url|repo|connection|name|symbol|config|table|schema|source|column)$/i;
+/** Text to be worked with: as long as it has to be. */
+const IS_TEXT =
+  /^(?:sql|code|text|contents?|patch|command|newText|new_string|old_string|changes|rule|body|data|findings)$/;
+
+/**
+ * What no tool can do anything with, said before it runs: a search for 200,000 characters keeps the
+ * editor busy for minutes, and a zero byte ends every path and pattern where nobody expects it.
+ */
+function sensible(
+  tool: Pick<Tool, "function" | "readonly">,
+  args: Args,
+  required: string[],
+): void {
+  for (const n of required)
+    if (
+      typeof args[n] === "string" &&
+      !args[n].trim() &&
+      (tool.readonly || IS_NAME.test(n)) &&
+      !IS_TEXT.test(n)
+    )
+      throw new NotValid(`\`${n}\` is empty`);
+  const look = (v: unknown, at: string) => {
+    if (Array.isArray(v)) v.slice(0, 1000).forEach((x) => look(x, at));
+    if (typeof v !== "string") return;
+    if (v.includes("\0")) throw new NotValid(`\`${at}\` has a zero byte in it`);
+    if (IS_TEXT.test(at)) return;
+    const most = IS_NAME.test(at) ? LONGEST_NAME : LONGEST;
+    if (v.length > most)
+      throw new NotValid(
+        `\`${at}\` has ${v.length} characters; more than ${most} are not taken`,
+      );
+  };
+  for (const [n, v] of Object.entries(args)) look(v, n);
+}
+
 function renamed(tool: string, args: Args): Args {
   const names = NAMES[tool];
   if (!names) return args;
@@ -257,6 +380,7 @@ export function checkArgs(
         throw new NotValid(
           `\`filepath\` must be text, not ${shown(args.filepath)}`,
         );
+      sensible(tool, args, ["filepath"]);
       for (const [n, s] of Object.entries(props)) {
         if (isMissing(args[n]) || s.type === "array") continue;
         // contents of a JSON file that were read as JSON on the way
@@ -277,10 +401,11 @@ export function checkArgs(
     return { args, ignored: [] };
   }
 
-  const args = renamed(name, (given ?? {}) as Args);
+  const args = chartArgs(name, renamed(name, (given ?? {}) as Args));
   let out: Args;
   try {
     out = fields(args, parameters as Schema);
+    sensible(tool, out, parameters.required ?? []);
   } catch (e) {
     if (e instanceof NotValid) throw fail(e.message);
     throw e;

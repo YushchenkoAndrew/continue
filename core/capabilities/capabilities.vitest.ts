@@ -180,7 +180,7 @@ describe("the whole life of a tool", () => {
     const name = "count_matching_files";
     expect(
       (await call("find_capabilities", { query: "count files" })).text,
-    ).toContain("Nothing fits");
+    ).toContain('No skill, custom tool or workflow fits "count files"');
     expect((await call("find_capabilities", { guide: "tool" })).text).toContain(
       index,
     );

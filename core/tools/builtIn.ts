@@ -34,6 +34,7 @@ export enum BuiltInToolNames {
   PrepareContext = "prepare_context",
   WebSearch = "web_search",
   FetchUrl = "fetch_url",
+  Research = "research",
   FindTests = "find_tests",
   RunTests = "run_tests",
   RunChecks = "run_checks",
@@ -48,6 +49,28 @@ export enum BuiltInToolNames {
   DraftCapability = "draft_capability",
   ChangeCapability = "change_capability",
   RunWorkflow = "run_workflow",
+  DbConnect = "db_connect",
+  DbInspect = "db_inspect",
+  DbQuery = "db_query",
+  DbWrite = "db_write",
+  DbProject = "db_project",
+  DbSchematic = "db_schematic",
+  DbFindConfig = "db_find_config",
+  DbUseConfig = "db_use_config",
+  SystemInspect = "system_inspect",
+  ProjectInspect = "project_inspect",
+  ApiInspect = "api_inspect",
+  ApiRequest = "api_request",
+  GitInspect = "git_inspect",
+  TestInspect = "test_inspect",
+  FileInspect = "file_inspect",
+  DataInspect = "data_inspect",
+  DataQuery = "data_query",
+  DataAnalyze = "data_analyze",
+  DataChart = "data_chart",
+  DataTable = "data_table",
+  DataReport = "data_report",
+  DataExport = "data_export",
   GitStatus = "git_status",
   GitLog = "git_log",
   GitShow = "git_show",
@@ -76,6 +99,28 @@ export const GIT_TOOL_NAMES: ReadonlySet<string> = new Set([
   BuiltInToolNames.GitFileHistory,
   BuiltInToolNames.GitBlame,
   BuiltInToolNames.GitSearchCommits,
+]);
+
+/** Databases: offered when the conversation is about one (see util/toolBudget.ts). */
+export const DATABASE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  BuiltInToolNames.DbConnect,
+  BuiltInToolNames.DbInspect,
+  BuiltInToolNames.DbProject,
+  BuiltInToolNames.DbSchematic,
+  BuiltInToolNames.DbFindConfig,
+  BuiltInToolNames.DbUseConfig,
+  BuiltInToolNames.DbQuery,
+  BuiltInToolNames.DbWrite,
+]);
+/** Datasets, statistics, charts and reports: the same. */
+export const DATA_TOOL_NAMES: ReadonlySet<string> = new Set([
+  BuiltInToolNames.DataInspect,
+  BuiltInToolNames.DataQuery,
+  BuiltInToolNames.DataAnalyze,
+  BuiltInToolNames.DataChart,
+  BuiltInToolNames.DataTable,
+  BuiltInToolNames.DataReport,
+  BuiltInToolNames.DataExport,
 ]);
 
 export const CLIENT_TOOLS_IMPLS = [

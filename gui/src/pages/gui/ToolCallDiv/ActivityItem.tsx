@@ -2,6 +2,7 @@ import {
   ChatBubbleBottomCenterTextIcon,
   CheckIcon,
   ChevronRightIcon,
+  CircleStackIcon,
   ClipboardDocumentListIcon,
   CommandLineIcon,
   DocumentPlusIcon,
@@ -42,6 +43,7 @@ const KIND_ICON: Record<ActivityKind, IconType> = {
   explore: FolderOpenIcon,
   review: EyeIcon,
   ask: ChatBubbleBottomCenterTextIcon,
+  data: CircleStackIcon,
   other: WrenchScrewdriverIcon,
 };
 

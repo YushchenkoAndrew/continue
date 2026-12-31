@@ -343,9 +343,19 @@ const ANALYSIS_LEAD =
 export const CONTINUE_LEAD =
   /^\s*(continue|resume|keep going|go on|finish( it| this)?)\b/i;
 
-/** The user wants something changed, as opposed to an answer. */
+/** About rows and numbers, not about code that works with them: its result is not in a source file. */
+const DATA_SUBJECT =
+  /\b(?:(?:in|from|of|on|to) (?:the |my |our |this )?(?:[\w-]+ )?(?:database|db|data ?set)|database connection)\b|\.(?:csv|tsv|jsonl|ndjson|db|sqlite3?)\b/i;
+const CODE_SUBJECT =
+  /\b(?:class|function|method|component|endpoint|service|module|entity|entities|migrations?|tests?|specs?|code|scripts?|api|controller|interface|dto|repository|import|importer|parser|seed(?:er)?s?|schema|bug|hook|page|command|config)\b|\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|rb|php|cs|sql|ya?ml|vue|svelte)\b/i;
+export const isDataTask = (text: string) =>
+  DATA_SUBJECT.test(text) && !CODE_SUBJECT.test(text);
+
+/** The user wants something changed in the project, as opposed to an answer. */
 export function isImplementationRequest(text: string): boolean {
-  return IMPLEMENT_VERB.test(text) && !ANALYSIS_LEAD.test(text);
+  return (
+    IMPLEMENT_VERB.test(text) && !ANALYSIS_LEAD.test(text) && !isDataTask(text)
+  );
 }
 
 const TEST_NOUN =

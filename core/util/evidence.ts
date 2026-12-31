@@ -69,6 +69,8 @@ const WORKSPACE_TOOLS = new Set<string>([
   T.DependencyGraph,
   T.FindTests,
   T.RunReadScript,
+  T.ProjectInspect,
+  T.ApiInspect,
 ]);
 const GIT_HISTORY = new Set<string>([
   T.GitLog,
@@ -121,6 +123,9 @@ export const KEPT_ON_DISK = new Set<string>([
 /** What a call's result depends on, or undefined when results must never be reused. */
 export function scopeOf(tool: string, args: any): VersionScope | undefined {
   if (FILE_TOOLS.has(tool)) return "file";
+  // it also says what stands in files that are not watched
+  if (tool === T.ProjectInspect && args?.what === "environment")
+    return undefined;
   if (WORKSPACE_TOOLS.has(tool)) return "workspace";
   if (tool === T.GitShow && HASH.test(String(args?.rev ?? "")))
     return "git-object";

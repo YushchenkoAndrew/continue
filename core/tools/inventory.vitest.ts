@@ -3,6 +3,8 @@
  * so that the list is what the extension does. After a change on purpose:
  *   UPDATE_INVENTORY=1 npx vitest run tools/inventory
  */
+import { permissionOf } from "../capabilities/catalog";
+import { ON_DEMAND } from "../util/toolBudget";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it } from "vitest";
@@ -10,6 +12,8 @@ import type { Tool } from "..";
 import { BuiltInToolNames, CLIENT_TOOLS_IMPLS } from "./builtIn";
 import { getBaseToolDefinitions, getConfigDependentToolDefinitions } from ".";
 import { needsPlan } from "./approval/registry";
+import { categoryOfTool } from "./category";
+import { hasOwnLimit, LIMIT_MS } from "./running";
 
 const ROOT = path.join(__dirname, "../..");
 const FILE = path.join(__dirname, "inventory.json");
@@ -51,21 +55,8 @@ function dispatched(file: string): Record<string, string> {
   return out;
 }
 
-const CATEGORY: [RegExp, string][] = [
-  [/^git_|^view_diff$/, "git"],
-  [
-    /^(multi_edit|replace_lines|insert_lines|apply_patch|rename_symbol|create_new_file|edit_existing_file|single_find_and_replace)$/,
-    "edit",
-  ],
-  [/^(run_|find_tests)/, "run"],
-  [/^(web_search|fetch_url|fetch_url_content)$/, "network"],
-  [
-    /memory|task_state|update_plan|ask_user|capabilit|workflow|rule|read_skill|prepare_context/,
-    "task",
-  ],
-  [/./, "read"],
-];
-/** What ends a call that does not end by itself; everything not named here has no limit of its own. */
+const SUBJECT = ON_DEMAND;
+/** What ends a call that does not end by itself; everything not named here has the common limit (running.ts). */
 const LIMIT: Record<string, string> = {
   run_terminal_command: "10 min, then the process and all below it are ended",
   run_tests: "5 min, then the process and all below it are ended",
@@ -73,6 +64,26 @@ const LIMIT: Record<string, string> = {
   web_search: "10 s per request",
   fetch_url: "15 s per page",
   fetch_url_content: "per request",
+  research: "60 s, 4 searches, 6 pages",
+  db_connect: "10 s to connect",
+  db_inspect: "the limit in the settings for each query (30 s)",
+  db_query: "the limit in the settings (30 s, 200 rows)",
+  db_write: "the limit in the settings (30 s), then all is taken back",
+  db_project: "the limit in the settings for each query (30 s)",
+  db_schematic: "the limit in the settings for each query (30 s)",
+  db_find_config: "files up to 256 KB",
+  db_use_config: "10 s to connect",
+  api_request: "20 s, 2 MB",
+  run_read_script: "30 s",
+  run_workflow: "that of each step",
+  data_table: "60 s per query",
+  system_inspect: "6 s per program",
+  git_inspect: "40 s per Git command",
+  data_inspect: "5 min to read a file",
+  data_query: "60 s",
+  data_analyze: "60 s per query",
+  data_chart: "60 s per query",
+  data_export: "60 s per page of rows",
 };
 
 const params = {
@@ -122,12 +133,15 @@ async function inventory() {
     const git = name.startsWith("git_");
     return {
       name,
-      category: CATEGORY.find(([p]) => p.test(name))![1],
-      offered: usual.has(name)
-        ? name === BuiltInToolNames.GrepSearch
-          ? "local workspaces"
-          : "always"
-        : "enableExperimentalTools",
+      category: categoryOfTool(name),
+      permission: permissionOf(name),
+      offered: SUBJECT.has(name)
+        ? "when the task is about it, or after find_capabilities"
+        : usual.has(name)
+          ? name === BuiltInToolNames.GrepSearch
+            ? "local workspaces"
+            : "always"
+          : "enableExperimentalTools",
       registration: "core/tools/index.ts",
       schema: definitions.find(
         (f) =>
@@ -152,8 +166,16 @@ async function inventory() {
         ? "ends the process and all below it"
         : t.group && inGui
           ? "a diff stays for review; nothing further runs"
-          : "the result is not used",
-      limit: LIMIT[name] ?? (git ? "15 s per git process" : "none"),
+          : hasOwnLimit(name)
+            ? "the request, the query or the program is ended"
+            : "the call ends at once, with the processes below it",
+      limit:
+        LIMIT[name] ??
+        (inGui
+          ? "none: it is over with the diff"
+          : hasOwnLimit(name)
+            ? "none"
+            : `${LIMIT_MS / 60_000} min${git ? ", 15 s per git process" : ""}`),
       result: "context items (text for the model), or an error with a reason",
       tests: tests.filter((f) => names.test(texts.get(f)!)).length,
     };

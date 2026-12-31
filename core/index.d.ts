@@ -548,6 +548,8 @@ export interface ContextItem {
   status?: string;
   /** Of a test run, for the chat only: what the model gets is `content`. */
   testResult?: import("./tools/verification/testResult").TestResult;
+  /** What the chat draws for a result: a table, a chart, a report, the sources. The model gets `content`. */
+  view?: import("./datasets/types").DataView;
   /** Of the call that began a workflow: all that the chat needs to go through its steps. */
   workflow?: import("./capabilities/types").WorkflowRun;
 }

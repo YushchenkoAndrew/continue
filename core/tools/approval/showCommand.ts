@@ -3,7 +3,13 @@ import type { Command, ProjectFacts } from "../verification/verify";
 import { maskSecrets, RUNNERS, ShownCommand, shownFolder } from "./plan";
 
 /** Set for tests and checks, next to the variables the extension itself was started with. */
-export const RUN_ENV = { CI: "1", FORCE_COLOR: "0", NO_COLOR: "1" };
+export const RUN_ENV = {
+  CI: "1",
+  FORCE_COLOR: "0",
+  NO_COLOR: "1",
+  // `npx jest` without jest in the project would download the newest one and run it
+  npm_config_yes: "false",
+};
 
 const DATABASES =
   /^(typeorm|@prisma\/client|prisma|sequelize|knex|mongoose|mongodb|pg|mysql2?|mariadb|better-sqlite3|sqlite3|ioredis|redis|drizzle-orm|@mikro-orm\/core)$/;

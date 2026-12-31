@@ -2,6 +2,7 @@
   {
     "name": "read_file",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/readFile.ts",
@@ -15,13 +16,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "file_outline",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/fileOutline.ts",
@@ -35,13 +37,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "read_symbol",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/fileOutline.ts",
@@ -55,13 +58,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "codebase",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/codebaseTool.ts",
@@ -75,13 +79,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "file_glob_search",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/globSearch.ts",
@@ -95,13 +100,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "ls",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/ls.ts",
@@ -115,13 +121,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "read_currently_open_file",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/readCurrentlyOpenFile.ts",
@@ -135,13 +142,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "view_diff",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/viewDiff.ts",
@@ -155,13 +163,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "find_definition",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -175,13 +184,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "find_references",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -195,13 +205,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "get_type_definition",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -215,13 +226,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "get_implementations",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -235,13 +247,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "get_hover_info",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -255,13 +268,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "get_call_hierarchy",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -283,13 +297,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "project_map",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectContext.ts",
@@ -303,13 +318,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "dependency_graph",
     "category": "read",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectContext.ts",
@@ -323,13 +339,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "prepare_context",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectContext.ts",
@@ -343,13 +360,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "multi_edit",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/multiEdit.ts",
@@ -364,12 +382,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "replace_lines",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/lineEdit.ts",
@@ -384,12 +403,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "insert_lines",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/lineEdit.ts",
@@ -404,12 +424,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "apply_patch",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/applyPatch.ts",
@@ -424,12 +445,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "rename_symbol",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/languageIntel.ts",
@@ -444,12 +466,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "create_new_file",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/createNewFile.ts",
@@ -463,53 +486,640 @@
       "dependsOnArguments": true,
       "boundToPlan": true
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "web_search",
     "category": "network",
+    "permission": "Network access",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/webResearch.ts",
     "dispatcher": "core/tools/callTool.ts",
     "implementation": "core/tools/implementations/webResearch.ts (webSearchImpl)",
     "required": ["query"],
-    "parameters": ["query", "domains", "library", "limit"],
+    "parameters": [
+      "query",
+      "domains",
+      "library",
+      "recency",
+      "limit",
+      "purpose"
+    ],
     "access": "read-only",
     "approval": {
       "byDefault": true,
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
+    "stop": "the request, the query or the program is ended",
     "limit": "10 s per request",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "fetch_url",
     "category": "network",
+    "permission": "Network access",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/webResearch.ts",
     "dispatcher": "core/tools/callTool.ts",
     "implementation": "core/tools/implementations/webResearch.ts (fetchUrlImpl)",
     "required": ["url"],
-    "parameters": ["url", "offset"],
+    "parameters": ["url", "find", "section", "show", "offset"],
     "access": "read-only",
     "approval": {
       "byDefault": true,
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
+    "stop": "the request, the query or the program is ended",
     "limit": "15 s per page",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "research",
+    "category": "network",
+    "permission": "Network access",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/webResearch.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/webResearch.ts (researchImpl)",
+    "required": ["question"],
+    "parameters": [
+      "question",
+      "kind",
+      "queries",
+      "claims",
+      "library",
+      "domains",
+      "recency",
+      "pages"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s, 4 searches, 6 pages",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_connect",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/database.ts (dbConnectImpl)",
+    "required": [],
+    "parameters": ["connection", "file", "disconnect"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": true,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "10 s to connect",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_find_config",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/databaseConfig.ts (dbFindConfigImpl)",
+    "required": [],
+    "parameters": ["search"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "files up to 256 KB",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_use_config",
+    "category": "database",
+    "permission": "External side effects",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/databaseConfig.ts (dbUseConfigImpl)",
+    "required": [],
+    "parameters": ["config", "purpose"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "10 s to connect",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_inspect",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/database.ts (dbInspectImpl)",
+    "required": ["what"],
+    "parameters": [
+      "what",
+      "table",
+      "with",
+      "schema",
+      "name",
+      "search",
+      "exact",
+      "connection"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "the limit in the settings for each query (30 s)",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_project",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/databaseProject.ts (dbProjectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "table", "schema", "connection"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "the limit in the settings for each query (30 s)",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_schematic",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/databaseProject.ts (dbSchematicImpl)",
+    "required": [],
+    "parameters": ["task", "tables", "from", "to", "schema", "connection"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "the limit in the settings for each query (30 s)",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_query",
+    "category": "database",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/database.ts (dbQueryImpl)",
+    "required": ["sql"],
+    "parameters": [
+      "sql",
+      "params",
+      "limit",
+      "offset",
+      "save_as",
+      "explain",
+      "connection"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "the limit in the settings (30 s, 200 rows)",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "db_write",
+    "category": "database",
+    "permission": "Database write",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/database.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/database.ts (dbWriteImpl)",
+    "required": ["statements"],
+    "parameters": ["statements", "connection", "purpose"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "the limit in the settings (30 s), then all is taken back",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "project_inspect",
+    "category": "read",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/investigate.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/projectInspect.ts (projectInspectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "name"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "api_inspect",
+    "category": "read",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/investigate.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/apiTools.ts (apiInspectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "endpoint", "search", "spec", "with"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "api_request",
+    "category": "network",
+    "permission": "External side effects",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/investigate.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/apiTools.ts (apiRequestImpl)",
+    "required": ["url"],
+    "parameters": ["method", "url", "headers", "body", "purpose"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "20 s, 2 MB",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "git_inspect",
+    "category": "git",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/git.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/gitInspect.ts (gitInspectImpl)",
+    "required": ["what"],
+    "parameters": [
+      "what",
+      "path",
+      "symbol",
+      "line",
+      "end",
+      "text",
+      "from",
+      "to",
+      "task",
+      "repo"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "40 s per Git command",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "test_inspect",
+    "category": "run",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/investigate.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/testInspect.ts (testInspectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "name", "a", "b", "text"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "file_inspect",
+    "category": "read",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/investigate.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/fileInspect.ts (fileInspectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "path", "with", "name"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "system_inspect",
+    "category": "read",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/system.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/systemInspect.ts (systemInspectImpl)",
+    "required": ["what"],
+    "parameters": ["what", "name", "ports"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "6 s per program",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_inspect",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataInspectImpl)",
+    "required": [],
+    "parameters": [
+      "source",
+      "mode",
+      "columns",
+      "delimiter",
+      "encoding",
+      "header"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "5 min to read a file",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_query",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataQueryImpl)",
+    "required": ["sql"],
+    "parameters": ["sql", "sources", "params", "limit", "offset", "save_as"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_analyze",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataAnalyzeImpl)",
+    "required": ["source", "operation"],
+    "parameters": [
+      "source",
+      "operation",
+      "columns",
+      "by",
+      "where",
+      "method",
+      "date",
+      "value",
+      "unit",
+      "metric",
+      "limit"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s per query",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_chart",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataChartImpl)",
+    "required": ["type", "x"],
+    "parameters": [
+      "type",
+      "source",
+      "sql",
+      "data",
+      "from",
+      "x",
+      "y",
+      "group",
+      "aggregate",
+      "stacked",
+      "bins",
+      "title",
+      "note",
+      "labels",
+      "unit",
+      "format",
+      "x_format"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s per query",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_table",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataTableImpl)",
+    "required": [],
+    "parameters": [
+      "source",
+      "sql",
+      "data",
+      "from",
+      "columns",
+      "sort",
+      "title",
+      "note",
+      "labels",
+      "formats",
+      "summary"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s per query",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_report",
+    "category": "data",
+    "permission": "Read-only",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataReportImpl)",
+    "required": ["question", "findings"],
+    "parameters": [
+      "question",
+      "findings",
+      "datasets",
+      "charts",
+      "assumptions",
+      "limitations",
+      "title"
+    ],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "data_export",
+    "category": "data",
+    "permission": "Workspace write",
+    "offered": "when the task is about it, or after find_capabilities",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/data.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/implementations/data.ts (dataExportImpl)",
+    "required": ["source", "path"],
+    "parameters": ["source", "path", "overwrite", "purpose"],
+    "access": "changes something",
+    "approval": {
+      "byDefault": true,
+      "dependsOnArguments": true,
+      "boundToPlan": true
+    },
+    "stop": "the request, the query or the program is ended",
+    "limit": "60 s per page of rows",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "find_tests",
     "category": "run",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/verification.ts",
@@ -523,13 +1133,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "run_tests",
     "category": "run",
+    "permission": "System modification",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/verification.ts",
@@ -550,6 +1161,7 @@
   {
     "name": "run_checks",
     "category": "run",
+    "permission": "System modification",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/verification.ts",
@@ -570,6 +1182,7 @@
   {
     "name": "get_project_memory",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectMemory.ts",
@@ -583,13 +1196,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "update_project_memory",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectMemory.ts",
@@ -603,13 +1217,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "save_task_state",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectMemory.ts",
@@ -633,13 +1248,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "get_task_state",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/projectMemory.ts",
@@ -662,13 +1278,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "update_plan",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/planning.ts",
@@ -691,13 +1308,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "ask_user",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/planning.ts",
@@ -712,12 +1330,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "run_read_script",
     "category": "run",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/readScript.ts",
@@ -732,32 +1351,34 @@
       "boundToPlan": false
     },
     "stop": "ends the process and all below it",
-    "limit": "none",
+    "limit": "30 s",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "find_capabilities",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/capabilities.ts",
     "dispatcher": "core/tools/callTool.ts",
     "implementation": "core/tools/implementations/capabilities.ts (findCapabilitiesImpl)",
     "required": [],
-    "parameters": ["query", "name", "kind", "guide"],
+    "parameters": ["query", "name", "category", "kind", "guide"],
     "access": "read-only",
     "approval": {
       "byDefault": false,
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "draft_capability",
     "category": "task",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/capabilities.ts",
@@ -771,13 +1392,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "change_capability",
     "category": "task",
+    "permission": "System modification",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/capabilities.ts",
@@ -791,13 +1413,14 @@
       "dependsOnArguments": true,
       "boundToPlan": true
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "run_workflow",
     "category": "run",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/capabilities.ts",
@@ -820,12 +1443,13 @@
       "boundToPlan": true
     },
     "stop": "ends the process and all below it",
-    "limit": "none",
+    "limit": "that of each step",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_status",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -839,13 +1463,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_branches",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -859,13 +1484,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_log",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -890,13 +1516,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_show",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -910,13 +1537,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_diff",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -939,13 +1567,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_changed_files",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -959,13 +1588,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_file_history",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -979,13 +1609,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_blame",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -999,13 +1630,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "git_search_commits",
     "category": "git",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/git.ts",
@@ -1030,13 +1662,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "15 s per git process",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min, 15 s per git process",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "run_terminal_command",
     "category": "run",
+    "permission": "System modification",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/runTerminalCommand.ts",
@@ -1057,6 +1690,7 @@
   {
     "name": "create_rule_block",
     "category": "task",
+    "permission": "Workspace write",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/createRuleBlock.ts",
@@ -1077,13 +1711,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "request_rule",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/requestRule.ts",
@@ -1097,13 +1732,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "read_skill",
     "category": "task",
+    "permission": "Read-only",
     "offered": "always",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/readSkill.ts",
@@ -1117,13 +1753,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "view_repo_map",
     "category": "read",
+    "permission": "Read-only",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/viewRepoMap.ts",
@@ -1137,13 +1774,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "view_subdirectory",
     "category": "read",
+    "permission": "Read-only",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/viewSubdirectory.ts",
@@ -1157,13 +1795,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "read_file_range",
     "category": "read",
+    "permission": "Read-only",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/readFileRange.ts",
@@ -1177,13 +1816,14 @@
       "dependsOnArguments": true,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "edit_existing_file",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/editFile.ts",
@@ -1198,12 +1838,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "single_find_and_replace",
     "category": "edit",
+    "permission": "Workspace write",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/singleFindAndReplace.ts",
@@ -1218,12 +1859,13 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
-    "limit": "none",
+    "limit": "none: it is over with the diff",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "fetch_url_content",
     "category": "network",
+    "permission": "Network access",
     "offered": "enableExperimentalTools",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/fetchUrlContent.ts",
@@ -1237,13 +1879,14 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
+    "stop": "the request, the query or the program is ended",
     "limit": "per request",
     "result": "context items (text for the model), or an error with a reason"
   },
   {
     "name": "grep_search",
     "category": "read",
+    "permission": "Read-only",
     "offered": "local workspaces",
     "registration": "core/tools/index.ts",
     "schema": "core/tools/definitions/grepSearch.ts",
@@ -1257,8 +1900,8 @@
       "dependsOnArguments": false,
       "boundToPlan": false
     },
-    "stop": "the result is not used",
-    "limit": "none",
+    "stop": "the call ends at once, with the processes below it",
+    "limit": "2 min",
     "result": "context items (text for the model), or an error with a reason"
   }
 ]

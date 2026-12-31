@@ -27,8 +27,13 @@ export function notOffered(
   offered: readonly { function: { name: string } }[],
   tools: readonly Pick<Tool, "function">[],
   mode: MessageModes,
+  /** Could be offered: only left out because nothing said that it is wanted (toolBudget.ts). */
+  usable: ReadonlySet<string> = new Set(),
 ): string | undefined {
   if (offered.some((t) => t.function.name === name)) return undefined;
+  // having been called is reason enough for the next request to have it (offeredTools)
+  if (usable.has(name) && offered.length > 0)
+    return `${name} was not in your list yet, so nothing was run. It is in the list now: look at its parameters and call it again.`;
   if (tools.some((t) => t.function.name === name)) {
     if (mode === "chat")
       return `${name} is not available in Chat mode. Answer with the tools you have, or tell the user to switch to Agent mode.`;

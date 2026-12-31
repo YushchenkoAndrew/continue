@@ -68,6 +68,13 @@ const LOOKUPS = new Set<string>([
   T.GitBranches,
   T.GitSearchCommits,
   T.GitFileHistory,
+  T.GitInspect,
+  T.FindCapabilities,
+  T.ProjectInspect,
+  T.ApiInspect,
+  T.FileInspect,
+  T.SystemInspect,
+  T.DbFindConfig,
 ]);
 const READS = new Set<string>([T.ReadFile, T.ReadFileRange, T.ReadSymbol]);
 

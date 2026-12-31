@@ -2,6 +2,7 @@ import { isWorkflowCall } from "core/capabilities/workflowRun";
 import { nextWorkflowCalls, workflowNote } from "../../util/workflowSteps";
 import { toolHealth } from "core/util/toolHealth";
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
+import { unknownSources } from "../../util/citations";
 import {
   Tool,
   IDE,
@@ -78,6 +79,7 @@ import {
   toolTokens,
   useRoom,
 } from "../../util/taskExecution";
+import { unknownValues } from "../../util/givenValues";
 import { notOffered } from "../../util/notOffered";
 import { terminalGitRedirect } from "../../util/terminalGitRedirect";
 import { checkOutsideChanges } from "../../util/contextRefresh";
@@ -386,6 +388,7 @@ async function runCallsOfAnswer(o: {
       offered,
       state1.config.config.tools,
       state1.session.mode,
+      usable,
     );
     if (!content) continue;
     failedBeforeRun(state1.session.id, tc, content);
@@ -411,13 +414,20 @@ async function runCallsOfAnswer(o: {
     if (changesBefore(history, tc.toolCallId)) continue;
     // the user has started the workflow and seen this step on its card
     if (isWorkflowCall(tc.toolCallId)) continue;
-    const content = verificationRefusal(
-      id,
+    const invented = unknownValues(
       history,
       tc.toolCall.function.name,
       tc.parsedArgs,
-      tc.toolCallId,
     );
+    const content =
+      invented ??
+      verificationRefusal(
+        id,
+        history,
+        tc.toolCall.function.name,
+        tc.parsedArgs,
+        tc.toolCallId,
+      );
     if (content) failedBeforeRun(id, tc, content);
     if (content)
       dispatch(
@@ -426,7 +436,9 @@ async function runCallsOfAnswer(o: {
           output: [
             {
               name: "Not run",
-              description: "Not asked for",
+              description: invented
+                ? "Values without a source"
+                : "Not asked for",
               content,
               icon: "problems",
             },
@@ -547,19 +559,18 @@ async function runCallsOfAnswer(o: {
       const key = `${nudgeKey(state1.session.id, getState().session.history)}/${partsDone(state1.session.id)}`;
       const used = executionNudges.get(key) ?? 0;
       const ended = getState().session.history;
+      const answered = ended
+        .slice(startHistoryLength - 1)
+        .filter((h) => h.message.role === "assistant")
+        .map((h) => renderChatMessage(h.message))
+        .join("\n");
       const note =
         executionNudge(ended, used) ??
         (used < MAX_EXECUTION_NUDGES
           ? // an untrue report is named even when the run is what comes next
             [
-              endOfTurnProblem(
-                state1.session.id,
-                ended
-                  .slice(startHistoryLength - 1)
-                  .filter((h) => h.message.role === "assistant")
-                  .map((h) => renderChatMessage(h.message))
-                  .join("\n"),
-              ),
+              endOfTurnProblem(state1.session.id, answered),
+              used === 0 ? unknownSources(ended, answered) : undefined,
               testRunDue(state1.session.id, ended, ways()),
             ]
               .filter(Boolean)

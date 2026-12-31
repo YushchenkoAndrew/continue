@@ -20,12 +20,13 @@ export const findCapabilitiesTool: Tool = {
   function: {
     name: BuiltInToolNames.FindCapabilities,
     description:
-      "Skills (instructions), custom tools (JavaScript) and workflows (steps) of this workspace and the user, installed ones and drafts. query searches, name shows one in full, guide says how to write one: read it before draft_capability.",
+      'Find a tool for something that is not in your list, before you fall back to the terminal. Say in query what you want to do ("compare two schemas", "is a port free", "check the API against the code"): it answers with the operations that fit and adds their tools to your list. There are tools for databases, data files, the project (features, routes, env variables), HTTP APIs, Git history, test failures, this computer, documents, and web research. It also finds skills (instructions), custom tools and workflows of the workspace, installed ones and drafts. name shows one in full, category lists one area, guide says how to write one: read it before draft_capability.',
     parameters: {
       type: "object",
       properties: {
         query: { type: "string", description: "Words of the task" },
         name: { type: "string" },
+        category: { type: "string", description: "For example database" },
         kind: KIND,
         guide: { ...KIND, description: "How to write one of this kind" },
       },

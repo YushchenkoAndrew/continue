@@ -58,8 +58,8 @@ export const codebaseToolImpl: ToolImpl = async (args, extras) => {
     undefined,
   );
 
-  // If no results found, return helpful message
-  if (results.length === 0) {
+  // that nothing was found comes as an instruction, which is no result
+  if (results.every((r) => r.hidden)) {
     // without an index of meanings there are still words, names and imports
     const ranking = rankFiles(await getProjectIndexes(extras.ide), query);
     const map = await taskMap(extras.ide, ranking, query, {

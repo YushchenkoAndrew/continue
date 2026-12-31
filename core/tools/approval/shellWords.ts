@@ -42,8 +42,12 @@ function onOneLine(command: string): string {
   return out;
 }
 
+const MOST_BRACKETS = 1000;
+
 /** The programs of a command line, one after the other; undefined when it cannot be read. */
 export function shellSteps(command: string): ShellStep[] | undefined {
+  // reading it would take minutes, and it is no command that anybody meant
+  if (command.split("(").length > MOST_BRACKETS) return undefined;
   let words: (
     string | { op: string; pattern?: string } | { comment: string }
   )[];

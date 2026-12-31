@@ -58,6 +58,26 @@ const script = (body: string) =>
     "run.js": body,
   });
 
+it("a runner that is not installed is not downloaded, and that is what is said", async () => {
+  write({
+    "package.json": JSON.stringify({ devDependencies: { jest: "*" } }),
+    "src/a.test.js": "it('one', () => {});\n",
+    // what npx does when it may not install: see npm_config_yes in showCommand.ts
+    "bin/npx": `#!/bin/sh\n[ "$npm_config_yes" = false ] || { echo "downloaded it"; exit 0; }\necho 'npm error npx canceled due to missing packages and no YES option: ["jest@30.2.0"]' >&2\nexit 1\n`,
+  });
+  fs.chmodSync(path.join(dir, "bin/npx"), 0o755);
+  vi.stubEnv("PATH", `${path.join(dir, "bin")}:${process.env.PATH}`);
+  try {
+    const { item, result } = await run({ files: ["src/a.test.js"] });
+    expect(item.content).toContain(
+      "jest is not installed in this project, so nothing was run",
+    );
+    expect(result.status).not.toBe("passed");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe("a real test runner", () => {
   const project = (runner: string, more = {}) => {
     write({

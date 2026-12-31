@@ -6,7 +6,8 @@ import { pathToFileURL } from "node:url";
 import { fileGlobSearchImpl } from "core/tools/implementations/globSearch";
 import { grepSearchImpl } from "core/tools/implementations/grepSearch";
 import { findInWorkspace } from "core/util/workspacePath";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { cancelCall, runBounded } from "core/tools/running";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { listFiles, searchText } from "./ripgrep";
 
 /** The search tools with a real ripgrep over real folders. */
@@ -186,4 +187,28 @@ describe.runIf(bin)("file_glob_search", () => {
       /not known whether there are such files/,
     );
   });
+});
+
+describe("a search that nobody waits for", () => {
+  it.skipIf(process.platform === "win32")(
+    "its process ends with the call",
+    async () => {
+      const slow = path.join(top, "slow-rg");
+      const pid = path.join(top, "pid");
+      write(slow, `#!/bin/sh\necho $$ > "${pid}"\nexec sleep 30\n`);
+      fs.chmodSync(slow, 0o755);
+      const c = runBounded("grep_search", "rg1", () =>
+        searchText(slow, [{ dir: API }], "x", IGNORES),
+      );
+      c.catch(() => {});
+      await vi.waitFor(() =>
+        expect(fs.readFileSync(pid, "utf8").trim()).not.toBe(""),
+      );
+      const id = Number(fs.readFileSync(pid, "utf8"));
+      expect(() => process.kill(id, 0)).not.toThrow();
+      cancelCall("rg1");
+      await expect(c).rejects.toThrow("Cancelled by the user.");
+      await vi.waitFor(() => expect(() => process.kill(id, 0)).toThrow());
+    },
+  );
 });

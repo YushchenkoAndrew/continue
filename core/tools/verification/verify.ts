@@ -27,9 +27,14 @@ export function userRequestedVerification(
   const wordThenVerb = new RegExp(
     `\\b(?:${words})\\b[^.\\n]{0,30}\\b(?:please|now|again)\\b|\\b(?:make sure|ensure|verify|check)\\b[^.\\n]{0,40}\\b(?:${words}|pass(?:es)?|work(?:s)?|compil(?:es|e)|builds?)\\b`,
   );
+  // what fails can only be found out, and seen to be right again, by running it
+  const failing = new RegExp(
+    `\\bfail(?:s|ed|ing|ures?)?\\b[^.\\n]{0,60}\\b(?:${words})\\b|\\b(?:${words})\\b[^.\\n]{0,60}\\b(?:fail(?:s|ed|ing|ures?)?|is (?:red|broken|flaky)|are (?:red|broken|flaky))\\b`,
+  );
   return (
     verbThenWord.test(t) ||
     wordThenVerb.test(t) ||
+    failing.test(t) ||
     /\b(verify|validate)\b/.test(t)
   );
 }
@@ -283,10 +288,16 @@ export function checkCommand(
   return undefined;
 }
 
+const MAX_TARGETS = 60;
 /** Reject arguments that could be read as options or escape the workspace. */
 export function sanitizeRelativePaths(paths: unknown): string[] {
   const list = Array.isArray(paths) ? paths : paths ? [paths] : [];
-  return list.slice(0, 20).map((p) => {
+  // leaving some out would look like a run of all of them
+  if (list.length > MAX_TARGETS)
+    throw new Error(
+      `${list.length} files are more than fit into one command (${MAX_TARGETS}). Name their folder, or leave out files.`,
+    );
+  return list.map((p) => {
     const s = String(p).trim().replace(/^\.\//, "");
     if (
       !s ||
@@ -321,7 +332,8 @@ export function condenseOutput(output: string, maxProblems = 12): Condensed {
   const problems: string[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+    // what counts stands at the beginning; a line can be a whole bundle
+    const l = lines[i].slice(0, 2000);
     if (SUMMARY.test(l.trim()) && summary.length < 4)
       summary.push(l.trim().slice(0, 160));
     const m = l.match(LOCATION);

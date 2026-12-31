@@ -1,3 +1,4 @@
+import { coreStats } from "../../util/coreStats";
 import type { IDE } from "../..";
 import { hashText, withoutBom } from "../../util/textHash";
 import { getFullLanguageName } from "../../util/treeSitter";
@@ -170,6 +171,7 @@ export class SymbolIndexService {
     text: string,
     hash: string,
   ): Promise<AstRecord> {
+    coreStats.cache("symbols of a file", !!entry.ast?.index);
     if (entry.ast?.index) return entry.ast;
     const fresh = await this.once(
       `ast\n${uri}\n${hash}`,

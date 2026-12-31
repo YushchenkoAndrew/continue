@@ -1,5 +1,4 @@
 import { ChatHistoryItem } from "core";
-import { BuiltInToolNames } from "core/tools/builtIn";
 import {
   CUSTOM_TOOL_GROUP,
   CustomToolInfo,
@@ -9,14 +8,10 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { IdeMessengerContext, IIdeMessenger } from "../context/IdeMessenger";
 import { useAppSelector } from "../redux/hooks";
 
-/** Built-in tools that start a process which can take long. */
-const STOPPABLE = new Set<string>([
-  BuiltInToolNames.RunTests,
-  BuiltInToolNames.RunChecks,
-  BuiltInToolNames.RunTerminalCommand,
-]);
-
-/** The user stopped: scripts and test runs that are still going on end now, not at their time limit. */
+/**
+ * The user stopped: scripts, test runs, queries and requests that are still going on end now, not at
+ * their time limit. Core is told of every call that runs; it knows itself what can be ended.
+ */
 export function endCustomTools(
   m: IIdeMessenger,
   history: ChatHistoryItem[],
@@ -25,11 +20,9 @@ export function endCustomTools(
   for (const call of history.flatMap((h) => h.toolCallStates ?? []))
     if (
       (!only || call.toolCallId === only) &&
-      (call.status === "calling"
-        ? // a script, or a call to a server (MCP, HTTP)
-          !!call.tool?.uri || STOPPABLE.has(call.toolCall.function.name)
-        : // waits for the user: what was shown for it can no longer be approved
-          call.status === "generated" && !!call.processedArgs?.plan)
+      (call.status === "calling" ||
+        // waits for the user: what was shown for it can no longer be approved
+        (call.status === "generated" && !!call.processedArgs?.plan))
     )
       m.post("tools/cancel", {
         toolCallId: call.toolCallId,

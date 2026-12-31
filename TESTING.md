@@ -1,3 +1,16 @@
+# Tests of the tools
+
+Every built-in tool gets the same checks, by being in the registry: `core/tools/reliability`.
+
+| File                 | What it checks                                                                                                                                                                                                                                                        |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contract.vitest.ts` | Schema, discovery, permission; an example of each tool runs, in a form the chat can show; one that only reads changes no file; a missing, wrong or unknown argument is said before anything runs; no secret, no internal error, no endless result for any wrong value |
+| `calls.vitest.ts`    | Stop, limits of time, what goes wrong meanwhile (files, branches, network, no folder), many calls at once                                                                                                                                                             |
+| `truth.vitest.ts`    | Answers about this repository against the TypeScript compiler, Git and plain loops. `TRUTH=1` prints precision and recall                                                                                                                                             |
+| `fuzz.vitest.ts`     | Random patches, arguments, names, SQL and CSV with known right answers. `FUZZ=20` makes twenty times as many                                                                                                                                                          |
+
+**A new tool:** add its name, definition, dispatch and implementation as before. Then the contract test fails until `EXAMPLES` in `world.ts` has a valid call of it; with that it gets all checks. `UPDATE_INVENTORY=1 npx vitest run tools/inventory` adds it to the list.
+
 # PR #2 Testing Checklist — Strip Hub/Mission Control Code
 
 ## Critical

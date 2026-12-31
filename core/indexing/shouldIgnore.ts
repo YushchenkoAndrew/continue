@@ -1,9 +1,6 @@
-import ignore from "ignore";
 import type { FileType, IDE } from "../";
 import { findUriInDirs, getUriPathBasename } from "../util/uri";
-import { getGlobalContinueIgArray } from "./continueignore";
-import { defaultIgnoreFileAndDir } from "./ignore";
-import { getIgnoreContext } from "./walkDir";
+import { baseIgnores, getIgnoreContext } from "./walkDir";
 
 /*
     Process:
@@ -24,9 +21,7 @@ export async function shouldIgnore(
     return true;
   }
 
-  const defaultAndGlobalIgnores = ignore()
-    .add(defaultIgnoreFileAndDir)
-    .add(getGlobalContinueIgArray());
+  const defaultAndGlobalIgnores = baseIgnores();
 
   let currentDir = uri;
   let directParent = true;

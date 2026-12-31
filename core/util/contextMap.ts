@@ -5,6 +5,8 @@
  * drift apart. No model is involved anywhere.
  */
 
+import { hasTestName } from "./testFile";
+
 export type FileRole =
   | "controller"
   | "service"
@@ -28,10 +30,7 @@ export interface ContextFile {
 }
 
 const ROLE_BY_SUFFIX: [RegExp, FileRole][] = [
-  [
-    /[.\-_](spec|test)\.[a-z]+$|(^|\/)test_[^/]+\.py$|(^|\/)(__tests__|tests?|e2e|spec)\//i,
-    "test",
-  ],
+  [/(^|\/)(__tests__|tests?|e2e|spec)\//i, "test"],
   [
     /[.\-_]controller\.[a-z]+$|Controller\.(java|kt|cs|php)$|_controller\.(py|rb)$/i,
     "controller",
@@ -54,6 +53,7 @@ const ROLE_BY_SUFFIX: [RegExp, FileRole][] = [
 
 /** Role of a file from its path alone (names and folders carry the convention in most stacks). */
 export function inferRole(path: string): FileRole {
+  if (hasTestName(path)) return "test";
   for (const [re, role] of ROLE_BY_SUFFIX) {
     if (re.test(path)) return role;
   }

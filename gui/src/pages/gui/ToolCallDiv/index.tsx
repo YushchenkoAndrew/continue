@@ -1,6 +1,7 @@
 import { ToolCallState } from "core";
 import { BuiltInToolNames } from "core/tools/builtIn";
 import { memo, useState } from "react";
+import { DataPanel } from "../../../components/data/DataPanel";
 import { useAppSelector } from "../../../redux/hooks";
 import { RootState } from "../../../redux/store";
 import { describeActivity } from "../../../util/toolSummary";
@@ -119,6 +120,15 @@ export const ToolCallDiv = memo(function ToolCallDiv({
     const testResult = toolCallState.output?.find(
       (i) => i.testResult,
     )?.testResult;
+    const view = toolCallState.output?.find((i) => i.view)?.view;
+    // a chart, a report or a table for the user is what was asked for; the rows of a query and links
+    // are there when one opens the call
+    // what was stopped halfway is no result
+    const isResult =
+      toolCallState.status !== "canceled" &&
+      (view?.kind === "chart" ||
+        view?.kind === "report" ||
+        (view?.kind === "table" && !!view.display));
     return (
       <ActivityItem
         tool={tool}
@@ -126,12 +136,16 @@ export const ToolCallDiv = memo(function ToolCallDiv({
         historyIndex={historyIndex}
         defaultOpen={specific}
         always={
-          testResult && (
+          testResult ? (
             <TestResultPanel
               result={testResult}
               stopped={toolCallState.status === "canceled"}
             />
-          )
+          ) : isResult ? (
+            <div className="mt-1.5 min-w-0 pl-5">
+              <DataPanel view={view!} />
+            </div>
+          ) : undefined
         }
       >
         {specific ? (
@@ -139,6 +153,8 @@ export const ToolCallDiv = memo(function ToolCallDiv({
             toolCallState={toolCallState}
             historyIndex={historyIndex}
           />
+        ) : view && !isResult ? (
+          <DataPanel view={view} />
         ) : undefined}
       </ActivityItem>
     );

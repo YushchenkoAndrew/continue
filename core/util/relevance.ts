@@ -30,7 +30,9 @@ export function taskTargets(request: string): TaskTargets {
     .map((m) => m[0].split(/\/[:{$]/)[0].replace(/[.,]$/, ""))
     .filter((e) => !/\.\w{1,5}$/.test(e));
   const files = [
-    ...request.matchAll(/(?:[\w.-]+\/)*[\w-]+(?:\.[\w-]+)*\.[a-z]{1,5}\b/g),
+    ...request.matchAll(
+      /(?<![\w-])(?:[\w.-]+\/){0,30}[\w-]+(?:\.[\w-]+){0,10}\.[a-z]{1,5}\b/g,
+    ),
   ]
     .map((m) => m[0])
     .filter((f) => /\.(\w*[a-z]\w*)$/.test(f) && !/^(e|i)\.\w$/.test(f));

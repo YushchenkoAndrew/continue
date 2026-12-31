@@ -126,6 +126,50 @@ export function describeToolCall(st: ToolCallState): string {
     case T.FetchUrl:
     case T.FetchUrlContent:
       return "Reading a web page";
+    case T.Research:
+      return "Researching on the web";
+    case T.DbConnect:
+      return "Looking at the database connections";
+    case T.DbInspect:
+      return "Inspecting the database";
+    case T.DbFindConfig:
+      return "Looking for the database configuration";
+    case T.DbUseConfig:
+      return "Connecting to the database";
+    case T.DbProject:
+      return "Comparing the database with the project";
+    case T.DbSchematic:
+      return "Looking at the tables for this";
+    case T.SystemInspect:
+      return "Measuring this computer";
+    case T.ProjectInspect:
+      return "Investigating the project";
+    case T.ApiInspect:
+      return "Looking at the API";
+    case T.ApiRequest:
+      return "Sending a request";
+    case T.GitInspect:
+      return "Looking into the history";
+    case T.TestInspect:
+      return "Looking at the test runs";
+    case T.FileInspect:
+      return "Looking at documents";
+    case T.DbQuery:
+      return "Querying the database";
+    case T.DbWrite:
+      return "Changing the database";
+    case T.DataInspect:
+    case T.DataQuery:
+    case T.DataAnalyze:
+      return "Analyzing data";
+    case T.DataChart:
+      return "Drawing a chart";
+    case T.DataTable:
+      return "Making a table";
+    case T.DataReport:
+      return "Writing the report";
+    case T.DataExport:
+      return "Writing a file";
     case T.UpdatePlan:
       return "Updating the plan";
     case T.RunReadScript:

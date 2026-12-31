@@ -10,7 +10,7 @@ import {
 } from "core";
 import { CUSTOM_TOOL_GROUP, FILES_WRITTEN } from "core/tools/custom/types";
 import { normalizeStatus } from "core/tools/memory/plan";
-import { BuiltInToolNames as T } from "core/tools/builtIn";
+import { BuiltInToolNames as T, DATA_TOOL_NAMES } from "core/tools/builtIn";
 import {
   renderChatMessage,
   renderContextItems,
@@ -105,6 +105,7 @@ import {
   openParts,
   setParts,
 } from "core/util/taskParts";
+import { toolsAsked } from "core/capabilities/catalog";
 import { isAskedFor, toolsThatFit } from "core/util/toolBudget";
 import { stripAnsi } from "core/util/ansi";
 import { summaryOf } from "core/tools/verification/testResult";
@@ -2551,16 +2552,25 @@ export function offeredTools(
   /** Missing where neither the config nor the server says it: then nothing is left out on a guess. */
   context: number | undefined,
 ): Tool[] {
-  if (tools.length === 0 || !context) return tools;
+  if (tools.length === 0) return tools;
   const request = history
     .filter((h) => h.message.role === "user")
     .map((h) => renderChatMessage(h.message))
     .join("\n");
-  const used = new Set(
-    history.flatMap((h) =>
-      (h.toolCallStates ?? []).map((c) => c.toolCall.function.name),
-    ),
-  );
+  const calls = history.flatMap((h) => h.toolCallStates ?? []);
+  const used = new Set([
+    ...calls.map((c) => c.toolCall.function.name),
+    // the way for the model to get at tools that are not in the list: exactly those that the answer named
+    ...calls
+      .filter((c) => c.toolCall.function.name === T.FindCapabilities)
+      .flatMap((c) => toolsAsked(c.parsedArgs)),
+    // rows that are kept as a dataset are there to be worked on
+    ...(calls.some(
+      (c) => c.toolCall.function.name === T.DbQuery && c.parsedArgs?.save_as,
+    )
+      ? DATA_TOOL_NAMES
+      : []),
+  ]);
   const before = offered.get(sessionId);
   let list: Tool[];
   let left: string[];
@@ -2571,7 +2581,7 @@ export function offeredTools(
   } else
     ({ tools: list, left } = toolsThatFit(
       tools,
-      context,
+      context ?? Infinity,
       (some) => toolTokens(some) * tokenFactor(),
       request,
       used,

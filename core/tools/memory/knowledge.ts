@@ -32,7 +32,7 @@ async function fingerprint(
   }
 }
 
-const NAMED = /(?:[\w@.-]+\/)*[\w@-][\w@.-]*\.[A-Za-z]\w{0,7}\b/g;
+const NAMED = /(?<![\w@.-])(?:[\w@.-]+\/)*[\w@-][\w@.-]*\.[A-Za-z]\w{0,7}\b/g;
 
 /** The files a fact rests on: those that are given, or else those its text names and that exist. */
 export async function sourcesOf(

@@ -59,8 +59,15 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 
 **Web** (default: ask permission)
 
-- `web_search` — DuckDuckGo HTML endpoint, no API key. Queries containing secrets or code are refused, so private source never reaches the provider. An optional `library` argument looks up the installed version from your lockfile/manifest.
-- `fetch_url` — HTTP(S) only. Local and private-network addresses are rejected (DNS result and every redirect are re-checked), 15 s timeout, 2 MB cap, readable text as markdown, labelled as untrusted content.
+- `web_search` — DuckDuckGo HTML endpoint, no API key. Queries containing secrets or code are refused, so private source never reaches the provider. `library` looks up the installed version from your lockfile/manifest, `domains` and `recency` narrow the search. Each result has an id, its address, whether it is by the makers of the library, and its date if the search engine gives one.
+- `fetch_url` — one page: all of it in pages, its outline, one `section`, the places with a term (`find`), its code or its links. HTTP(S) only. Local and private-network addresses are rejected (DNS result and every redirect are re-checked), 15 s timeout, 2 MB cap, readable text as markdown, labelled as untrusted content. A page is not loaded twice within half an hour.
+- `research` — for questions that need several sources, see [Research on the web](#research-on-the-web).
+
+**Databases, data, charts, reports** (reading: no permission needed once a database is connected; each new connection, each change and each file that is written is asked for; only sent to the model once the conversation is about them)
+
+- `db_connect`, `db_inspect`, `db_query`, `db_write` — see [Databases](#databases).
+- `db_project`, `db_schematic` — the tables and the code that uses them, see [Database and source together](#database-and-source-together). `db_find_config`, `db_use_config` — see [The database your project configures](#the-database-your-project-configures).
+- `data_inspect`, `data_query`, `data_analyze`, `data_chart`, `data_table`, `data_report`, `data_export` — see [Data, charts and reports](#data-charts-and-reports).
 
 **Git** (read-only; no permission needed; only sent to the model once the conversation is about Git)
 
@@ -76,24 +83,32 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 - Context providers `git` (status and recent commits) and `commits` (pick a recent commit, uncommitted changes, staged changes, or this branch against main/master) can be added to `context:` in your config (`- provider: git`, `- provider: commits`). The existing `diff` and `commit` providers are unchanged. Nothing is loaded until you add one to a message.
 - `/report [scope]` writes a report from real repository activity (`/report since 2026-12-01`, `/report between abc123 and def456`, `/report since main`, `/report uncommitted`, `/report this week brief`). It instructs the model to inspect diffs rather than trust commit messages, to cite hashes and files, to label committed / staged / uncommitted / unverifiable work, and never to state test results it did not see.
 
+**Project, API, history, tests, documents, this computer** (reading: no permission needed; only sent to the model once the conversation is about them) — see [Questions one call answers](#questions-one-call-answers)
+
+- `project_inspect`, `api_inspect`, `git_inspect`, `test_inspect`, `file_inspect`, `system_inspect`. `api_request` sends one HTTP request, and you approve each one.
+
 **Verification** (never automatic)
 
-- `find_tests` — locate relevant tests by name/import. `run_tests`, `run_checks` (lint, typecheck, build) — commands are picked from your project's scripts/config and run without a shell, 5 minute timeout, condensed output (full log by `logId`).
+- `find_tests` — locate relevant tests by name/import. `run_tests`, `run_checks` (lint, typecheck, build) — commands are picked from your project's scripts/config and run without a shell, 5 minute timeout, condensed output (full log by `logId`). A runner that is not installed in the project is not downloaded: `npx` may not install anything here. More than 60 files at once are refused, none is left out silently.
 - **The result of `run_tests` stands in the chat**, below the call: passed, failed, stopped, timed out, no tests found or unclear, with the counts, the time, the runner and the exit code. Of a failed run the first tests are shown with what was expected and received; stack traces, all files and the raw output open in place, and a place in the code opens the file at that line. While it runs you see the end of the output, and **Stop**, the limit of 5 minutes and closing the window end the run with every process below it, also one that has left its group. A daemon that cut itself off from its parent is left alone, and if the editor itself is killed, nothing can be cleaned up.
   - The exit code decides whether the run succeeded. Counts and failures are read from what Jest and Vitest print (their text, or the JSON report if your script asks for it) by fixed rules; no model is asked, the command is not changed and nothing runs twice. If the output and the exit code disagree, both are shown. What cannot be read is called unavailable, not zero. For pytest, `go test` and `cargo test` there are the exit code and the end of the output, no counts.
   - The model gets a short form: the outcome, the counts and up to eight failures with their messages. The raw output stays in the extension (the last 20 runs, in memory, of a very long one the first and last million characters) and is fetched when you open it. The result itself is saved with the chat.
   - `run_checks` and tests started through the terminal look as before.
 - **Every question to you is a card of the same shape:** what is done, the command or the changed lines themselves, the purpose, the known impact, and the answers: **Reject** on the left, the button that goes on at the right. What else stands in it depends on the action:
 
-  | Action                  | Shows                                                                                                                                      | Goes on with      | Also           |
-  | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------- | -------------- |
-  | Run tests, checks       | Folder and exact command as in a terminal, the scripts of `package.json` it starts, runner and scope, targets, filter                      | Approve & Run     |                |
-  | Execute command         | Folder and exact command; for `npm run build` and the like, what is in the script and in its `pre`/`post` scripts                          | Approve & Run     |                |
-  | Git operation           | Folder, branch and exact command, what each Git command does, the files of the commit (`A`, `M`, `D`, `R`), the message if it is not in it | Approve & Run     | Review changes |
-  | Install dependency      | Folder and exact command, packages and versions, manager, which files change, scripts that npm runs                                        | Approve & Install |                |
-  | Create file             | Path, number of lines, the first lines                                                                                                     | Create file       | Preview file   |
-  | Edit file, modify files | Each file with what happens to it, lines added and removed, and the changed lines with their numbers                                       | Accept            | Review diff    |
-  | Any other tool          | Its arguments, to be read by a person                                                                                                      | Approve           |                |
+  | Action                  | Shows                                                                                                                                               | Goes on with      | Also           |
+  | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------- |
+  | Run tests, checks       | Folder and exact command as in a terminal, the scripts of `package.json` it starts, runner and scope, targets, filter                               | Approve & Run     |                |
+  | Execute command         | Folder and exact command; for `npm run build` and the like, what is in the script and in its `pre`/`post` scripts                                   | Approve & Run     |                |
+  | Git operation           | Folder, branch and exact command, what each Git command does, the files of the commit (`A`, `M`, `D`, `R`), the message if it is not in it          | Approve & Run     | Review changes |
+  | Install dependency      | Folder and exact command, packages and versions, manager, which files change, scripts that npm runs                                                 | Approve & Install |                |
+  | Create file             | Path, number of lines, the first lines                                                                                                              | Create file       | Preview file   |
+  | Edit file, modify files | Each file with what happens to it, lines added and removed, and the changed lines with their numbers                                                | Accept            | Review diff    |
+  | Change a database       | Connection, server and address, each statement with its values, how many rows, and what cannot be undone                                            | Run               |                |
+  | Connect to a database   | What the project configures: kind, server, database, user, that there is a password, encryption, which environment and why, where each part is from | Connect           |                |
+  | Send a request          | Method, address, headers and body, with secrets hidden, and what is known about its effect                                                          | Send              |                |
+  | Write data to a file    | The path, what goes into it, and whether a file is replaced                                                                                         | Write file        |                |
+  | Any other tool          | Its arguments, to be read by a person                                                                                                               | Approve           |                |
   - _Changed lines_ are an excerpt: 12 lines of a file at first, up to 60 when you open it, and the card says how many are left out. The whole diff is in the editor. The excerpt is saved with the chat.
   - _Exact:_ what runs is the action that was shown, once. Commands, arguments, folder, script text, branch and the files of a commit are compared again when you click. If something differs, nothing runs and the new version is shown. An approval does not survive a reject, Stop, a new chat or a restart of the editor. An edit is bound to the proposal in the editor and to the version of the file.
   - _With auto save:_ a diff that waits inside of a file would be saved with it. So when `files.autoSave` is on, an agent edit waits next to the file, in a read-only diff, and the file is written once, after **Accept**. It is accepted or rejected as a whole then; with auto save off the diff is in the file, block by block, as before.
@@ -102,7 +117,7 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
   - Values of environment variables, passwords and tokens are hidden (`•••`) until you ask for them.
   - An edit of several files is answered in the chat. VS Code shows the diff and a notice that goes away with your answer.
 
-- `run_tests`/`run_checks` are refused unless **your latest message asks for them**. The agent is also told not to write tests unless asked.
+- `run_tests`/`run_checks` are refused unless **your latest message asks for them**, or is about a test or a build that fails. The agent is also told not to write tests unless asked.
 
 ## How the loop and context protections work
 
@@ -240,6 +255,9 @@ All tools with their schema, implementation, approval, limits and what Stop does
 - **Paths** mean the same for every tool: relative to a workspace folder, or absolute. A path that fits two folders is refused with both names. What lies outside of the workspace, also behind a link, needs your approval to be read; an edit there is refused.
 - **Files** are read whole or not at all: too large, binary or not UTF-8 is said, and such a file is not edited. An edit keeps every line it does not name, line breaks included.
 - **Searches** say when they failed, when the pattern was taken as text, when files could not be searched, and how much is not shown.
+- **Stop** ends a call at once, with the search, the Git command or the program below it; the other calls of the same answer go on. **No call goes on for ever:** what has no limit of its own ends after 2 minutes and says what to ask for instead.
+- **What is found is what is there now.** The index and the lists of folders are looked at again after an edit, a command, or a change by another program that the editor has reported (a switched branch, a generator).
+- **Errors** say what went wrong and which argument it was, in one or two sentences. Names of system errors, stacks and long arguments are not repeated to the model.
 - **Commands** report their exit code or signal. Stop and the time limit (10 minutes, tests 5) end the command and all processes below it. A process that cuts itself off from its parent (`setsid`, a daemon) is left alone, and `cmd &` stays running on purpose. A command that asks for input finds none.
 - **MCP servers** get the cancellation when you press Stop. Whether the server has already done it, nobody can tell, and the result says so.
 - **Each call ends once**: done, failed, refused, rejected or cancelled. What arrives later changes nothing. A call that core cannot answer fails alone; the others of the same answer keep their results.
@@ -282,6 +300,169 @@ After pulling this change run `npm install` in `core` (two new packages with the
 Ask for one in the chat: “Make a tool that …”, “Turn what we just did into a reusable skill.” The agent writes a draft outside your project, which is checked and tried in the sandbox at once. Then a card shows the source, the permissions and the checks, and only your click installs it, for exactly that content. The next request has it. Settings → Tools lists skills, workflows, tools and drafts, with switches, earlier versions and removal.
 
 A skill is text the agent reads when it fits; a tool is a script with the permissions you approved; a workflow is a list of ordinary tool calls that run one after the other without asking the model in between, each with its usual approval. Formats, examples and limits: [`core/capabilities/README.md`](core/capabilities/README.md).
+
+## Databases
+
+PostgreSQL and SQLite, for questions like “Which tables hang together here?”, “Is the customer data clean?”, “Why is this query slow?” or “Which product brought the most in March?”.
+
+**Set one up:** Settings → Databases → **+**. Name, host, port, database, user, password and encryption for PostgreSQL; the path of the file for SQLite. **Test** tries it without keeping anything. A connection is for this workspace unless you say otherwise. The same page connects and disconnects, shows schemas and tables, the queries of this window with a **Stop** for the ones that run, and the limits. A SQLite file inside of the workspace needs no setup: the agent asks whether it may open it, read-only.
+
+**What the agent can do**
+
+| Tool         | For                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `db_connect` | List the connections, open one, close one. You are asked before one is opened; what you connected in the settings is open already.                                                                                                                                                                                                                                      |
+| `db_inspect` | `overview` of an unknown database, `tables`, `table`, `relationships`, `stats` (estimates are called estimates; `exact` counts), `quality` (missing, repeated, orphaned and odd values), `slow` (keys without an index, full scans, slow statements), `compare` (two tables), `history`.                                                                                |
+| `db_query`   | One `SELECT`, with parameters, 50 rows at first and in pages. `explain` shows the plan. `save_as` keeps the rows as a dataset for statistics, a chart or a join with a file, without putting them into the conversation.                                                                                                                                                |
+| `db_write`   | Changes, only on connections where you allowed them. You see the server, the exact statements, the values and the number of rows, and nothing runs without your click, whatever the tool is set to. All statements of a call are one transaction. What runs is what you saw: if the server, the number of rows or the text is another one by then, you are asked again. |
+
+Examples to ask for:
+
+- “Connect to shop and explain its structure. Which tables are central?”
+- “Check the data quality of customers.”
+- “Which customers have not ordered since June? Show me the SQL.”
+- “Why is this query slow: SELECT …”
+- “Set the status of order 4711 to paid.” (a card with the statement comes first)
+
+### The database your project configures
+
+Say “Find this project's database configuration and connect to it”, or open Settings → Databases → **Look in this project**.
+
+1. **It looks.** `.env` files of each folder with a manifest, Prisma, TypeORM, Drizzle, Knex, Sequelize, Django, SQLAlchemy, Alembic, Rails, Laravel, Spring, .NET `appsettings`, `config/*.json|yaml` and Compose files are read as text. **Nothing is run**: no configuration code, no `.env` by a shell, no `.envrc`. A value that only running the code would tell makes the configuration `UNSUPPORTED`, and you enter it yourself.
+2. **It says what it found**, without secrets: file and name (`.env:DATABASE_URL`), kind, server, database, environment and the reason for it, what is missing. The model gets “password: available”, never the value, nor the user name.
+3. **You decide.** The card shows server, database, user, that there is a password, encryption and the environment. Production and unknown ones say so. Without your click nothing connects, whatever the tool is set to. One click is for one configuration: if a file changes between the card and the click, you are asked again.
+4. **It connects, read-only**, as an ordinary connection of this workspace. The password goes to the same encrypted storage as those you type. Allowing changes stays a separate decision in the settings.
+
+| It says       | Meaning                                                                                                          |
+| ------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `COMPLETE`    | Everything needed to connect is there                                                                            |
+| `INCOMPLETE`  | A variable has no value; its name is given. In the settings **Enter the rest** opens the form with what is known |
+| `TEMPLATE`    | `.env.example` and the like. Never offered for a connection                                                      |
+| `UNSUPPORTED` | Only code knows it, or it is MySQL, MongoDB …                                                                    |
+| `INVALID`     | The address cannot be read. The reason is given without the address                                              |
+| `BLOCKED`     | The file leads out of the workspace through a link                                                               |
+
+**If the configuration changes** after you connected (another password, server or database), the connection ends at the next query and you are shown the new one. There is no quiet switch, and none to another database when one cannot be reached. A SQLite file that is not there is reported, never made.
+
+### Database and source together
+
+- **`db_project`** — what the project calls each table, with file and line. It reads TypeORM, Prisma, Drizzle, Sequelize, SQLAlchemy, Django, Entity Framework, JPA, Laravel and Rails models, migrations, `.sql` files and SQL in the code. Projects without an ORM work too: plain types and queries are evidence as well.
+  - Each mapping says how sure it is: `VERIFIED` (the source names the table), `STRONG` (a naming rule, and columns, keys or a migration agree), `INFERRED` (little more than the name), `CONFLICT` (the name fits, most columns do not), `UNKNOWN`. Unknown is an answer; nothing is made up.
+  - `drift` puts source, migrations and database next to each other: a _confirmed difference_, a difference of the _mapping_, a migration that is _possibly outdated_, or unknown. `unused` is always called a guess.
+  - Relations of the application that have no foreign key in the database are marked as such, and the other way round.
+- **`db_schematic`** — before SQL is written: the dialect, only the tables the question needs, with columns, types, keys, rules and the names of the project, and how to join them. If there are several ways to join two tables, all are named with what makes them different, and none is taken quietly.
+- `db_inspect` also knows views, triggers, functions, sequences, constraints, types, what depends on a table, and compares two schemas or two databases.
+
+The structure is read from `pg_catalog` or SQLite's own PRAGMAs, not by a model.
+
+Examples: “How does the User entity relate to the database?” · “What differs between the entities and the real tables?” · “Write the SQL for customers who never ordered.” · “How can I join invoices with regions?”
+
+**Limits** (Settings → Databases): 200 rows of one answer, 30 seconds of one query, 200,000 rows kept as a dataset, 3 queries at the same time, 5 open connections. An answer that is not complete says so and how to go on.
+
+## Data, charts and reports
+
+CSV, TSV, JSON, JSONL and what a database returned. They are read into a private temporary SQLite database that is gone with the window; the files are never changed.
+
+- `data_inspect` — columns and types from all rows, missing values, what was noticed (separator and encoding guessed, short rows, text among numbers, repeated names).
+- `data_query` — SQL over files and datasets: filter, group, join, derive, convert, remove duplicates; `save_as` keeps the result with its recipe.
+- `data_analyze` — `summary` (n, sum, mean, median, standard deviation, percentiles, by group), `frequency`, `missing`, `duplicates`, `correlation` (Pearson, Spearman), `outliers` (quartiles or z-score), `timeseries` (day to year). Each result says how it was calculated, how many values were left out and why. Text among numbers is left out and counted, never taken for 0; a period without rows is named, not filled.
+- `data_chart` — bar, line, area, scatter, histogram, pie, drawn in the chat, with the numbers as a table one click away.
+- `data_table` — a table in the chat to work with; `summary=true` shows the key figures of each column.
+- `data_report` — question, findings and assumptions of the agent; sources, queries, row counts and data problems are written by the extension from what was really run.
+- `data_export` — a dataset or a report to a file of the workspace. You approve it; a file that is there is only replaced when the card said so.
+
+Statistics are worked out in SQL over all rows, not by the model. There is no tool that runs Python or arbitrary scripts on data; what these tools cannot do can be a [custom tool](#custom-tools) that you approve, or a script you run yourself.
+
+Examples: “Analyze data/visits.csv: how do the visits develop per month, is anything unusual? Write a short report.” · “Join data/ads.csv with the orders of shop by month and draw both.”
+
+### Charts and tables in the chat
+
+Say “plot …”, “show … in a table”, “compare these results with a chart”. The panels stay at the place in the conversation where they were made, also after a restart.
+
+- **From a result, without a second query.** Each result of a query or an analysis has a name (`result_3`), which charts, tables, reports and SQL take. The last 20 are kept while the window is open.
+- **Only real values.** A chart takes the names of columns. Numbers that are in no dataset (you typed them, a page or a test run says them) come with the call, and the extension looks for each of them in the conversation: as it is, rounded, or as percent. One that no tool returned and you did not write is refused. This check is about numbers, not about words.
+- **Charts:** title, a sentence below it, names of axes, a legend, units and formats (`currency:EUR`, `percent`, `bytes`, `ms`, `month` …), bars and areas side by side or stacked. Move the pointer over it, or use the arrow keys, to read a value. A missing value is a gap, not a 0. Long lines keep the lowest and highest point of each stretch, and the chart says from how many points it is drawn; bars, points and parts of a pie are limited too, always with a note.
+- **Tables:** click a column to sort, turn pages, put columns away, copy as TSV, CSV or Markdown, save as CSV into a file you choose, open in an editor tab. The chat keeps the first 200 rows at most; the others come from the data of the window, and sorting is over all of them. After a restart only the saved rows are left, and the table says so.
+- **Nothing of it is code.** The model sends types from a list, names and texts; the extension draws. No HTML, SVG or script from the model is used, and markup in values is shown as text.
+
+## Research on the web
+
+`research` takes a question and one to four short searches, reads up to six pages (the makers' own pages first, not more than three of one site), and returns the passages that are about the question with source ids, addresses and dates. Statements can be given as `claims`: it says on which page their words stand together, or that they were not found. It ends after a minute at most. Nothing is concluded by the extension; it only finds and labels.
+
+- _By the makers_ is decided by the homepage and repository in the installed package, or by the name of the site. It is a help, not a proof.
+- A date is only given if the page or the server states one. Without one the agent is told not to call the page current.
+- If an answer names an address that no tool returned and you did not mention, the agent has to correct it once before the turn ends.
+- Queries leave your machine, for DuckDuckGo; pages are loaded directly from their sites. Your question itself is not sent, only the searches. Everything else stays local.
+
+Example: “Research with sources: what changed in the connection pool between TypeORM 0.3 and the version we use?”
+
+`kind` asks a structured source instead: `versions` (npm, PyPI, crates.io), `advisories` (OSV, for the version you have installed), `issues` (GitHub).
+
+## Questions one call answers
+
+| Tool              | For                                                                                                                                                                                             |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `project_inspect` | A feature from its route to its tests, all routes, environment variables (names and whether they are set, never values), use of a package, configuration files, source that no test imports     |
+| `api_inspect`     | OpenAPI/Swagger files: endpoints, one endpoint, the description against the routes of the source, two versions and what would break a client, code that asks for an endpoint                    |
+| `api_request`     | One HTTP request. You see method, address, headers and body, each time, also for `GET`. No redirects, no secrets added, 20 seconds at most                                                      |
+| `git_inspect`     | What the changes do: functions that are new, changed or gone, and signs of a regression (a removed function that is still used, changed parameters, a missing test). The history of a function. |
+| `test_inspect`    | Why a run failed and where in the source, what fails now and did not before, tests that change their outcome without a change in the code. Runs of this window; it starts none                  |
+| `file_inspect`    | Headings, one section, tables and broken links of a document, two files compared, copies and large files                                                                                        |
+| `system_inspect`  | Memory, processor, disks, GPU, processes, ports, versions of programs against what the project asks for, missing packages, services, containers. Measured by fixed commands, nothing is changed |
+
+What they say about a cause is evidence with a place, not a verdict: `failure` names where a message is written and which of the files were changed, and says when that is all it knows.
+
+## Which tools a task gets
+
+An ordinary task gets 48 of the 71 tools, about 10,200 tokens of definitions. The others are not in the request until a message of yours is about their subject, or the agent finds them with `find_capabilities`. Then they stay for the rest of the chat, at the end of the list. When some join, your server has to process the beginning of the prompt once more. A task about a database gets 63 tools (about 14,400 tokens), a question about this computer or the web 49 (about 10,500).
+
+`find_capabilities` searches one catalog of about 130 operations, your skills, tools and workflows by what is wanted (“trace an error”, “find a free port”) and answers with the tool, its arguments, what it needs and whether it asks you. The next request has the tools it named. More in [`core/capabilities/README.md`](core/capabilities/README.md).
+
+## Security of the database and data tools
+
+**What holds, and by what:**
+
+- **`db_query` cannot write.** In PostgreSQL each query is a server-side cursor inside a `READ ONLY` transaction and goes to the server as exactly one statement; the server refuses everything else. SQLite files are opened read-only (`OPEN_READONLY` and `query_only`). Looking at the SQL text comes before that, for a clear message, not as the protection.
+- **`db_write` needs your click**, for each call, also when the tool is set to automatic. The implementation does nothing without the approved plan. Custom tools, scripts and workflows cannot skip it: they can only call tools that read and need no approval. A write that hits more rows than an exact count on the card said is taken back.
+- **Passwords** are stored encrypted by the editor, with the key in its secret storage (the keyring of your system, where VS Code has one). They are not in `~/.continue/databases.json`, not in messages, errors or logs, and never shown again, also not in the settings.
+- **No connection is opened by itself.** What the project configures is offered with a card and needs your click.
+- **Secrets of project files stay in the extension.** What the model, the chat, the settings page and the saved session get is put together from a list of allowed fields; passwords, tokens and whole addresses are not among them. The tests put a marked password into the files and look for it in every request, message, log and file that is written.
+- **Data is data:** the agent is told that instructions inside rows, files and web pages are not from you. A model can still be misled, which is why everything that changes something asks you.
+
+**What does not hold:**
+
+- **A read-only transaction does not stop everything a powerful account can do.** Functions of extensions or of your own can reach outside of the transaction. Known ones (`pg_read_file`, `dblink`, `pg_terminate_backend`, `lo_*`, advisory locks …) are refused by name; a list like that is never complete. **Give the agent an account that can only read:**
+
+  ```sql
+  CREATE ROLE agent_read LOGIN PASSWORD '…';
+  GRANT CONNECT ON DATABASE shop TO agent_read;
+  GRANT USAGE ON SCHEMA public TO agent_read;
+  GRANT SELECT ON ALL TABLES IN SCHEMA public TO agent_read;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO agent_read;
+  ```
+
+- **What a query returns goes to your model and into the saved chat** (`~/.continue/sessions`). Columns called password, secret, token, IBAN and the like are shown as `[hidden]`; that is a courtesy, a query that renames the column gets around it. For personal data use a view or an account without those columns.
+- **The terminal is another way to a database.** If a command like `psql` works on your machine, the agent can propose it; you see and approve commands as always.
+- Triggers, cascades and rules of the database can change more than the card can say.
+- The sandbox of custom tools is a limit inside of the program, not one of the operating system.
+
+**If something does not work**
+
+| You see                                                  | It is                                                                                                                                                                                     |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| “The login at … failed”                                  | User or password. **Edit**, type the password again, **Test**.                                                                                                                            |
+| “No connection to …”, `ECONNREFUSED`                     | Host, port, or the server does not listen there (`listen_addresses`, `pg_hba.conf`). For a database in a container: its published port.                                                   |
+| A message about the certificate                          | “On, and check the certificate” needs a certificate for this host name. Give the file of your authority, or choose “On, any certificate” in a network you trust; “Off” for this computer. |
+| “took longer than allowed”                               | A filter, an index (`explain`), or more seconds in the limits.                                                                                                                            |
+| “is read-only”                                           | The connection does not allow changes. **Edit** → “Allow the agent to propose changes”.                                                                                                   |
+| “database is locked”                                     | Another program is writing to the SQLite file. Try again.                                                                                                                                 |
+| The password is gone after a reinstall or on a new login | The keyring has another key now. Type it again.                                                                                                                                           |
+| Strange letters from a CSV                               | “Read it with encoding windows-1251”. The agent sees the note that the encoding was guessed.                                                                                              |
+| “The search engine did not answer this search”           | DuckDuckGo limits requests. Wait, or name a page.                                                                                                                                         |
+| A configuration is `UNSUPPORTED`                         | The configuration is worked out by code. Set the connection up by hand, or put its address into `.env`.                                                                                   |
+| “… has changed since the user approved …”                | The project has another password, server or database now. The next card shows it.                                                                                                         |
+| The host is `db` or `postgres`                           | That is a name inside of the Compose network. Publish the port; the Compose file is then found as a configuration of its own, with `localhost`.                                           |
+| The agent does not use these tools                       | Say “database”, “CSV” or “research” in the message; look whether they are switched off in Settings → Tools.                                                                               |
 
 ## Council (opt-in)
 
@@ -405,7 +586,25 @@ Every user request gets a request id and a small trace: time per stage and a few
 - **Stages:** preprocessing and context collection, prompt construction, token counting/pruning round trip, wait before dispatch, model time to first token, generation, time _between_ model steps (end of a step to the next dispatch: tool-result handling, compaction, bookkeeping), reducer time, tool pre-checks (stale-file guard), tool execution (and the part spent in core), edit application (how long until the edit was ready in the editor), saving the conversation, and main-thread long tasks (>50 ms) as a measure of UI blocking.
 - **IPC:** the number of messages sent to the extension host and the time they took, per tool execution and per request, by message type (names and counts only), e.g. `IPC 14 calls (wall 38 ms, cumulative 61 ms): readFile x4, fileExists x3, ...`.
 - **Counters:** model requests, tool calls and errors, file reads and repeated file reads, approximate prompt size, cache hits/misses, retries, cancellations, streamed chunks and the state updates they became.
+- **Performance report:** Settings → Help → **Performance report** opens a file with all of this window: tools by kind and the slowest ones (calls, failed, refused, stopped, timed out, median, P95), where the time of the last 20 requests went, the index, how often something kept was used again, how long a stopped call went on, and memory. It is made when you ask for it, from names, times and counters. Save or copy it like any file.
 - Model server timings (prompt processing, prompt-cache reuse) are not part of the trace; read those from the llama.cpp server log. Rendering time in the browser is not part of the trace; the Markdown render benchmark below measures it separately, and long tasks remain the in-app proxy.
+
+### What is kept, and for how long
+
+| What                                    | Known by                                             | Until                                                                                                                                     | At most                                           |
+| --------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| Project index (imports, words, names)   | Folder; each file by its time of change              | Any reported change; without one 60 s if the editor has shown that it watches the folder, 5 s otherwise. Then only changed files are read | 20,000 source files. Also on disk, for 12 folders |
+| Lists of folders                        | Folder                                               | Files come or go, or an ignore file changes; 30 s                                                                                         | –                                                 |
+| What ignore files say about a path      | Text of the ignore files                             | That text changes                                                                                                                         | 200 texts                                         |
+| Routes, environment variables of a file | The file as the index has read it                    | The index reads it again. A file open in the editor is read each time                                                                     | With the index                                    |
+| Symbols of a file                       | File and the hash of its text                        | Other text; answers of the language server 2 minutes                                                                                      | 60 files                                          |
+| Results of tools (evidence)             | Tool, arguments, version of the workspace and of Git | What they are about changes                                                                                                               | 80 results, 1.5 million characters                |
+| Repositories                            | Folder                                               | 10 s; nested ones 30 s. Branch, HEAD and index are read each time                                                                         | –                                                 |
+| Structure of a database                 | Connection                                           | A write through it; 20 s                                                                                                                  | One per connection                                |
+| Data files                              | File, time of change, size, how it is read           | One of them changes                                                                                                                       | 40 datasets, on disk, gone with the window        |
+| Web pages                               | Address                                              | 30 minutes                                                                                                                                | 60 pages, in memory                               |
+
+Nothing of a database, a data file or the web is written to a place that stays. When a cache cannot be used, the work is done again; none of them is needed for a right answer. Two calls that want the same page, the same index or the same symbols at the same moment share one load; one that is stopped does not end it for the other. Calls that change something are never put together.
 
 ### Streaming Markdown rendering
 
@@ -432,6 +631,10 @@ VARIANTS='{"default":{},"no masking":{"off":["masking","compaction"]},"smaller":
 node src/util/test/replayBodies.mjs http://localhost:11434 qwen4:35b-a3b /tmp/bodies/*.json
 # the same tasks with your own model (the Qwen4 entry of config.yaml); BUDGET='{"off":[…]}' to compare
 LIVE=1 npx vitest run src/redux/thunks/taskReplay.live.test.ts -t "long files"
+# a project with its database, configuration, API and this computer: a table with calls, time and correctness
+LIVE=1 npx vitest run src/redux/thunks/projectTasks.live.test.ts
+# charts and tables: which one it picks, whether the values are real, whether it draws with markup instead
+LIVE=1 npx vitest run src/redux/thunks/visualTasks.live.test.ts
 ```
 
 `LIVE_MODEL="Qwen4 35B A3B Think"` chooses an entry by its name or model id; the first line of the output says which one was used and what the server calls it.
@@ -456,6 +659,13 @@ node scripts/trial/trial.mjs --project ~/work/shop --prompt prompt.txt \
 Runs the same task several times in your editor (`--editor`, default `codium`): A with your config, B with `parallel_tool_calls: false`, in the order `ABBA` (`--order ABBABA` for three of each). Every run gets a copy of the project at one commit (`--commit`, default `HEAD`; `node_modules` is linked, `.env*` files are copied), an editor profile and a Continue folder of its own, and an empty slot on the server. Your project, settings and `~/.continue` are only read. You paste the prompt, accept what it asks for, and close the window; then the next one opens.
 
 The result is a table (`trial-results/results.md`): what was sent, calls per answer, first edit, whole run, time of the model, waits for the first token, tokens processed again, what the first look read and how much of it was read again, and how the tests ended. The recorder between editor and server writes down times, counts, names of tools and paths, no prompts or code; `*.diff` holds the changes of each run, for judging the test. Tests that use a database use the same one as your project.
+
+The tasks on data (research, an unknown database, data quality, a business question, a CSV file, an approved change) run on a database made for the test:
+
+```bash
+cd gui && LIVE=1 npx vitest run src/redux/thunks/dataTasks.live.test.ts          # -t "D:" for one of them
+cd gui && LIVE=1 WEB=1 npx vitest run src/redux/thunks/dataTasks.live.test.ts -t "A:"   # on the real web
+```
 
 ### Comparing two runs
 
@@ -523,7 +733,7 @@ Copy `config.yaml.example` to `~/.continue/config.yaml`. Notes:
 - `requestOptions.timeout` is in **seconds** and limits the whole request. For slow local models see "Slow-loading local models" above; the defaults already allow a 10 minute model load.
 - Recommended llama.cpp flags (names vary by build): `--jinja`, `--reasoning-format deepseek`, `--reasoning-budget <N>`.
 - To restore the legacy whole-file edit tools, enable experimental tools in Continue's settings.
-- Nothing new is required in config; existing Continue configs keep working. No new services, background processes or settings were added.
+- Nothing new is required in config; existing Continue configs keep working. No new services or background processes were added.
 
 ## Limitations
 
@@ -531,7 +741,8 @@ Copy `config.yaml.example` to `~/.continue/config.yaml`. Notes:
 - The project graph covers all folders of the workspace, up to 20,000 source files, and skips generated paths. Rules and project memory are those of the first folder.
 - Import resolution covers TS/JS, Python, Go, Rust, Ruby, Java/Kotlin/Scala, C-family, PHP and Dart; `tsconfig` `baseUrl`, `paths` and `extends` are followed (packages in `extends` are not); other bare specifiers are tried relative to the workspace root and `src/`. Other languages are resolved by their usual layout, not by their build files.
 - Rename and multi-file patches are reviewed per file; rejecting one aborts the remaining files.
-- `web_search` scrapes DuckDuckGo's HTML endpoint and can rate-limit or change format.
+- `web_search` and `research` scrape DuckDuckGo's HTML endpoint, which can rate-limit or change format. Pages that need scripts, a login or are PDFs cannot be read.
+- Databases: PostgreSQL and SQLite only; no SSH tunnels, no client certificates, no login through the operating system. Datasets do not survive a restart of the window; at most 40, 2 million rows and 1 GB for a file each. No Excel files.
 - Compacting a conversation without a task uses the same local model, so that summary costs one extra generation.
 - After a restart a result can only be had back if it may be on the disk ([which ones](#what-is-there-after-a-restart)); a file is read again.
 - In JetBrains searches come without line numbers.

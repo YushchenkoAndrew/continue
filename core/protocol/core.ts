@@ -1,3 +1,5 @@
+import type { FoundConfig } from "../database/config/types";
+import type { TablePart } from "../datasets/export";
 import type { StartingPoints } from "../tools/projectIndex/startingPoints";
 import type { ServerSupport } from "../llm/serverSupport";
 import {
@@ -20,6 +22,7 @@ import type { ExecutionPlan } from "../tools/approval/plan";
 import type { Approval } from "../tools/approval/registry";
 import type { CustomToolList, CustomToolSource } from "../tools/custom/types";
 import type { ChangeToInspect, InspectedChange } from "../edit/journal/inspect";
+import type { CoreStats } from "../util/coreStats";
 import type { EvidenceVersion } from "../util/evidence";
 import type { RuntimeState } from "../util/runtimeState";
 import type { TaskLedger, TaskSummary } from "../util/taskLedger";
@@ -64,6 +67,14 @@ import type {
   Check,
   Kind,
 } from "../capabilities/types";
+import type {
+  DatabaseInfo,
+  DatabaseLimits,
+  DatabaseProfile,
+  QueryRecord,
+  Cell,
+  TableSummary,
+} from "../database/types";
 import { ContinueErrorReason } from "../util/errors";
 import type { CallFacts } from "../util/toolHealth";
 import type { TaskRef } from "../edit/journal/types";
@@ -421,6 +432,43 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "capabilities/apply": [ChangeRequest & { hash: string }, string];
   "capabilities/validate": [{ kind: Kind; name: string }, Check[]];
   "capabilities/dropDraft": [{ kind: Kind; name: string }, void];
+  /** Connections of the user; the model has no way to send these. A password only ever goes in. */
+  "db/list": [
+    undefined,
+    { connections: DatabaseInfo[]; limits: DatabaseLimits },
+  ];
+  "db/save": [
+    { profile: Partial<DatabaseProfile>; password?: string; here?: boolean },
+    DatabaseProfile,
+  ];
+  "db/test": [{ profile: Partial<DatabaseProfile>; password?: string }, string];
+  "db/remove": [{ id: string }, void];
+  "db/connect": [{ id: string }, string];
+  /** What the project is configured for, without anything secret. `token` stands for what was shown. */
+  "db/found": [
+    undefined,
+    { found: (FoundConfig & { token?: string })[]; notes: string[] },
+  ];
+  "db/useFound": [{ name: string; token: string }, string];
+  "db/disconnect": [{ id: string }, void];
+  "db/use": [{ id: string }, void];
+  "db/tables": [{ id: string }, TableSummary[]];
+  /** Rows of a table in the chat; nothing when its data is gone. */
+  "data/page": [
+    TablePart & { offset: number; limit: number },
+    Cell[][] | undefined,
+  ];
+  /** All rows as text, for a file that the user saves. */
+  "data/text": [
+    TablePart & { names: string[]; format: "csv" | "tsv" },
+    string | undefined,
+  ];
+  "db/table": [{ id: string; schema?: string; name: string }, string];
+  /** How core does, in numbers (see util/diagnostics.ts). */
+  "diagnostics/core": [undefined, CoreStats];
+  "db/history": [undefined, QueryRecord[]];
+  "db/cancel": [{ id: string }, void];
+  "db/limits": [Partial<DatabaseLimits>, void];
   "customTools/list": [undefined, CustomToolList];
   /** `permissions` are the ones the user was shown. */
   "customTools/decide": [

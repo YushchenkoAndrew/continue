@@ -389,6 +389,22 @@ export class VsCodeMessenger {
     this.onWebviewOrCore("showVirtualFile", async (msg) => {
       return ide.showVirtualFile(msg.data.name, msg.data.content);
     });
+    this.onWebview("saveTextAs", async ({ data: { name, text } }) => {
+      const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
+      const uri = await vscode.window.showSaveDialog({
+        // of the name only the name: where it goes is for the user to say
+        ...(folder && {
+          defaultUri: vscode.Uri.joinPath(
+            folder,
+            name.replace(/[\\/:*?"<>|]+/g, " "),
+          ),
+        }),
+        filters: { CSV: ["csv"] },
+      });
+      if (!uri) return undefined;
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(text));
+      return uri.fsPath;
+    });
     this.onWebviewOrCore("openFile", async (msg) => {
       return ide.openFile(msg.data.path);
     });

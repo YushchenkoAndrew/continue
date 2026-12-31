@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import * as path from "node:path";
 
+import { endWithCall } from "core/tools/running";
+
 /** Text and file search over the workspace folders with ripgrep. Without VS Code, for the tests. */
 
 export interface SearchFolder {
@@ -17,13 +19,26 @@ interface Ran {
 
 /** More than this is not worth waiting for: the callers keep a tenth of it. */
 const MAX_OUTPUT = 4_000_000;
+const MAX_MS = 60_000;
 
 /** The pattern itself is wrong. Said so that the search can be made another way. */
 export class PatternError extends Error {}
 
-function run(bin: string, cwd: string, args: string[]): Promise<Ran> {
+function run(
+  bin: string,
+  cwd: string,
+  args: string[],
+  limitMs = MAX_MS,
+): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const p = spawn(bin, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let late = false;
+    // a pattern can take very long, and nobody waits for a search that was stopped
+    const timer = setTimeout(() => {
+      late = true;
+      p.kill();
+    }, limitMs);
+    const over = endWithCall(() => p.kill());
     // a character can be cut in two between two pieces
     const text = new StringDecoder("utf8");
     let output = "";
@@ -41,8 +56,20 @@ function run(bin: string, cwd: string, args: string[]): Promise<Ran> {
     p.stderr.on("data", (data: Buffer) => {
       if (problems.length < 4000) problems += data.toString();
     });
-    p.on("error", reject);
+    p.on("error", (e) => {
+      clearTimeout(timer);
+      over();
+      reject(e);
+    });
     p.on("close", (code) => {
+      clearTimeout(timer);
+      over();
+      if (late)
+        return reject(
+          new Error(
+            `The search took more than ${limitMs / 1000} seconds and was ended. Use a simpler pattern.`,
+          ),
+        );
       if (cut || code === 0 || code === 1)
         return resolve({ output, problems, cut });
       // 2 is for anything: a wrong pattern, or one folder of many that cannot be read

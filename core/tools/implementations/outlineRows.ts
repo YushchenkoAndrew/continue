@@ -1,3 +1,4 @@
+import { isTestPath } from "../../util/testFile";
 import {
   IndexedFile,
   symbolIndex as service,
@@ -41,9 +42,6 @@ function symbolRow({ node, declarations, depth }: OutlineRow): Row {
   };
 }
 
-const TEST_FILE =
-  /(\.|_|-)(test|spec)\.[a-z]+$|(^|\/)(tests?|__tests__|spec)\//i;
-
 export interface FileRows {
   rows: Row[];
   /** complete: every provider that knows the language agreed on all of the file. */
@@ -81,7 +79,7 @@ export function rowsOf(file: IndexedFile, path: string): FileRows {
     rows = headings(lines);
     if (rows.length > 0) coverage = "complete";
   }
-  if (TEST_FILE.test(path)) {
+  if (isTestPath(path)) {
     const tests = testRows(lines);
     if (tests.length > 0) {
       // a provider that lists them as well calls them "describe('…') callback"

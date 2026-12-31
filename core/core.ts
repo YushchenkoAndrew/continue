@@ -27,6 +27,14 @@ import { createNewPromptFileV2 } from "./promptFiles/createNewPromptFile";
 import { inspectChanges } from "./edit/journal/inspect";
 import { pathToFileURL } from "node:url";
 import type { ToolPolicy } from "@continuedev/terminal-security";
+import { cancelWeb } from "./tools/web/pages";
+import { tableText } from "./database/inspect";
+import { choose, findConfigs, tokenOf, useConfig } from "./database/config/use";
+import { DatabaseManager } from "./database/manager";
+import { pageOf, textOf } from "./datasets/export";
+import { limits as databaseLimits, setLimits } from "./database/store";
+import type { DatabaseProfile } from "./database/types";
+import { DatasetStore } from "./datasets/store";
 import { CapabilityManager } from "./capabilities/manager";
 import { CustomToolManager } from "./tools/custom/manager";
 import { getTaskJournal } from "./edit/journal";
@@ -35,7 +43,9 @@ import { BuiltInToolNames } from "./tools/builtIn";
 import { checkCall, runCall } from "./tools/approval/boundary";
 import { Approval, dropPlan } from "./tools/approval/registry";
 import { cancelRemoteCall } from "./tools/callTool";
+import { cancelCall } from "./tools/running";
 import { ChatDescriber } from "./util/chatDescriber";
+import { coreStats } from "./util/coreStats";
 import { compactConversation } from "./util/conversationCompaction";
 import { GlobalContext } from "./util/GlobalContext";
 import historyManager from "./util/history";
@@ -51,6 +61,7 @@ import {
   evidenceVersion,
   setWorkspaceWatched,
   toolChangedWorkspace,
+  watcherReported,
   workspaceChanged,
 } from "./util/workspaceVersion";
 import { editConfigFile, migrateV1DevDataFiles } from "./util/paths";
@@ -962,8 +973,9 @@ export class Core {
 
     on("files/watched", ({ data }) => {
       setWorkspaceWatched(true);
-      if (data?.uris?.length)
-        workspaceChanged(data.uris, data.structure ?? true);
+      if (!data?.uris?.length) return;
+      watcherReported();
+      workspaceChanged(data.uris, data.structure ?? true);
     });
 
     on("files/created", async ({ data }) => {
@@ -1181,13 +1193,86 @@ export class Core {
       CustomToolManager.getInstance().cancel(toolCallId);
       cancelVerification(toolCallId);
       cancelReadScript(toolCallId);
+      cancelWeb(toolCallId);
+      DatabaseManager.getInstance().cancel(toolCallId);
+      DatasetStore.getInstance().cancel(toolCallId);
       cancelRemoteCall(toolCallId);
+      cancelCall(toolCallId);
       void killTerminalProcess(toolCallId);
       const plan = dropPlan(toolCallId);
       if (rejected && plan?.run.by === "capability")
         await CapabilityManager.getInstance().rejected(this.ide, plan.run);
     });
     on("tests/rawOutput", ({ data: { logId } }) => rawTestOutput(logId));
+
+    const databases = DatabaseManager.getInstance();
+    const connected = (id: string) => databases.current(this.ide, id);
+    on("db/list", async () => ({
+      connections: await databases.list(this.ide),
+      limits: databaseLimits(),
+    }));
+    on("db/save", async ({ data: { profile, password, here } }) =>
+      databases.save(
+        this.ide,
+        {
+          ...profile,
+          // with another password it is not what the project says any more
+          ...(password !== undefined && { source: undefined }),
+          workspace: here
+            ? (profile.workspace ?? (await this.ide.getWorkspaceDirs())[0])
+            : undefined,
+        },
+        password,
+      ),
+    );
+    on("db/test", ({ data: { profile, password } }) =>
+      databases.test(this.ide, profile as DatabaseProfile, password),
+    );
+    on("db/remove", ({ data: { id } }) => databases.remove(this.ide, id));
+    on(
+      "db/connect",
+      async ({ data: { id } }) =>
+        (await databases.connect(this.ide, id)).server,
+    );
+    on("data/page", ({ data }) => pageOf(data));
+    on("data/text", ({ data }) => textOf(data));
+    on("diagnostics/core", () => coreStats.snapshot());
+    on("db/found", async () => {
+      const { all, notes } = await findConfigs(this.ide);
+      return {
+        found: all.map(({ shown, settings }) => ({
+          ...shown,
+          ...(settings && { token: tokenOf(settings) }),
+        })),
+        notes,
+      };
+    });
+    on("db/useFound", async ({ data: { name, token } }) => {
+      const { name: as, replaces, config } = await choose(this.ide, name);
+      const c = await useConfig(this.ide, {
+        config: config.shown.name,
+        token,
+        name: as,
+        replaces: replaces?.id,
+      });
+      return c.server;
+    });
+    on("db/disconnect", async ({ data: { id } }) => {
+      await databases.disconnect(id);
+    });
+    on("db/use", ({ data: { id } }) => databases.use(id));
+    on("db/tables", async ({ data: { id } }) =>
+      (await connected(id)).driver.tables(),
+    );
+    on("db/table", async ({ data: { id, ...table } }) => {
+      const t = await (await connected(id)).driver.table(table);
+      return t ? tableText(t) : "It is not there any more.";
+    });
+    on("db/history", () => databases.history());
+    on("db/cancel", ({ data: { id } }) => {
+      databases.cancel(id);
+    });
+    on("db/limits", ({ data }) => setLimits(data));
 
     const capabilities = CapabilityManager.getInstance();
     on("capabilities/list", () => capabilities.list(this.ide));
@@ -1482,7 +1567,7 @@ export class Core {
       workspaceChanged(data.uris, false);
       const diffCache = GitDiffCache.getInstance(getDiffFn(this.ide));
       diffCache.invalidate();
-      walkDirCache.invalidate(); // safe approach for now - TODO - only invalidate on relevant changes
+      for (const uri of data.uris) walkDirCache.saved(uri);
       // cached completions that were generated with a saved file as context are out of date
       void AutocompleteLruCache.get()
         .then((cache) =>

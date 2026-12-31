@@ -121,7 +121,13 @@ export function executionNudge(
     return undefined;
   }
 
-  if (view.implement && view.changes === 0 && nudgesUsed === 0) {
+  // a chart, a table or a report changes nothing, and is what "make a chart" asks for
+  const made = [
+    BuiltInToolNames.DataChart,
+    BuiltInToolNames.DataTable,
+    BuiltInToolNames.DataReport,
+  ].some((t) => usedTool(view.turn, t));
+  if (view.implement && view.changes === 0 && !made && nudgesUsed === 0) {
     return "\n\nThe user asked you to implement this and nothing has been changed yet. Exploring is preparation, not the answer: do not say you are ready and do not ask the user to repeat the request. If the work has several steps, call update_plan, then start step 1 now. If the change already exists, say where. If something is truly missing, say exactly what (or use ask_user).";
   }
   return undefined;

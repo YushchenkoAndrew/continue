@@ -1,3 +1,4 @@
+import { hasTestName } from "../../util/testFile";
 import type { IDE } from "../..";
 import { isTestTask } from "../../util/taskLedger";
 import { extractTaskTerms } from "../../util/taskTerms";
@@ -26,8 +27,6 @@ export interface StartingPoints {
 const COMMIT =
   /\b(?:last|latest|newest|recent|previous|this|my|the)\s+(?:\w+\s+)?commit\b|\bHEAD\b/i;
 const HASH = /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/;
-const SPEC =
-  /[._-](?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py)$/i;
 /** What tests are made of. */
 const SUPPORT =
   /(?:^|[/._-])(?:seeds?|fixtures?|factor(?:y|ies)|mocks?|stubs?|builders?)(?=[/._-])/i;
@@ -190,7 +189,7 @@ export async function supportOf(
     return to.filter(
       (f) =>
         SUPPORT.test(f) &&
-        !SPEC.test(f) &&
+        !hasTestName(f) &&
         f !== spec &&
         (index.importedBy.get(f)?.length ?? 0) <= COMMON,
     );
@@ -228,10 +227,11 @@ export async function startingPoints(
     const found = index.files.filter((f) => f === rel || f.endsWith(`/${rel}`));
     if (found.length === 1) want(found[0], "named in the request");
   }
-  const specs = test ? index.sourceFiles.filter((f) => SPEC.test(f)) : [];
+  const specs = test ? index.sourceFiles.filter((f) => hasTestName(f)) : [];
   if (test) {
     const spec =
-      wanted.find((w) => SPEC.test(w.path))?.path ?? chooseSpec(request, specs);
+      wanted.find((w) => hasTestName(w.path))?.path ??
+      chooseSpec(request, specs);
     if (spec) {
       want(spec, "the tests of what the request is about");
       const about = new Set(wordsOf(request).map(stem));

@@ -49,7 +49,7 @@ export function inspectCode(
   const text = bare(code);
   const wrong: string[] = [];
   const worth: string[] = [];
-  if (/\brequire\s*\(|^\s*import\s|\bimport\s*\(/m.test(text))
+  if (/\brequire\s*\(|^[ \t]*import\s|\bimport\s*\(/m.test(text))
     wrong.push(
       "it imports a module; a tool is one file without dependencies and gets everything from context",
     );

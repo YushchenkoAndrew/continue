@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ProjectFacts, testCommand } from "./verify";
+import {
+  ProjectFacts,
+  sanitizeRelativePaths as paths,
+  testCommand,
+  userRequestedVerification as asked,
+} from "./verify";
 
 const facts = (scripts: Record<string, string>): ProjectFacts => ({
   pkg: { scripts, deps: ["jest"] },
@@ -33,5 +38,32 @@ describe("the command for a test file", () => {
       expect(testCommand(facts(project), [...files])!.label).toBe(
         `npx jest ${files.join(" ")}`,
       );
+  });
+});
+
+it("more files than fit are refused, not left out", () => {
+  const many = Array.from({ length: 61 }, (_, i) => `src/a${i}.spec.ts`);
+  expect(paths(many.slice(0, 60))).toHaveLength(60);
+  expect(() => paths(many)).toThrow(/61 files are more than fit/);
+});
+
+describe("whether the user wants something to be run", () => {
+  it.each([
+    "Investigate the failing test test/fee.test.ts and identify the most likely cause.",
+    "The orders spec fails since yesterday, why?",
+    "fix the 3 failed tests",
+    "why are the unit tests red? they are broken",
+    "The login test is flaky.",
+    "Run the tests again",
+  ])("tests: %s", (t) => expect(asked(t, "tests")).toBe(true));
+  it.each([
+    "Write a test for the price",
+    "Explain how the tests are organised",
+    "The request fails with a 500, find out why",
+    "Implement the feature and explain it",
+  ])("no tests: %s", (t) => expect(asked(t, "tests")).toBe(false));
+  it("checks: a build that fails", () => {
+    expect(asked("the build fails after my change", "checks")).toBe(true);
+    expect(asked("the build fails after my change", "tests")).toBe(false);
   });
 });

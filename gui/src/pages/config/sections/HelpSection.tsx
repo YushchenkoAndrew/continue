@@ -1,10 +1,14 @@
 import {
+  ChartBarIcon,
   DocumentArrowUpIcon,
   LinkIcon,
   NumberedListIcon,
   PaintBrushIcon,
   TableCellsIcon,
 } from "@heroicons/react/24/outline";
+import { diagnosticsReport } from "core/util/diagnostics";
+import { perf } from "core/util/perfTrace";
+import { toolHealth } from "core/util/toolHealth";
 import { useContext, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import Shortcut from "../../../components/gui/Shortcut";
@@ -14,6 +18,7 @@ import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
 import { setOnboardingCard } from "../../../redux/slices/uiSlice";
 import { saveCurrentSession } from "../../../redux/thunks/session";
 import { isJetBrains } from "../../../util";
+import { getLocalStorage } from "../../../util/localStorage";
 import { ROUTES } from "../../../util/navigation";
 import { ConfigHeader } from "../components/ConfigHeader";
 import { ConfigRow } from "../components/ConfigRow";
@@ -170,6 +175,23 @@ export function HelpSection() {
     }
   };
 
+  const openDiagnostics = async () => {
+    const core = await ideMessenger.request("diagnostics/core", undefined);
+    const memory = (performance as { memory?: { usedJSHeapSize: number } })
+      .memory;
+    await ideMessenger.request("showVirtualFile", {
+      name: "continue-performance.md",
+      content: diagnosticsReport({
+        version: getLocalStorage("extensionVersion") ?? "unknown",
+        at: new Date(),
+        sessions: toolHealth.all(),
+        traces: perf.all(),
+        core: core.status === "success" ? core.content : undefined,
+        ...(memory && { chatHeap: Math.round(memory.usedJSHeapSize / 1e6) }),
+      }),
+    });
+  };
+
   return (
     <div className="flex flex-col">
       <ConfigHeader title="Help Center" />
@@ -212,6 +234,13 @@ export function HelpSection() {
                     onClick={handleViewSessionData}
                   />
                 )}
+
+              <ConfigRow
+                title="Performance report"
+                description="How long tools and requests took, what failed, caches and memory. Opens as a file; it has no prompts, code or data"
+                icon={ChartBarIcon}
+                onClick={openDiagnostics}
+              />
 
               <ConfigRow
                 title="Quickstart"

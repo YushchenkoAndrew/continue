@@ -134,6 +134,8 @@ export function verificationRefusal(
     if (userRequestedVerification(left, kind)) return undefined;
     if (left !== said) break;
   }
+  if (kind === "find-tests")
+    return "Not looked up: the user's request is not about tests. Go on without them.";
   if (kind !== "tests") return NOT_REQUESTED_MESSAGE;
   const own = [
     ...new Set([
@@ -421,7 +423,8 @@ export const callToolById = createAsyncThunk<
             newArgs: {
               ...toolCallState.processedArgs,
               plan: result.content.ask,
-              planChanged: true,
+              // nobody has seen another one when it was to run without asking
+              planChanged: !isAutoApproved,
             },
           }),
         );
@@ -429,6 +432,13 @@ export const callToolById = createAsyncThunk<
           setToolGenerated({ toolCallId, tools: state.config.config.tools }),
         );
         runtimeToolEvent(state.session.id, getState().session.history);
+        if (isAutoApproved) {
+          // the turn has to wait for the user after all
+          const { id, history } = getState().session;
+          dispatch(setInactive());
+          runtimeTurnEnded(id, history, "approval");
+          taskTurnEnded(id, "approval");
+        }
         return;
       } else {
         if (typeof result.content.durationMs === "number") {

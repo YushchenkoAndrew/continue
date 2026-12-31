@@ -185,3 +185,6 @@ keys
 *.rej
 
 trial-results/
+
+# built by core/bench/tools/bench.mjs
+core/bench/tools/.run*

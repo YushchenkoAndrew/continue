@@ -32,7 +32,7 @@ export function extractTaskTerms(task: string): {
   paths: string[];
   identifiers: string[];
 } {
-  const paths = [...task.matchAll(/[\w@./-]+\.[a-z]{1,5}\b/gi)]
+  const paths = [...task.matchAll(/(?<![\w@./-])[\w@./-]+\.[a-z]{1,5}\b/gi)]
     .map((m) => m[0])
     .filter(
       (p) =>

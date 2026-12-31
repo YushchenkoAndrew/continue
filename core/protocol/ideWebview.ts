@@ -61,6 +61,8 @@ export type ToIdeFromWebviewProtocol = ToIdeFromWebviewOrCoreProtocol & {
   replaceSymbolAtCursor: [{ text: string; task?: TaskRef }, void];
   applyDiffBlock: [{ text: string; filepath?: string; task?: TaskRef }, void];
   copyText: [{ text: string }, void];
+  /** Into a file that the user chooses; its path, or nothing when the user did not. */
+  saveTextAs: [{ name: string; text: string }, string | undefined];
   "jetbrains/isOSREnabled": [undefined, boolean];
   "jetbrains/onLoad": [
     undefined,

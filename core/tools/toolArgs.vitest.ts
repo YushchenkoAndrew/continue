@@ -66,7 +66,7 @@ describe("every registered tool", () => {
         expect(
           ["string", "number", "boolean", "array", "object"],
           `${name}.${arg}`,
-        ).toContain(s.type);
+        ).toEqual(expect.arrayContaining([s.type].flat()));
         if (s.type === "array")
           expect(s.items?.type, `${name}.${arg} items`).toBeTruthy();
         if (s.enum) expect(Array.isArray(s.enum), `${name}.${arg}`).toBe(true);
@@ -246,4 +246,24 @@ describe("what a value can only mean is taken, the rest is refused", () => {
       /no argument `encoding`.*does not take it into account/,
     );
   });
+});
+
+it("the tools that look into something take the names that models use for it", () => {
+  const tool = (name: string) =>
+    getBaseToolDefinitions().find((t) => t.function.name === name)!;
+  const args = (name: string, given: Record<string, unknown>) =>
+    checkArgs(tool(name), given).args;
+  expect(args("system_inspect", { what: "ports", port: 3000 })).toEqual({
+    what: "ports",
+    ports: [3000],
+  });
+  expect(args("db_project", { what: "table", model: "Order" })).toEqual({
+    what: "table",
+    table: "Order",
+  });
+  expect(args("test_inspect", { what: "error", error: "x" })).toEqual({
+    what: "error",
+    text: "x",
+  });
+  expect(() => args("system_inspect", { what: "everything" })).toThrow(/what/);
 });

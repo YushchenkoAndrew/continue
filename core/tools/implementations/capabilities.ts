@@ -1,6 +1,20 @@
 import { randomBytes } from "node:crypto";
 import type { ToolImpl } from ".";
-import type { ContextItem, IDE } from "../..";
+import type { ContextItem, IDE, Tool } from "../..";
+import {
+  ABOUT,
+  callText,
+  CATALOG_VERSION,
+  CATEGORIES,
+  Category,
+  Operation,
+  operationNamed,
+  OPERATIONS,
+  operationsOf,
+  permissionOf,
+  rank,
+  toolsAsked,
+} from "../../capabilities/catalog";
 import { guideFor } from "../../capabilities/guide";
 import {
   CapabilityManager,
@@ -17,7 +31,8 @@ import { describeStep, renderRun } from "../../capabilities/workflowRun";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { loadTask, workspaceIdentity } from "../../util/taskStore";
 import type { PlanDraft } from "../approval/registry";
-import { BuiltInToolNames } from "../builtIn";
+import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
+import { CUSTOM_TOOL_GROUP } from "../custom/types";
 import { getStringArg } from "../parseArgs";
 import { readBudgetChars } from "./readBudget";
 
@@ -47,6 +62,45 @@ const HOW: Record<Kind, string> = {
   workflow: "run_workflow",
 };
 
+const HOW_TO_CALL =
+  "Call the tool, not the operation; name=… shows one with its arguments.";
+const operationLine = (o: Operation) =>
+  `- ${o.name}: ${o.does}. → ${callText(o)}${permissionOf(o.tool) === "Read-only" ? "" : ` [${permissionOf(o.tool)}]`}`;
+
+/** One operation, or a tool with all of its operations: with the arguments, limits and permission. */
+function builtIn(name: string, tools: Tool[]): string | undefined {
+  const o = operationNamed(name);
+  const tool = tools.find((t) => t.function.name === (o?.tool ?? name));
+  if (!tool || (!o && operationsOf(name).length === 0)) return undefined;
+  const about = ABOUT[tool.function.name];
+  const more = operationsOf(tool.function.name).filter((x) => x !== o);
+  return [
+    ...(o
+      ? [
+          `${o.name} (${o.category}): ${o.does}.`,
+          `Call: ${callText(o)}`,
+          `When: ${o.words.split(" ").slice(0, 12).join(", ")}`,
+          ...(o.not ? [`Not for: ${o.not}`] : []),
+          ...(o.returns ? [`Returns: ${o.returns}`] : []),
+        ]
+      : []),
+    `Tool ${tool.function.name}: ${tool.function.description}`,
+    `Arguments: ${JSON.stringify(tool.function.parameters)}`,
+    `Permission: ${permissionOf(tool.function.name)}; ${tool.defaultToolPolicy === "allowedWithoutPermission" ? "runs without asking" : "the user is asked"}`,
+    ...(about
+      ? [
+          `Side effects: ${about.effects}`,
+          `Limits: ${about.limits}`,
+          ...(about.needs ? [`Needs: ${about.needs}`] : []),
+        ]
+      : []),
+    `Built in, version ${CATALOG_VERSION}, available`,
+    ...(more.length > 0
+      ? [`The same tool does: ${more.map((x) => x.name).join(", ")}`]
+      : []),
+  ].join("\n");
+}
+
 export const findCapabilitiesImpl: ToolImpl = async (args, extras) => {
   const kind = args.kind as Kind | undefined;
   if (args.guide) {
@@ -56,6 +110,30 @@ export const findCapabilitiesImpl: ToolImpl = async (args, extras) => {
     return [
       item(`How to write a ${args.guide}`, guideFor(args.guide)),
       ...(done ? [item("What was done in this task", done)] : []),
+    ];
+  }
+  const has = (tool: string) =>
+    extras.config.tools.some((t) => t.function.name === tool);
+  if (typeof args.name === "string" && !kind) {
+    const text = builtIn(args.name.trim(), extras.config.tools);
+    if (text) return [item(args.name.trim(), text)];
+  }
+  if (typeof args.category === "string" && args.category) {
+    if (!(args.category in CATEGORIES))
+      throw wrong(
+        `\`category\` is one of ${Object.keys(CATEGORIES).join(", ")}.`,
+      );
+    return [
+      item(
+        `Capabilities: ${args.category}`,
+        [
+          CATEGORIES[args.category as Category],
+          ...OPERATIONS.filter(
+            (o) => o.category === args.category && has(o.tool),
+          ).map(operationLine),
+          HOW_TO_CALL,
+        ].join("\n"),
+      ),
     ];
   }
   const { capabilities, drafts } = await manager().list(extras.ide);
@@ -110,6 +188,23 @@ export const findCapabilitiesImpl: ToolImpl = async (args, extras) => {
   const found = query
     ? await manager().search(extras.ide, query, kind)
     : capabilities.filter((c) => !kind || c.kind === kind);
+  const built = query && !kind ? rank(query).filter((x) => has(x.op.tool)) : [];
+  const now = query && !kind ? toolsAsked({ query }).filter(has) : [];
+  // of servers and extensions: they are in the list of the model already
+  const words = query
+    .toLowerCase()
+    .split(/\W+/)
+    .filter((w: string) => w.length > 3);
+  const others = extras.config.tools.filter(
+    (t) =>
+      t.group !== CUSTOM_TOOL_GROUP &&
+      t.group !== BUILT_IN_GROUP_NAME &&
+      words.some((w: string) =>
+        `${t.function.name} ${t.function.description}`
+          .toLowerCase()
+          .includes(w),
+      ),
+  );
   const own = drafts.filter((d) => (!kind || d.kind === kind) && !query);
   const usable = KINDS.filter((k) =>
     found.some((c) => c.kind === k && c.status === "ready"),
@@ -118,11 +213,37 @@ export const findCapabilitiesImpl: ToolImpl = async (args, extras) => {
     item(
       "Capabilities",
       [
+        ...(built.length > 0
+          ? [
+              "Built-in:",
+              ...built.map((x) => operationLine(x.op)),
+              `In your list from now on: ${now.join(", ")}. ${HOW_TO_CALL}`,
+              "",
+            ]
+          : []),
         found.length > 0
           ? found.slice(0, 30).map(line).join("\n")
           : query
-            ? `Nothing fits "${query}". There are ${capabilities.length} in all; the built-in tools are not listed here.`
+            ? `${built.length > 0 ? "No skill, custom tool or workflow" : "Nothing"} fits "${query}".${built.length > 0 ? "" : ` Search with other words, or look at a category: ${Object.keys(CATEGORIES).join(", ")}. If it is really missing and wanted more than once, draft_capability can make it; the user decides about installing it.`}`
             : "There are no skills, custom tools or workflows yet.",
+        ...(others.length > 0
+          ? [
+              "From servers and extensions, in your list already:",
+              ...others
+                .slice(0, 8)
+                .map(
+                  (t) =>
+                    `- ${t.function.name} [${t.group}]: ${(t.function.description ?? "").replace(/\s+/g, " ").slice(0, 140)}`,
+                ),
+            ]
+          : []),
+        ...(query || kind
+          ? []
+          : [
+              "",
+              "Built-in, by category (category=… lists the operations, query=… searches them):",
+              ...Object.entries(CATEGORIES).map(([k, v]) => `- ${k}: ${v}`),
+            ]),
         ...(found.length > 30
           ? [`${found.length - 30} more; search with query.`]
           : []),

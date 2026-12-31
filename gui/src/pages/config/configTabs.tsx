@@ -6,10 +6,12 @@ import {
   DocumentIcon,
   PencilIcon,
   QuestionMarkCircleIcon,
+  TableCellsIcon,
   WrenchScrewdriverIcon,
 } from "@heroicons/react/24/outline";
 import { ConfigSection } from "./components/ConfigSection";
 import { ConfigsSection } from "./sections/ConfigsSection";
+import { DatabasesSection } from "./sections/DatabasesSection";
 import { HelpSection } from "./sections/HelpSection";
 import { IndexingSettingsSection } from "./sections/IndexingSettingsSection";
 import { ModelsSection } from "./sections/ModelsSection";
@@ -67,6 +69,18 @@ export const topTabSections: TabSection[] = [
           </ConfigSection>
         ),
         icon: <PencilIcon className="xs:h-4 xs:w-4 h-3 w-3 flex-shrink-0" />,
+      },
+      {
+        id: "databases",
+        label: "Databases",
+        component: (
+          <ConfigSection>
+            <DatabasesSection />
+          </ConfigSection>
+        ),
+        icon: (
+          <TableCellsIcon className="xs:h-4 xs:w-4 h-3 w-3 flex-shrink-0" />
+        ),
       },
       {
         id: "tools",
