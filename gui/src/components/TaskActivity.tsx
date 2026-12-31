@@ -9,6 +9,7 @@ import {
   TaskSummary,
   notOnDisk,
 } from "core/util/taskLedger";
+import { currentPart, partDoubt, showHandoff } from "core/util/taskParts";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { IdeMessengerContext } from "../context/IdeMessenger";
 import useCopy from "../hooks/useCopy";
@@ -42,7 +43,8 @@ function headline(t: TaskLedger, looping: boolean): string {
     return (
       STATUS[t.status] ?? (t.status === "active" ? "Answering" : "Waiting")
     );
-  return STATUS[t.status] ?? STAGE[stageOf(t)];
+  const part = currentPart(t);
+  return `${STATUS[t.status] ?? STAGE[stageOf(t)]}${part ? ` · part ${t.parts!.indexOf(part) + 1} of ${t.parts!.length}` : ""}`;
 }
 
 function Row({
@@ -76,6 +78,20 @@ function Details({ t, sessionId }: { t: TaskLedger; sessionId: string }) {
   return (
     <div className="max-h-56 overflow-y-auto px-3 pb-2">
       <Row label="Task">{t.deliverable}</Row>
+      {t.parts && (
+        <Row label="Parts">
+          {t.parts.map((p) => {
+            const doubt = p.state === "done" ? partDoubt(t, p) : undefined;
+            return (
+              <div key={p.id} title={showHandoff(p, true)}>
+                {doubt ? "?" : { done: "✓", active: "▸", open: "·" }[p.state]}{" "}
+                {p.title}
+                {doubt && <span className="text-warning"> {doubt}</span>}
+              </div>
+            );
+          })}
+        </Row>
+      )}
       {open.length > 0 && <Row label="Open">{open.slice(0, 4).join("; ")}</Row>}
       <Row label="Changed">
         {changed.join(", ") || "nothing yet"}

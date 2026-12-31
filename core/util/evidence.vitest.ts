@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { formatNumberedLines } from "../tools/implementations/readBudget";
 import {
+  comparedWith,
   CallContext,
   EvidenceRegistry,
   operationKey,
@@ -351,5 +352,30 @@ describe("EvidenceRegistry", () => {
     expect(summarizeResult("git_log", {}, search(log))).toBe(
       "2 commits, newest 0123456789 fix: output format",
     );
+  });
+});
+
+describe("comparedWith", () => {
+  const block = (f: string, n = 1) =>
+    `./${f}\n${n}: const answer = "${"x".repeat(400)}";\n`;
+  const all = ["a.ts", "b.ts", "c.ts", "d.ts"];
+  const before = `"answer": 4 matches in 4 files\n${all.map((f) => block(f)).join("\n")}`;
+
+  it("names what is as before, what is gone and shows what is different", () => {
+    const after = `"answer": 4 matches in 4 files\n${[block("a.ts"), block("b.ts"), block("c.ts"), block("e.ts", 7)].join("\n")}`;
+    const text = comparedWith(before, after, "E3")!;
+    expect(text).toContain("as in E3: a.ts, b.ts, c.ts");
+    expect(text).toContain("no longer in it: d.ts");
+    expect(text).toContain("./e.ts\n7: const answer");
+    expect(text.length).toBeLessThan(after.length / 2);
+  });
+
+  it("a line that moved is different, and little that is the same is not worth it", () => {
+    const moved = `head\n${all.map((f) => block(f, 2)).join("\n")}`;
+    expect(comparedWith(before, moved, "E3")).toBeUndefined();
+    expect(comparedWith("./a.ts\n1: x", "./a.ts\n1: x", "E3")).toBeUndefined();
+    expect(
+      comparedWith(before, "The search returned no results.", "E3"),
+    ).toBeUndefined();
   });
 });

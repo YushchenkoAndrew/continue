@@ -243,6 +243,14 @@ it("the reason is what the agent said, or the step of its plan, never made up", 
     text: "Run the new test",
     from: "plan",
   });
+  // a step that was put back, because nothing showed it, is not what the run is for
+  const two = JSON.parse(
+    JSON.stringify(planned).replace(
+      "Progress: ",
+      "[~] 1. Read how the tests are written\\nProgress: ",
+    ),
+  );
+  expect(reasonFor(two, call, "tests").text).toBe("Run the new test");
 }, 30_000);
 
 it("the reason of the call is shown, and is not a part of what is asked for", async () => {

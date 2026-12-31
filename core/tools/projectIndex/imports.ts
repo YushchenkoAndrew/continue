@@ -5,6 +5,25 @@ import { aliasTargets, type TsConfig } from "./tsPaths";
 export interface RawImport {
   spec: string;
   line: number; // 1-based
+  /** Names in braces, as they are called in the other file; missing where the statement has none. */
+  names?: string[];
+}
+
+/** `{ a, type B, c as d }`: a, B, c. */
+function bracedNames(statement: string): string[] | undefined {
+  const braces = /\{([^}]*)\}/.exec(statement);
+  if (!braces) return undefined;
+  const names = braces[1]
+    .split(",")
+    .map(
+      (n) =>
+        n
+          .trim()
+          .replace(/^type\s+/, "")
+          .split(/\s+as\s+/)[0],
+    )
+    .filter((n) => /^[\w$]+$/.test(n));
+  return names.length > 0 ? names.slice(0, 60) : undefined;
 }
 
 const JS_EXT = [
@@ -59,11 +78,17 @@ export function extractImports(content: string, path: string): RawImport[] {
       /(?:^|[;\s])(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']\s*\)|\bimport\(\s*["']([^"']+)["']\s*\)/g;
     // multi-line `import {\n a,\n} from "x"` is handled by scanning the whole text
     let m: RegExpExecArray | null;
+    let line = 1;
+    let counted = 0;
     while ((m = re.exec(content))) {
       const spec = m[1] ?? m[2] ?? m[3];
       const lead = m[0].length - m[0].replace(/^[;\s]+/, "").length; // leading separator is not part of the statement
-      const line = content.slice(0, m.index + lead).split("\n").length;
-      push(spec, line - 1);
+      // counted on from the last one: a file with many imports is not read again for each
+      for (let i = counted; i < m.index + lead; i++)
+        if (content.charCodeAt(i) === 10) line++;
+      counted = Math.max(counted, m.index + lead);
+      const names = m[1] ? bracedNames(m[0]) : undefined;
+      out.push({ spec, line, ...(names && { names }) });
     }
     return out;
   }

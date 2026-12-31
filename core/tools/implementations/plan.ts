@@ -151,6 +151,15 @@ export const updatePlanImpl: ToolImpl = async (args, extras) => {
       };
     }
   }
+  const parts = Array.isArray(args?.parts) ? args.parts.length : 0;
+  if (steps.length === 0 && parts > 1)
+    return [
+      {
+        name: "Plan",
+        description: "Parts of the task",
+        content: `${parts} parts noted. Now send the steps of the first one.`,
+      },
+    ];
   if (steps.length === 0)
     throw new Error("No plan yet: pass steps to create one.");
 

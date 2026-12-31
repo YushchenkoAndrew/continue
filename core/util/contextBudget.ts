@@ -24,6 +24,8 @@ export const BUDGET_STAGES = [
   "start",
   /** the state leaves out what the request shows anyway */
   "short",
+  /** results that may be on the disk are kept with the task and compared after a restart */
+  "keep",
 ] as const;
 export type BudgetStage = (typeof BUDGET_STAGES)[number];
 
@@ -115,6 +117,27 @@ export function limitAt(
 ): number {
   const room = Math.max(context * LEAST_ROOM, context - budget.reserve - fixed);
   return Math.min(context, fixed + share * room);
+}
+
+/** Never more than this share is kept free, however long the answers are. */
+const MOST_RESERVE = 0.25;
+
+/**
+ * Room for the answer, as long as the answers of this model really are. A model that thinks for 9,000
+ * tokens fills a reserve of 8,000 and is cut off in the middle; what is set in config.yaml stays.
+ */
+export function withReserveFor(
+  budget: ContextBudget,
+  context: number,
+  longestAnswer: number,
+  config: ContextBudgetConfig = {},
+): ContextBudget {
+  if (config.reserve !== undefined || !(longestAnswer > 0)) return budget;
+  const wanted = Math.min(
+    Math.round(longestAnswer * 1.15),
+    Math.round(context * MOST_RESERVE),
+  );
+  return wanted > budget.reserve ? { ...budget, reserve: wanted } : budget;
 }
 
 export function contextBudget(

@@ -68,6 +68,7 @@ const WORKSPACE_TOOLS = new Set<string>([
   T.ProjectMap,
   T.DependencyGraph,
   T.FindTests,
+  T.RunReadScript,
 ]);
 const GIT_HISTORY = new Set<string>([
   T.GitLog,
@@ -86,6 +87,36 @@ const HASH = /^[0-9a-f]{7,64}$/i;
 const ofHead = (rev: unknown) =>
   !rev || /^(HEAD|@)([~^]\d*)*$/.test(String(rev));
 const GIT_TREE = new Set<string>([T.GitStatus, T.ViewDiff]);
+
+/**
+ * Of these tools results may be on the disk with the task (see evidenceStore.ts): no text of files,
+ * nothing that a command, a tool of the user, an MCP server or the web returned.
+ */
+export const KEPT_ON_DISK = new Set<string>([
+  T.GrepSearch,
+  T.FileGlobSearch,
+  T.LSTool,
+  T.CodebaseTool,
+  T.FileOutline,
+  T.FindDefinition,
+  T.FindReferences,
+  T.GetTypeDefinition,
+  T.GetImplementations,
+  T.GetCallHierarchy,
+  T.ProjectMap,
+  T.DependencyGraph,
+  T.FindTests,
+  T.GitLog,
+  T.GitShow,
+  T.GitDiff,
+  T.GitChangedFiles,
+  T.GitBranches,
+  T.GitFileHistory,
+  T.GitSearchCommits,
+  T.GitBlame,
+  T.GitStatus,
+  T.RunTests,
+]);
 
 /** What a call's result depends on, or undefined when results must never be reused. */
 export function scopeOf(tool: string, args: any): VersionScope | undefined {
@@ -310,6 +341,52 @@ function searchedFiles(content: string): Map<string, number> {
     }
   }
   return files;
+}
+
+/** Less than this is not worth a reference. */
+const MIN_SAVED = 1200;
+/**
+ * The same search again after files changed: what is different from the earlier result, by file, when
+ * most of it is as it was. The new result stays complete in the registry.
+ */
+export function comparedWith(
+  before: string,
+  after: string,
+  ref: string,
+): string | undefined {
+  const blocks = (s: string) => {
+    const [head, ...rest] = s.split(/^(?=\.\/\S)/m);
+    return {
+      head,
+      files: new Map(
+        rest.map((b) => {
+          const end = b.indexOf("\n");
+          return [b.slice(2, end < 0 ? undefined : end), b.trimEnd()] as const;
+        }),
+      ),
+    };
+  };
+  const old = blocks(before);
+  const now = blocks(after);
+  const same = [...now.files].filter(([f, b]) => old.files.get(f) === b);
+  const saved = same.reduce((n, [f, b]) => n + b.length - f.length, 0);
+  if (saved < MIN_SAVED || saved < after.length / 2) return undefined;
+  const gone = [...old.files.keys()].filter((f) => !now.files.has(f));
+  const other = [...now.files].filter(([f, b]) => old.files.get(f) !== b);
+  return [
+    now.head.trimEnd(),
+    `Compared with ${ref}, the same search before files changed:`,
+    `as in ${ref}: ${same
+      .slice(0, 12)
+      .map(([f]) => f)
+      .join(", ")}${same.length > 12 ? `, and ${same.length - 12} more` : ""}`,
+    ...(gone.length > 0 ? [`no longer in it: ${gone.join(", ")}`] : []),
+    ...(other.length > 0
+      ? ["different or new:", ...other.map(([, b]) => b)]
+      : ["nothing is different"]),
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /** One line on what a call established. Paths, counts and Git subjects; never source text. */

@@ -1,8 +1,40 @@
 import { ToolImpl } from ".";
-import { RangeInFile } from "../..";
+import { ContextItem, RangeInFile, ToolExtras } from "../..";
 import { retrieveContextItemsFromEmbeddings } from "../../context/retrieval/retrieval";
+import { fuseHits } from "../projectIndex/fuse";
+import { getProjectIndexes, toRelative } from "../projectIndex/projectIndex";
+import { rankFiles } from "../projectIndex/rank";
+import { mapTokens, taskMap } from "../projectIndex/taskMap";
 import { getStringArg } from "../parseArgs";
 import { readBudgetChars } from "./readBudget";
+
+/** The same order as in the prepared context, and not everything from one file. */
+async function inCommonOrder(
+  query: string,
+  results: ContextItem[],
+  extras: ToolExtras,
+): Promise<ContextItem[]> {
+  try {
+    const indexes = await getProjectIndexes(extras.ide);
+    const pathOf = (r: ContextItem) => {
+      const uri = r.uri?.type === "file" ? r.uri.value : "";
+      for (const i of indexes) {
+        const rel = toRelative(i, uri);
+        if (rel !== uri) return rel;
+      }
+      return uri;
+    };
+    // the first item can be an instruction and no code
+    const code = results.filter((r) => r.uri?.type === "file");
+    const rest = results.filter((r) => r.uri?.type !== "file");
+    const ranking = rankFiles(indexes, query, {
+      semantic: code.map((r) => ({ path: pathOf(r) })),
+    });
+    return [...rest, ...fuseHits(code, pathOf, ranking).hits];
+  } catch {
+    return results;
+  }
+}
 
 export const codebaseToolImpl: ToolImpl = async (args, extras) => {
   const query = getStringArg(args, "query");
@@ -28,6 +60,19 @@ export const codebaseToolImpl: ToolImpl = async (args, extras) => {
 
   // If no results found, return helpful message
   if (results.length === 0) {
+    // without an index of meanings there are still words, names and imports
+    const ranking = rankFiles(await getProjectIndexes(extras.ide), query);
+    const map = await taskMap(extras.ide, ranking, query, {
+      tokens: mapTokens(extras.config.selectedModelByRole.chat?.contextLength),
+    });
+    if (map.shown.length > 0)
+      return [
+        {
+          name: "Files",
+          description: "Codebase search",
+          content: `The code index has nothing for this (not built yet, or no embeddings model). Files by words, names and imports instead:\n${map.text}`,
+        },
+      ];
     return [
       {
         name: "No Results",
@@ -42,17 +87,19 @@ Try re-indexing the codebase or using a more specific query.`,
     ];
   }
 
+  const ordered = await inCommonOrder(query, results, extras);
+
   // Bound the total size so a few large chunks cannot flood a small context.
   let remaining = readBudgetChars(
     extras.config.selectedModelByRole.chat?.contextLength,
   );
   const bounded = [];
-  for (const item of results) {
+  for (const item of ordered) {
     if (remaining <= 400) {
       bounded.push({
         name: "Not shown",
         description: "Codebase search",
-        content: `${results.length - bounded.length} more results are not shown. Ask a narrower question for them.`,
+        content: `${ordered.length - bounded.length} more results are not shown. Ask a narrower question for them.`,
       });
       break;
     }

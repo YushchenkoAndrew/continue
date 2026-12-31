@@ -4,13 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LLMFullCompletionOptions } from "..";
 import OpenAI from "./llms/OpenAI";
 import { forgetServers, serverSupport } from "./serverSupport";
+import { SAMPLE } from "./tokenSample";
 
 // the statistics of the user's machine have nothing to do with this
 vi.mock("../data/devdataSqlite", () => ({
   DevDataSqliteDb: { logTokensGenerated: async () => {} },
 }));
 
-/** A server that answers `/props` as llama.cpp does and keeps the bodies of chat requests. */
+/** A server that answers `/props` and `/models` as llama.cpp does and keeps the bodies of requests. */
+let models: unknown;
 let server: http.Server;
 let asked: { url: string; auth?: string }[] = [];
 let bodies: any[] = [];
@@ -20,6 +22,7 @@ beforeEach(async () => {
   forgetServers();
   asked = [];
   bodies = [];
+  models = undefined;
   props = [200, { chat_template_caps: { supports_parallel_tool_calls: true } }];
   server = http.createServer((q, r) => {
     let raw = "";
@@ -27,10 +30,18 @@ beforeEach(async () => {
     q.on("end", () => {
       if (q.method === "GET") {
         asked.push({ url: q.url!, auth: q.headers.authorization });
+        if (q.url === "/models") {
+          r.writeHead(models ? 200 : 404);
+          return r.end(JSON.stringify(models ?? {}));
+        }
         r.writeHead(props[0], { "Content-Type": "application/json" });
         return r.end(JSON.stringify(props[1]));
       }
       bodies.push(JSON.parse(raw));
+      if (q.url === "/tokenize") {
+        r.writeHead(200);
+        return r.end(JSON.stringify({ tokens: Array(1000).fill(1) }));
+      }
       r.writeHead(200, { "Content-Type": "text/event-stream" });
       r.end(
         `data: ${JSON.stringify({ id: "1", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
@@ -51,6 +62,113 @@ const llm = (extraBodyProperties?: Record<string, unknown>, more = {}) =>
     requestOptions: extraBodyProperties ? { extraBodyProperties } : undefined,
     ...more,
   } as any);
+
+describe("the context that is really there", () => {
+  const running = (n_ctx: number, more = {}) =>
+    [
+      200,
+      {
+        chat_template_caps: { supports_parallel_tool_calls: true },
+        default_generation_settings: { n_ctx },
+        total_slots: 2,
+        build_info: "b7000-abc",
+        model_path: "/home/someone/models/secret-name.gguf",
+        ...more,
+      },
+    ] as [number, unknown];
+
+  it("the smaller one of what is configured and what the server has", async () => {
+    props = running(24_576);
+    const says = await serverSupport(llm(undefined, { contextLength: 65_536 }));
+    expect(says).toMatchObject({
+      contextLength: 24_576,
+      configured: 65_536,
+      context: {
+        tokens: 24_576,
+        from: "running",
+        slots: 2,
+        build: "b7000-abc",
+      },
+    });
+    // where the files of the user lie is nobody's business
+    expect(JSON.stringify(says)).not.toContain("secret-name");
+    forgetServers();
+    props = running(131_072);
+    expect(
+      (await serverSupport(llm(undefined, { contextLength: 65_536 })))
+        .contextLength,
+    ).toBe(65_536);
+    // nothing configured: a guess from the name of the model does not count
+    forgetServers();
+    expect((await serverSupport(llm())).contextLength).toBe(131_072);
+  });
+
+  it("a model that is not loaded: what the router will start it with, per slot", async () => {
+    props = [400, { error: { message: "model is not running" } }];
+    models = {
+      data: [
+        {
+          id: "qwen4-35b-a3b",
+          status: {
+            value: "unloaded",
+            args: [
+              "llama-server",
+              "--ctx-size",
+              "131072",
+              "--parallel",
+              "2",
+              "--cache-type-k",
+              "q8_0",
+              "--api-key",
+              "do-not-tell",
+              "--model",
+              "/home/someone/x.gguf",
+            ],
+          },
+        },
+      ],
+    };
+    const says = await serverSupport(llm(undefined, { contextLength: 98_304 }));
+    expect(says.contextLength).toBe(65_536);
+    expect(says.context).toMatchObject({
+      from: "arguments",
+      flags: { "ctx-size": "131072", "cache-type-k": "q8_0" },
+    });
+    expect(says.severalCalls.from).toBe("no answer");
+    expect(JSON.stringify(says)).not.toMatch(/do-not-tell|someone/);
+  });
+
+  it("its tokenizer is asked once, with a text of our own", async () => {
+    props = running(32_768);
+    const says = await serverSupport(llm());
+    expect(says.textFactor).toBeGreaterThan(0.5);
+    expect(says.textFactor).toBeLessThan(2);
+    await serverSupport(llm());
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].content).toBe(SAMPLE);
+  });
+
+  it("the model takes the limit over, and gives it back when the server has more again", () => {
+    const m = llm(undefined, { contextLength: 65_536 });
+    m.useContextOf(16_384);
+    expect(m.contextLength).toBe(16_384);
+    m.useContextOf(131_072);
+    expect(m.contextLength).toBe(65_536);
+  });
+
+  // LLAMA_URL=http://localhost:11434/v1 LLAMA_MODEL=… npx vitest run llm/serverSupport
+  it.skipIf(!process.env.LLAMA_URL)("of a real llama.cpp server", async () => {
+    const says = await serverSupport({
+      apiBase: process.env.LLAMA_URL,
+      model: process.env.LLAMA_MODEL ?? "",
+      configuredContext: 1_000_000,
+    } as any);
+    console.log(JSON.stringify(says));
+    expect(says.context!.tokens).toBeGreaterThan(0);
+    expect(says.contextLength).toBe(says.context!.tokens);
+    expect(says.textFactor).toBeGreaterThan(0.5);
+  });
+});
 
 describe("what the server can do", () => {
   it("is taken from /props of the model, without loading it, and asked once", async () => {
@@ -93,7 +211,7 @@ describe("what the server can do", () => {
       };
       expect(await serverSupport(llm())).toEqual(none);
       expect(await serverSupport(llm())).toEqual(none);
-      expect(asked).toHaveLength(2);
+      expect(asked.filter((a) => a.url.startsWith("/props"))).toHaveLength(2);
     },
   );
 

@@ -2,7 +2,7 @@ import { ToolImpl } from ".";
 import { ToolExtras } from "../..";
 import { readBudgetChars } from "./readBudget";
 import {
-  getProjectIndex,
+  getProjectIndexes,
   ProjectIndex,
   toFileUri,
   toRelative,
@@ -57,11 +57,32 @@ async function describeManifest(
   return rel;
 }
 
+/** How far the graph can be relied on. */
+const health = (i: ProjectIndex) => {
+  const count = (m: Map<string, unknown[]>) =>
+    [...m.values()].reduce((n, l) => n + l.length, 0);
+  const generated = [...i.facts.values()].filter(
+    (f) => f.mark === "generated",
+  ).length;
+  return `Graph: ${count(i.importsOf)} imports resolved, ${count(i.behind)} followed through index files, ${i.stats.unresolved} not found; ${i.stats.excluded + generated} generated files left out or marked`;
+};
+
 export const projectMapImpl: ToolImpl = async (args, extras) => {
-  const index = await getProjectIndex(extras.ide);
-  const scope = args?.path
-    ? toRelative(index, String(args.path)).replace(/\/$/, "")
-    : "";
+  const all = await getProjectIndexes(extras.ide);
+  const given = args?.path ? String(args.path) : "";
+  const nameOf = (i: ProjectIndex) =>
+    decodeURIComponent(i.rootUri.replace(/\/$/, "").split("/").pop() ?? "");
+  // a folder of the workspace by its name, or the one that has this path
+  const named = all.find((i) => all.length > 1 && nameOf(i) === given);
+  const index =
+    named ??
+    all.find((i) => {
+      const p = toRelative(i, given).replace(/\/$/, "");
+      return given && i.files.some((f) => f === p || f.startsWith(`${p}/`));
+    }) ??
+    all[0];
+  const scope =
+    given && !named ? toRelative(index, given).replace(/\/$/, "") : "";
   const inScope = (p: string) =>
     !scope || p === scope || p.startsWith(scope + "/");
   const files = index.files.filter(inScope);
@@ -143,7 +164,11 @@ export const projectMapImpl: ToolImpl = async (args, extras) => {
   const section = (title: string, rows: string[]) =>
     rows.length ? `${title}\n${rows.map((r) => `  ${r}`).join("\n")}\n` : "";
   let text =
-    `Project map${scope ? ` of ${scope}/` : ""}: ${files.length} files, ${sources.length} source files${index.truncated ? " (graph limited to the shallowest 4000 source files)" : ""}\n` +
+    `Project map${scope ? ` of ${scope}/` : ""}: ${files.length} files, ${sources.length} source files${index.truncated ? ` (${index.stats.beyond} more are beyond the limit of the graph)` : ""}\n` +
+    (all.length > 1
+      ? `Folders of the workspace: ${all.map((i) => `${nameOf(i)} (${i.sourceFiles.length})${i === index ? ", this one" : ""}`).join("; ")}. path=<folder> for another one.\n`
+      : "") +
+    (scope ? "" : `${health(index)}\n`) +
     section("Directories:", dirLines) +
     section("Manifests:", manifestLines) +
     section("Entry points (by name/convention):", entries) +

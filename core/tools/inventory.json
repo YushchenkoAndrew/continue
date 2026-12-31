@@ -596,7 +596,7 @@
     "dispatcher": "core/tools/callTool.ts",
     "implementation": "core/tools/implementations/projectMemory.ts (updateProjectMemoryImpl)",
     "required": ["section"],
-    "parameters": ["op", "section", "text", "status", "match"],
+    "parameters": ["op", "section", "text", "status", "files", "match"],
     "access": "changes something",
     "approval": {
       "byDefault": false,
@@ -681,6 +681,7 @@
       "files",
       "steps",
       "set",
+      "parts",
       "risks",
       "done_when"
     ],
@@ -711,6 +712,26 @@
       "boundToPlan": false
     },
     "stop": "a diff stays for review; nothing further runs",
+    "limit": "none",
+    "result": "context items (text for the model), or an error with a reason"
+  },
+  {
+    "name": "run_read_script",
+    "category": "run",
+    "offered": "always",
+    "registration": "core/tools/index.ts",
+    "schema": "core/tools/definitions/readScript.ts",
+    "dispatcher": "core/tools/callTool.ts",
+    "implementation": "core/tools/script/readScript.ts (runReadScriptImpl)",
+    "required": [],
+    "parameters": ["code", "show"],
+    "access": "read-only",
+    "approval": {
+      "byDefault": false,
+      "dependsOnArguments": false,
+      "boundToPlan": false
+    },
+    "stop": "ends the process and all below it",
     "limit": "none",
     "result": "context items (text for the model), or an error with a reason"
   },

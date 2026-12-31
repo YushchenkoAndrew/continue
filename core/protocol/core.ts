@@ -100,6 +100,27 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "tasks/load": [{ workspace: string; id: string }, TaskLedger | undefined];
   /** `saved` is false when a newer state of the task is already stored. */
   "tasks/save": [{ ledger: TaskLedger }, { saved: boolean }];
+  /** Results of a task that may be on the disk, for after a restart (see util/evidenceStore.ts). */
+  "evidence/keep": [
+    {
+      workspace: string;
+      task: string;
+      results: import("../util/evidenceStore").KeptResult[];
+    },
+    { kept: string[] },
+  ];
+  "evidence/check": [
+    { workspace: string; task: string },
+    import("../util/evidenceStore").KeptState[],
+  ];
+  "evidence/load": [
+    { workspace: string; task: string; ref: string },
+    (
+      | (import("../util/evidenceStore").KeptResult &
+          import("../util/evidenceStore").KeptState)
+      | undefined
+    ),
+  ];
   "evidence/version": [{ since?: number } | undefined, EvidenceVersion];
   /** What accepted edits left in the files: whether it is on disk, and the diff. */
   "changes/inspect": [

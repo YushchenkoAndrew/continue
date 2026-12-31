@@ -8,6 +8,7 @@ import { MCPManagerSingleton } from "../context/mcp/MCPManagerSingleton";
 import { ContinueError, ContinueErrorReason } from "../util/errors";
 import { canParseUrl } from "../util/url";
 import { BuiltInToolNames } from "./builtIn";
+import { runReadScriptImpl } from "./script/readScript";
 import { CustomToolManager, customToolPath } from "./custom/manager";
 
 import { codebaseToolImpl } from "./implementations/codebaseTool";
@@ -332,6 +333,10 @@ export async function callBuiltInTool(
       return await codebaseToolImpl(args, extras);
     case BuiltInToolNames.ReadSkill:
       return await readSkillImpl(args, extras);
+    case BuiltInToolNames.RunReadScript:
+      return await runReadScriptImpl(args, extras, (tool, given, own) =>
+        callBuiltInTool(tool.function.name, given, own),
+      );
     case BuiltInToolNames.FindCapabilities:
       return await findCapabilitiesImpl(args, extras);
     case BuiltInToolNames.DraftCapability:

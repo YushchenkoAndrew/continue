@@ -44,6 +44,7 @@ export const getBaseToolDefinitions = () => [
   toolDefinitions.updatePlanTool,
   toolDefinitions.askUserTool,
   // skills, custom tools and workflows: what there is, and new ones
+  toolDefinitions.runReadScriptTool,
   toolDefinitions.findCapabilitiesTool,
   toolDefinitions.draftCapabilityTool,
   toolDefinitions.changeCapabilityTool,

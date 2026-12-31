@@ -5,6 +5,7 @@ import { startingPoints } from "core/tools/projectIndex/startingPoints";
 import type { ServerSupport } from "core/llm/serverSupport";
 import { getTaskJournal } from "core/edit/journal";
 import { inspectChanges } from "core/edit/journal/inspect";
+import { checkResults, keepResults, loadResult } from "core/util/evidenceStore";
 import {
   ChatHistoryItem,
   ChatMessage,
@@ -368,6 +369,10 @@ export function createReplay(tmp: string) {
       },
       "tasks/load": async (d) => loadTask(d.workspace, d.id),
       "tasks/save": async (d) => saveTask(d.ledger),
+      "evidence/keep": async (d) =>
+        keepResults(ide, d.workspace, d.task, d.results),
+      "evidence/check": async (d) => checkResults(ide, d.workspace, d.task),
+      "evidence/load": async (d) => loadResult(ide, d.workspace, d.task, d.ref),
       "evidence/version": async (d) => {
         setWorkspaceWatched(true);
         return evidenceVersion(ide, d?.since);

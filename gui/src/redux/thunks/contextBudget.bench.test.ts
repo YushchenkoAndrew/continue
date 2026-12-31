@@ -26,10 +26,12 @@ import { SCENARIOS, standIn } from "../../util/test/scenarios";
  *
  *   BENCH=results.jsonl npx vitest run src/redux/thunks/contextBudget.bench.test.ts
  *
+ * CONTEXTS=16384,32768,65536 runs them with these sizes of context (32768).
  * VARIANTS={"name": {…contextBudget…}} chooses what is compared, REPEAT how often (5), BODIES a
  * folder that gets the requests, for sending them to a real server afterwards.
  */
 const OUT = process.env.BENCH;
+const CONTEXTS = (process.env.CONTEXTS ?? "32768").split(",").map(Number);
 const REPEAT = Number(process.env.REPEAT ?? 5);
 const VARIANTS: Record<string, Record<string, unknown> | undefined> =
   JSON.parse(process.env.VARIANTS ?? '{"default":{}}');
@@ -57,13 +59,16 @@ const lines = (file: string) => {
 };
 
 describe.skipIf(!OUT)("stages of the context budget", () => {
-  for (const [variant, budget] of Object.entries(VARIANTS))
+  for (const [variant, budget, context] of CONTEXTS.flatMap((c) =>
+    Object.entries(VARIANTS).map(([v, b]) => [v, b, c] as const),
+  ))
     for (const name of Object.keys(SCENARIOS) as (keyof typeof SCENARIOS)[])
       for (let run = 0; run < REPEAT; run++)
-        it(`${variant}, ${name}, ${run}`, async () => {
+        it(`${variant}, ${name}, ${context}, ${run}`, async () => {
           const scenario = SCENARIOS[name];
           scenario.write(repo, git);
           world.budget = budget;
+          world.contextLength = context;
           if (name === "hotfix")
             world.rules = [
               { ...world.rules[0], rule: HOTFIX_RULES } as RuleWithSource,
@@ -84,6 +89,7 @@ describe.skipIf(!OUT)("stages of the context budget", () => {
           const m = one.ledger().metrics;
           const result = {
             variant,
+            context,
             scenario: name,
             ...measure(one.bodies, world.executed, lines),
             answered: m.reused + m.prevented,
@@ -99,6 +105,7 @@ describe.skipIf(!OUT)("stages of the context budget", () => {
             ms: Math.round(ms),
           };
           fs.appendFileSync(OUT!, `${JSON.stringify(result)}\n`);
-          if (run === 0) keepBodies(`${variant}-${name}`, one.bodies);
+          if (run === 0)
+            keepBodies(`${variant}-${name}-${context}`, one.bodies);
         }, 240_000);
 });

@@ -9,7 +9,7 @@ import {
   ModelDescription,
   RuleMetadata,
 } from "core";
-import { contextBudget } from "core/util/contextBudget";
+import { contextBudget, withReserveFor } from "core/util/contextBudget";
 import { memoryPaths } from "core/tools/memory/memoryStore";
 import { getRuleId } from "core/llm/rules/getSystemMessageWithRules";
 import type { ServerSupport } from "core/llm/serverSupport";
@@ -37,6 +37,7 @@ import {
   requestTokens,
   tokenFactor,
   useTokenFactorOf,
+  longestAnswer,
 } from "../../util/tokenFactor";
 import {
   COMPACTION_THRESHOLD,
@@ -49,6 +50,8 @@ import {
 import {
   answerCalled,
   compactionPlan,
+  partsDone,
+  takeFreshStart,
   condenseHelp,
   endOfTurnProblem,
   firstCalls,
@@ -71,6 +74,7 @@ import {
   testRunDue,
   thinkingLimit,
   useBudget,
+  offeredTools,
   toolTokens,
   useRoom,
 } from "../../util/taskExecution";
@@ -414,6 +418,7 @@ async function runCallsOfAnswer(o: {
       tc.parsedArgs,
       tc.toolCallId,
     );
+    if (content) failedBeforeRun(id, tc, content);
     if (content)
       dispatch(
         errorToolCall({
@@ -452,6 +457,7 @@ async function runCallsOfAnswer(o: {
     if (changesBefore(history, tc.toolCallId)) continue;
     const problem = planProblem(id, history, tc, ways());
     if (problem) {
+      failedBeforeRun(id, tc, problem);
       dispatch(
         errorToolCall({
           toolCallId: tc.toolCallId,
@@ -537,7 +543,8 @@ async function runCallsOfAnswer(o: {
       !givingUp &&
       !streamAborter.signal.aborted
     ) {
-      const key = nudgeKey(state1.session.id, getState().session.history);
+      // each part of a task can need its own
+      const key = `${nudgeKey(state1.session.id, getState().session.history)}/${partsDone(state1.session.id)}`;
       const used = executionNudges.get(key) ?? 0;
       const ended = getState().session.history;
       const note =
@@ -730,16 +737,43 @@ export const streamNormalInput = createAsyncThunk<
       outsideNote = runtimeOutsideNotes(state.session.id);
     }
 
-    const budget = contextBudget(
-      selectedChatModel.contextLength,
+    const localReasoning =
+      selectedChatModel.underlyingProviderName === "openai" &&
+      isLocalServer(selectedChatModel.apiBase);
+    const turnKey = nudgeKey(state.session.id, state.session.history);
+    // what the server can do; one that has not loaded the model yet is asked once more
+    if (
+      localReasoning &&
+      (server?.turn !== turnKey ||
+        (server.says?.severalCalls.from === "no answer" && server.asked < 2))
+    ) {
+      const res = await extra.ideMessenger.request(
+        "llm/serverSupport",
+        undefined,
+      );
+      server = {
+        turn: turnKey,
+        asked: server?.turn === turnKey ? server.asked + 1 : 1,
+        says: res.status === "success" ? res.content : undefined,
+      };
+      if (server.says) serverSays(state.session.id, server.says);
+    }
+    // the smaller one of what the config says and what the server has
+    const contextLength =
+      (localReasoning ? server?.says?.contextLength : undefined) ??
+      selectedChatModel.contextLength ??
+      8192;
+    useTokenFactorOf(
+      selectedChatModel.title,
+      localReasoning ? server?.says?.textFactor : undefined,
+    );
+    const budget = withReserveFor(
+      contextBudget(contextLength, state.config.config.contextBudget),
+      contextLength,
+      longestAnswer(),
       state.config.config.contextBudget,
     );
-    useBudget(
-      state.session.id,
-      budget,
-      selectedChatModel.contextLength ?? 8192,
-    );
-    useTokenFactorOf(selectedChatModel.title);
+    useBudget(state.session.id, budget, contextLength);
 
     // Get tools and apply model-level overrides (disabled, description, etc.)
     let activeTools = selectActiveTools(state);
@@ -755,6 +789,15 @@ export const streamNormalInput = createAsyncThunk<
         }
       }
     }
+
+    // In a small context the list of tools must not take half of it
+    activeTools = offeredTools(
+      state.session.id,
+      state.session.history,
+      activeTools,
+      (localReasoning ? server?.says?.contextLength : undefined) ??
+        selectedChatModel.contextLength,
+    );
 
     // Use the centralized selector to determine if system message tools should be used
     const useNativeTools = state.config.config.experimental
@@ -948,11 +991,7 @@ export const streamNormalInput = createAsyncThunk<
       const { id, history } = getState().session;
       return new Map([
         ...condensedOutputs(id),
-        ...selectStubbedToolOutputs(
-          id,
-          history,
-          selectedChatModel.contextLength ?? 8192,
-        ),
+        ...selectStubbedToolOutputs(id, history, contextLength),
       ]);
     };
     const tailNote = (replaced: ReadonlyMap<string, string>) => {
@@ -984,27 +1023,6 @@ export const streamNormalInput = createAsyncThunk<
         )
       : baseSystemMessage;
 
-    const localReasoning =
-      selectedChatModel.underlyingProviderName === "openai" &&
-      isLocalServer(selectedChatModel.apiBase);
-    const turnKey = nudgeKey(state.session.id, state.session.history);
-    // what the server can do; one that has not loaded the model yet is asked once more
-    if (
-      localReasoning &&
-      (server?.turn !== turnKey ||
-        (server.says?.severalCalls.from === "no answer" && server.asked < 2))
-    ) {
-      const res = await extra.ideMessenger.request(
-        "llm/serverSupport",
-        undefined,
-      );
-      server = {
-        turn: turnKey,
-        asked: server?.turn === turnKey ? server.asked + 1 : 1,
-        says: res.status === "success" ? res.content : undefined,
-      };
-      if (server.says) serverSays(state.session.id, server.says);
-    }
     const support = localReasoning ? server?.says : undefined;
     if (support && useNativeTools && activeTools.length > 0) {
       // set by the user it is in the request already
@@ -1080,7 +1098,6 @@ export const streamNormalInput = createAsyncThunk<
       }
       return { res, replaced, note: atTop ? "" : note };
     };
-    const contextLength = selectedChatModel.contextLength ?? 8192;
     /** What no shortening can change: system message, rules and tools. */
     const fixedTokens = () => {
       if (prepared.res.status !== "success") return 0;
@@ -1175,6 +1192,7 @@ export const streamNormalInput = createAsyncThunk<
               return done;
             },
             plan: () => compactionPlan(state.session.id),
+            boundary: () => takeFreshStart(state.session.id),
             stopped: () => getState().session.streamAborter.signal.aborted,
           })
         : await formerly();
@@ -1254,9 +1272,7 @@ export const streamNormalInput = createAsyncThunk<
       lastAtStart?.message.role === "assistant" &&
       !lastAtStart.message.content &&
       !lastAtStart.reasoning;
-    const loopGuard = new LoopGuard(
-      LoopGuard.thinkingCapChars(selectedChatModel.contextLength),
-    );
+    const loopGuard = new LoopGuard(LoopGuard.thinkingCapChars(contextLength));
     const guardAborter = new AbortController();
     const forwardAbort = () => guardAborter.abort();
     streamAborter.signal.addEventListener("abort", forwardAbort);

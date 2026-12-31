@@ -199,6 +199,7 @@ export const contextBudgetSchema = z.object({
         "reviews",
         "start",
         "short",
+        "keep",
       ]),
     )
     .optional(),

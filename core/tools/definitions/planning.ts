@@ -65,6 +65,12 @@ export const updatePlanTool: Tool = {
             },
           },
         },
+        parts: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            'Only for work too big for one plan (several packages, a migration): its parts in order, "Migrate package a :: done when its tests pass". Then steps are those of the first part; the next part is named when it is done',
+        },
         risks: { type: "array", items: { type: "string" } },
         done_when: {
           type: "array",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextBudget, limitAt } from "./contextBudget";
+import { withReserveFor, contextBudget, limitAt } from "./contextBudget";
 import { calibrate, estimateTokens } from "./tokenEstimate";
 
 /** Text, and the number of tokens the vocabulary of Qwen3.5 makes of it. */
@@ -128,5 +128,34 @@ describe("limitAt", () => {
   it("stays within the context when the fixed part leaves no room", () => {
     expect(at(1, 31_000)).toBe(32_768);
     expect(at(0.5, 29_000)).toBeGreaterThan(29_000);
+  });
+});
+
+describe("any size of context", () => {
+  it.each([8192, 16_384, 32_768, 49_152, 65_536, 98_304, 131_072, 262_144])(
+    "%i: the parts fit into it, and more is not simply doubled",
+    (context) => {
+      const b = contextBudget(context);
+      const fixed = 7000 * Math.min(1, context / 32_768);
+      expect(b.reserve + b.result + b.state + fixed).toBeLessThan(context);
+      expect(b.result).toBeLessThanOrEqual(6000);
+      expect(b.reserve).toBeGreaterThanOrEqual(context * 0.03);
+      expect(limitAt(b.compact, b, context, fixed)).toBeLessThan(
+        context - b.reserve + 1,
+      );
+    },
+  );
+
+  it("the reserve grows with the answers of the model, not with the context, and not past what is set", () => {
+    const b = contextBudget(65_536);
+    expect(withReserveFor(b, 65_536, 0).reserve).toBe(8000);
+    expect(withReserveFor(b, 65_536, 3000).reserve).toBe(8000);
+    expect(withReserveFor(b, 65_536, 12_000).reserve).toBe(13_800);
+    expect(withReserveFor(b, 65_536, 60_000).reserve).toBe(16_384);
+    expect(withReserveFor(b, 65_536, 60_000).on("results")).toBe(true);
+    const set = { reserve: 4000 };
+    expect(
+      withReserveFor(contextBudget(65_536, set), 65_536, 12_000, set).reserve,
+    ).toBe(4000);
   });
 });

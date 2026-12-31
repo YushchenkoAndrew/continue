@@ -27,7 +27,7 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 
 - `read_file` — numbered lines; a file that is too long comes as its outline, then by range.
 - `file_outline` — symbols with line ranges. `read_symbol` — one symbol's body.
-- `codebase` — semantic search over the index, output bounded by the read budget.
+- `codebase` — search by meaning. What the embeddings find is put in one order with what the words, names and imports say, so a file that is only near in meaning does not push out the one that declares the name. Output bounded by the read budget.
 - `grep_search` — matches with line numbers, counted, in pages.
 - `file_glob_search`, `ls`, `view_diff`, `read_currently_open_file`.
 
@@ -39,9 +39,9 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 
 **Project understanding** (no LLM calls, no extra services)
 
-- `project_map` — layout, entry points, manifests, key directories.
+- `project_map` — layout, entry points, manifests, key directories, and what the project graph covers (files, folders of the workspace, imports that could not be resolved).
 - `dependency_graph` — import edges for a file or the project. Edges from resolved import statements are verified and carry line numbers; text-match fallbacks are labelled `INFERRED`.
-- `prepare_context` — for a task description, gathers relevant files, outlines, imports, references, name-matched tests, memory and docs pointers in one bounded result.
+- `prepare_context` — for a task description, a map of the files it is about in 300 to 800 tokens (by the size of the context): path, the declarations that matter, why the file is there, what it imports and who uses it, and the tests, which have a share of their own. A `~` marks a reason that is inferred (words, meaning) and not read from the code (names, imports). The extension also makes this call itself at the start of an implementation. See [Finding the right files](#finding-the-right-files).
 
 **Editing** (all go through Continue's existing diff review)
 
@@ -52,7 +52,7 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 
 **Memory** (stored in `<workspace>/.continue/memory/`)
 
-- `get_project_memory`, `update_project_memory` — durable conventions and facts (`project.md`).
+- `get_project_memory`, `update_project_memory` — durable conventions and facts (`project.md`). A fact can name the files that show it (`files`, or those its text names). They are noted with their fingerprint, and when one changes the fact is shown as `[check again: src/a.ts changed since 2026-12-31]` instead of `[verified]`. A task gets the few facts it is about, not all of them.
 - `save_task_state`, `get_task_state` — progress for the current task (`task.md`).
 - `update_plan` — see [Planning and questions](#planning-and-questions); the plan is stored in the same `task.md`.
 - Entries are tagged `[verified]` or `[assumed]`, deduplicated, capped (25 per section, 300 chars each, 6000 per file). Secrets and code blocks are rejected. A one-line hint is added to the system message only when these files exist.
@@ -109,6 +109,26 @@ Defaults are intentionally short to keep token cost low. Policies shown are the 
 - **Loop guard.** A repeated tail block in the stream, or reasoning beyond ~20% of the context, aborts generation. The partial output is dropped, the request is retried once with reasoning off and a "take a concrete action" nudge. A second trip shows an error instead of spinning. A third identical consecutive tool call is refused.
 - **Context budget.** Nothing enters a request unchecked, and what leaves it can be had back. See the next section.
 
+## Finding the right files
+
+One ranking (`core/tools/projectIndex/rank.ts`) is behind `prepare_context`, `codebase` and the read scripts. It uses files you name, declared names, words of the request in the file (rare ones count more), hits of the embedding index, imports one and two steps away, files of the same name (`orders.service.ts`, `orders.service.spec.ts`), and files that are changed or were read. Generated and deprecated files count less. No model is asked.
+
+The project graph covers every folder of the workspace, up to 20,000 source files. It follows `tsconfig` paths and index files down to the file that declares the name, and is kept in `~/.continue/index/graph` (paths, imports, declared names and hashes of words; no source text, readable by you only), so after a restart only changed files are read.
+
+Embedded pieces of code now carry their path, the class or function they are in, and their names. **The index of the code is therefore built again once** after this update.
+
+`prepare_context` on labelled questions, on the half that was not used for tuning (share of the wanted files among the first five):
+
+| Questions about                           | before | words, names, imports | with embeddings |
+| ----------------------------------------- | -----: | --------------------: | --------------: |
+| this repository (14)                      |   0.27 |                  0.71 |            0.79 |
+| its commits: message → changed files (30) |   0.04 |                  0.33 |            0.44 |
+| a Python project (10)                     |   0.27 |                  0.63 |            0.87 |
+| a Go project (9)                          |   0.11 |                  0.44 |            0.69 |
+| a made-up monorepo, 7,842 files (40)      |   0.08 |                  0.84 |            0.87 |
+
+“Before” is without embeddings; with them it was 0.50 for the first row, 0.21 for the second, 0.78 for the third and 0.43 for the last. The samples are small, and commits are the hardest: a message seldom names what was changed (that row uses the latest 60 commits, so it moves with them). To repeat it: `cd core && BENCH=1 npx vitest run tools/projectIndex/bench/retrieval`; the head of that file says how to add embeddings.
+
 ## Context budget
 
 How the context is divided up follows from the model's `contextLength`. Every value can be set in `config.yaml`; what you leave out keeps its default. The defaults for 32K and 64K (in between in proportion, below 32K the same shares):
@@ -128,12 +148,16 @@ contextBudget:
   watchdog: 6 # calls without anything new until a summing-up is asked for
   statePlace: auto # auto, tail (in the last result), message (after it), top
   readingThought: 400 # tokens of thinking for a step that only collects files; not set: no limit
-  off: [] # results, repeats, state, masking, compaction, watchdog, reviews, start, short
+  off: [] # results, repeats, state, masking, compaction, watchdog, reviews, start, short, keep
 ```
+
+**What the server has counts.** A llama.cpp server is asked how much context one conversation really has (`/props`; a router: the arguments it starts the model with). If that is less than `contextLength` in `config.yaml`, the smaller number is used, and the report says so: `Context: 49152 tokens used of 49152 on the server (1 slot), 98304 in config.yaml`. Counts begin with a sample from the tokenizer of the model (`/tokenize`) and are corrected by what the server reports. After an answer that was cut off or took most of the reserve, the reserve grows, unless you set it.
+
+**The list of tools** takes about 8,400 tokens. Below 32K it may take a third of the context at most; what another tool can stand in for is left out, never what a change needs, and the report names it. A tool you ask for by its subject comes back. The list is decided once for a conversation, so the server's cache stays valid.
 
 The room is what the conversation can have: the context without the system message, your rules, the tools and `reserve`. Long rules therefore make the room smaller, not the share of it that is used. In a 32K context with 3,000 tokens of rules about 18,000 are left, which is five or six long reads. If the report shows that results are often `handed back after leaving the conversation`, a larger context helps more than any of these values.
 
-- **Results.** Whatever a tool returns, also one of yours or of an MCP server, passes through one place (`core/util/resultView.ts`). What fits is left alone. A search comes as a page: the number of matches, the files that matter for the task first, path, line and excerpt; asking again gives the next page. A diff keeps the commit, all files and the patches of the relevant ones. The output of a command keeps what was run, the first error with what follows it, the outcome and the end. A partial result says so and how to get the rest: `get_task_state evidence="E4" part=2`, or `find="text"`. The complete result stays in memory, so nothing runs again for that; after a restart it has to.
+- **Results.** Whatever a tool returns, also one of yours or of an MCP server, passes through one place (`core/util/resultView.ts`). What fits is left alone. A search comes as a page: the number of matches, the files that matter for the task first, path, line and excerpt; asking again gives the next page. A diff keeps the commit, all files and the patches of the relevant ones. The output of a command keeps what was run, the first error with what follows it, the outcome and the end. A partial result says so and how to get the rest: `get_task_state evidence="E4" part=2`, or `find="text"`. The complete result stays in memory, so nothing runs again for that; for after a restart see [What is there after a restart](#what-is-there-after-a-restart).
 - **Files.** `read_file` returns a file that is too long as an outline with exact line ranges: declarations from the language server and the syntax tree, groups of tests by their titles, headings of Markdown. Where neither knows the language, it is read from the text by patterns and marked `PARTIAL`; where an outline leads nowhere (one object over 400 lines), the first lines are returned. A range that would cut a function grows to its edges. Every read names the version of the file.
 - **File reviews.** Of every file that was read the task keeps which version, what is in it, which lines were read under which id and what was concluded (`FR3`; `get_task_state review="FR3"`). No model is asked and no source text is kept. When the text has left the conversation, the review is in the state; when the file changes, it is marked stale.
 - **Compaction.** In a task nothing is shortened until `compact` is reached. Then the older conversation is replaced, in one go, by a record that the extension puts together: your words as they were, and what was collected with its ids. Source comes by file, every file once, all lines that were read, with their numbers, in the order in which they were first read, so that a second record begins like the first one and the server can keep what it has processed. It gets up to about half of the room (35 to 55%, less with a small context). If it does not fit, the lines that were asked for by name, the parts the task is about and what was read last stay, and the heading of each file says which lines were left out. What a command or one of your tools returned, the last failure and the latest conclusions of the model are carried over too. As many of the latest steps as fit into 15% of the room stay as they are. The extension knows which lines are in the record: a call for them is answered with a reference and runs nothing. No model summarises a task. The record is checked first (the request, the criteria, changed files and the next step have to be there, the ids have to lead somewhere); if it does not hold up, results are masked instead.
@@ -165,6 +189,7 @@ What the model is told holds in this order: what the extension enforces (permiss
 Both tools add one short schema each to the agent's tool list; they cost nothing else unless the model calls them.
 
 - **`update_plan`** is for complex work (the description tells the model to skip it for simple tasks). The first call creates a checklist (objective, approach, affected files, steps with optional dependencies, risks, completion criteria). Later calls send only `set:[{step,status}]`, so the plan is updated, not recreated. The chat shows it as a checklist with `Progress: n/N`. The plan lives in `.continue/memory/task.md` (sections `plan`, `approach`, `criteria`, `risks`, plus `done` and `remaining`, which are kept in step), so a new chat can resume it through `get_task_state`. When the conversation is compacted, the latest checklist is copied into the summary verbatim.
+- **Parts.** Work that is too big for one plan (several packages, a migration) can be given as `parts`, in order, each with what it is done when: `Migrate package a :: done when its tests pass`. Only the part under way has a plan. It ends when its steps are done, something was changed if it says so, and its check has passed after the last change; that is decided from what was executed. Then the extension writes a handoff (changed files, runs with their result, decisions, open questions, ids of the results), checks that it names everything that happened, saves it, and the next part begins. If the conversation is already long at that point, it is replaced by the record of the task, so a part does not carry the text of the one before. A part whose files change after its check, or whose check fails later, is in doubt again, and the task is not finished before that is settled. The parts are in the task panel and in the report. In a scripted migration of five packages the model got 84,000 tokens of conversation in all instead of 158,600 with one long plan, the longest one 4,600 instead of 12,900, with the same edits and test runs. Small tasks have no parts.
 - **`ask_user`** shows a form in the chat: multiple choice (single or multiple), free text, and a custom answer next to the options. It needs no approval, the agent waits, and when you answer the same task continues. At most **6 questions per task** (counted since your last typed message); after that the call is refused and the agent is told to choose a default and state it.
 - **`AI-TASK` markers.** For multi-stage work that may span sessions the agent leaves `// AI-TASK [INCOMPLETE]: <what remains>` at the unfinished spot. It is told to search for existing markers first (no duplicates) and to remove one only after verifying the work. When every plan step is `done`, `update_plan` searches the workspace for remaining markers and reports them instead of "all steps done". Markers are ordinary comments you can grep for or delete.
 
@@ -185,11 +210,26 @@ The extension, not the model, records what was found, and says so at the end of 
 - **Evidence.** Every result has an id (`E4`) and a version of what it depends on: the file, the files of the workspace, `HEAD`, the branches of its repository. A call whose result is still in the conversation is answered with a reference and the lines that matter; if only a part of it was shown, with the next part; if it was taken out, the kept result is handed back within the budget. None of this runs anything, and it is never said that something is "above" that is not in the request. The same goes for the same commit under another name (`HEAD` and its hash) and for a search that a complete earlier one already answers.
 - **What makes a result old** is only what it depends on. A changed file affects its own reads and the searches that found something in it or would now. A commit affects results about `HEAD`, not `git_show <hash>`. The plan, notes and test runs affect nothing. A terminal command can have changed anything, so searches run again after it.
 - **Running a call again** is always possible: when the user says "again" or "refresh", after a failure once the workspace changed, or with `get_task_state evidence="E4" refresh="<why>"`. The reason is recorded.
+- **The same search after files changed** says what is different from the earlier result, by file, instead of all of it again. The whole new result can be had by its id.
 - **Findings** are shown with what they rest on: `[from E4]`, `[nothing shows it yet]`, or `[check again, …]` when that result is out of date. A guess stays unconfirmed however often it is repeated, until a reason is given.
 - **Steps** that were done are open again (`needs_verification`) when a test fails or files change after the run.
 - **Going in circles.** After four calls without anything new the model is told what it has and what comes next, after six it is asked to sum up; after nine the turn ends with an answer from what is known and the task is kept as blocked. Looking further long after there was enough to start (8 lookups for a test, 14 otherwise) needs a named open question.
 - **Git.** Every result names the repository, its root and `HEAD`. With several repositories a task stays with the one it began with instead of following the open file, and results of two repositories or two states of `HEAD` are marked before the model uses them.
 - **Diagnosis.** The task line above the input shows the calls, repeats and findings; **Copy report** gives all of it, with the size of the last requests and which results they contained in full, shortened or not at all. The same is in the webview's developer tools as `__continueTask.report()` and `.requests()`. Ids, counts and paths only, no source text or prompts.
+
+### What is there after a restart
+
+With the ledger of a task its results are kept in `~/.continue/tasks/<workspace>/<task>.evidence` (readable by you only): searches, outlines, definitions and references, the project graph, Git lookups, and of a test run its counts and failures. `get_task_state evidence="E4"` then gives one back without running anything and says how old it is.
+
+- **Checked first.** What a result depends on is kept with it: hashes of the files it names, or the state of the repository. If one of those changed, only the results that depend on it are out of date. For a search it also says that new files were not looked at. A test that passed counts no more when its files were changed since. `refresh="<why>"` makes the call again.
+- **Never kept:** the text of files that were read, the output of commands, checks, your own tools, MCP servers and the web, the raw log of tests, and any result that names a file for credentials (`.env`, keys). What looks like a secret in the rest is replaced; a search for one is not kept.
+- **Limits:** 40 results and 320,000 characters for a task, 14 days, 3 days after a task has ended. A file that is damaged or from another version is set aside and the calls are made again. `contextBudget: { off: [keep] }` turns it off (rebuild `packages/config-yaml` for that name).
+
+## Scripts that only read
+
+`run_read_script` is an experiment and **off by default**: Settings → Tools, group Built-In, turns it on. The model writes a short script that searches, reads outlines and follows imports, and only what it returns goes into the conversation. For six questions that need many lookups, scripts written by hand brought 2,460 tokens to the model instead of about 11,000, in 6 requests instead of 18, with the same answers. Whether your model writes such scripts well was not measured, which is why it is off.
+
+It runs in the sandbox of the custom tools and can only call built-in tools that read and that need no approval in your settings: no edits, commands, tests, network, MCP or custom tools. Thirty seconds, 60 calls, six at a time; Stop ends it. This limits what the script can call. It is not a security boundary of the operating system.
 
 ## What a tool call can be relied on for
 
@@ -396,6 +436,16 @@ LIVE=1 npx vitest run src/redux/thunks/taskReplay.live.test.ts -t "long files"
 
 `LIVE_MODEL="Qwen4 35B A3B Think"` chooses an entry by its name or model id; the first line of the output says which one was used and what the server calls it.
 
+`CONTEXTS=16384,32768,65536` runs the tasks with other sizes of the context. With the stand-in, 16K was enough for two of four tasks, 24K and 32K for three, 48K for all four, and beyond 64K nothing was gained for three of them.
+
+### How well your model uses a long context
+
+```bash
+node scripts/context-quality.mjs --url http://localhost:11434 --model "<name in /v1/models>" --out quality.jsonl
+```
+
+Fills 25, 50, 75 and 90% of the context with made-up code and asks four kinds of question about it: a name that is in the text, the same by meaning, one of three functions that look alike, and one that takes two steps. The evidence is at the start, in the middle or at the end. The table shows from which size on answers get worse and where in the text; if they do, set `contextLength` for that model below it. It only sends requests, and a text is read once for its four questions. `--think` lets the model think first.
+
 ### Comparing settings with your own model
 
 ```bash
@@ -478,12 +528,12 @@ Copy `config.yaml.example` to `~/.continue/config.yaml`. Notes:
 ## Limitations
 
 - Language tools need a working language server in VS Code (they return nothing for languages without one). They are not available in the CLI or JetBrains builds.
-- Only the first workspace root is indexed. The dependency graph is capped at 4000 source files and skips generated paths.
-- Import resolution covers TS/JS, Python, Go, Rust, Ruby, Java/Kotlin/Scala, C-family, PHP and Dart; bare specifiers are tried relative to the workspace root and `src/` only; `tsconfig` `paths` aliases are not parsed, so those imports are treated as external.
+- The project graph covers all folders of the workspace, up to 20,000 source files, and skips generated paths. Rules and project memory are those of the first folder.
+- Import resolution covers TS/JS, Python, Go, Rust, Ruby, Java/Kotlin/Scala, C-family, PHP and Dart; `tsconfig` `baseUrl`, `paths` and `extends` are followed (packages in `extends` are not); other bare specifiers are tried relative to the workspace root and `src/`. Other languages are resolved by their usual layout, not by their build files.
 - Rename and multi-file patches are reviewed per file; rejecting one aborts the remaining files.
 - `web_search` scrapes DuckDuckGo's HTML endpoint and can rate-limit or change format.
 - Compacting a conversation without a task uses the same local model, so that summary costs one extra generation.
-- Complete results are kept in memory only: after a restart a stub or an id leads to running the call again. What a task knows about files and findings is on disk.
+- After a restart a result can only be had back if it may be on the disk ([which ones](#what-is-there-after-a-restart)); a file is read again.
 - In JetBrains searches come without line numbers.
 - The structural autocomplete context is indentation-based; it is least precise for files that mix tabs and spaces or put declarations on continuation lines.
 - `ask_user` only works in the chat UI (not in the CLI).

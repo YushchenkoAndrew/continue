@@ -128,6 +128,8 @@ export function describeToolCall(st: ToolCallState): string {
       return "Reading a web page";
     case T.UpdatePlan:
       return "Updating the plan";
+    case T.RunReadScript:
+      return "Looking things up with a script";
     case T.FindCapabilities:
       return "Looking for skills and tools";
     case T.ReadSkill:

@@ -29,8 +29,13 @@ interface Fit<P> {
   makeRoom(wanted: number, needed: number, limits: CondenseLimits): boolean;
   compact(keepSteps: number): Promise<boolean>;
   plan(): "usual" | "handoff" | "stop";
+  /** A part of the task has ended and all of it is recorded; true once for each. */
+  boundary?(): Promise<boolean>;
   stopped(): boolean;
 }
+
+/** Of the size at which it is replaced anyway. */
+const AT_BOUNDARY = 0.5;
 
 export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   const { budget, contextLength } = f;
@@ -47,6 +52,17 @@ export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   };
 
   let now = size();
+  // Between two parts of a task nothing of the old conversation is needed that is not in the record.
+  // For a short one it would only cost the cache of the server.
+  if (
+    (await f.boundary?.()) &&
+    now &&
+    now.needed >= compact * AT_BOUNDARY &&
+    (await f.compact(1))
+  ) {
+    if (!(await again())) return undefined;
+    now = size();
+  }
   // Where the older conversation can be replaced by a record that has every file once, nothing is
   // shortened before that: the record frees more and loses less.
   const first = f.recorded ? compact : mask;

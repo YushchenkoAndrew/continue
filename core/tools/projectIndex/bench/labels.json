@@ -1,0 +1,242 @@
+{
+  "continue": [
+    [
+      "Why does the agent say a search result is out of date after a file was edited?",
+      [
+        "core/util/evidence.ts",
+        "gui/src/util/taskExecution.ts",
+        "core/util/workspaceVersion.ts"
+      ]
+    ],
+    [
+      "Change how long a test run may take before it is stopped",
+      ["core/tools/implementations/verification.ts"]
+    ],
+    [
+      "Hide passwords and tokens in the command that is shown before it runs",
+      ["core/tools/approval/plan.ts"]
+    ],
+    [
+      "Count tokens of a message that contains images",
+      ["core/llm/countTokens.ts"]
+    ],
+    [
+      "Add a new optional field for chat models to the yaml configuration schema",
+      ["packages/config-yaml/src/schemas/models.ts"]
+    ],
+    [
+      "Ghost text repeats a closing bracket that is already behind the cursor",
+      [
+        "core/autocomplete/postprocessing/delimiters.ts",
+        "core/autocomplete/filtering/BracketMatchingService.ts"
+      ]
+    ],
+    [
+      "The model repeats the same paragraph for ever while answering, it should be cut off",
+      ["core/util/repetitionDetector.ts"]
+    ],
+    [
+      "Unload the completion model when the editor closes",
+      [
+        "core/autocomplete/util/AutocompleteModelLifecycle.ts",
+        "core/llm/unloadModel.ts"
+      ]
+    ],
+    [
+      "Which program finds matches in files and how are its arguments built?",
+      [
+        "extensions/vscode/src/util/ripgrep.ts",
+        "extensions/vscode/src/VsCodeIde.ts"
+      ]
+    ],
+    [
+      "Undo everything the agent did in one task",
+      ["core/edit/journal/revert.ts", "core/edit/journal/index.ts"]
+    ],
+    [
+      "Several experts should discuss a request before the agent starts",
+      ["gui/src/council/orchestrator.ts"]
+    ],
+    [
+      "Fix how a hunk is found when the indentation of the model's patch is wrong",
+      [
+        "core/edit/applyPatch/locate.ts",
+        "core/edit/applyPatch/parse.ts",
+        "core/edit/applyPatch/applyPatch.ts"
+      ]
+    ],
+    [
+      "Text that arrives while streaming should be delivered to the chat less often",
+      ["core/util/chunkBatcher.ts", "gui/src/redux/thunks/streamNormalInput.ts"]
+    ],
+    [
+      "Read test names, counts and failures from the output of vitest",
+      ["core/tools/verification/testResult.ts"]
+    ],
+    [
+      "Refuse addresses of the local network when a page is fetched",
+      [
+        "core/tools/web/webSafety.ts",
+        "core/tools/implementations/webResearch.ts"
+      ]
+    ],
+    [
+      "Status bar item that shows which model is loaded on the server",
+      ["extensions/vscode/src/modelStatus.ts"]
+    ],
+    [
+      "Write a message for the staged changes",
+      ["extensions/vscode/src/commitMessage.ts"]
+    ],
+    [
+      "Which skills are listed to the model and how many",
+      ["core/tools/definitions/readSkill.ts", "core/capabilities/manager.ts"]
+    ],
+    [
+      "resolveImport ignores tsconfig paths of a parent package",
+      [
+        "core/tools/projectIndex/tsPaths.ts",
+        "core/tools/projectIndex/imports.ts"
+      ]
+    ],
+    [
+      "Sort sessions by date in the history list",
+      ["gui/src/components/History/index.tsx"]
+    ],
+    [
+      "Where is the state of a running task written to disk?",
+      ["core/util/taskStore.ts"]
+    ],
+    [
+      "A command that is still running should be ended together with the processes it started",
+      [
+        "core/util/processTerminalStates.ts",
+        "core/tools/implementations/runShell.ts"
+      ]
+    ],
+    [
+      "The button that approves an action must stand on the right",
+      ["gui/src/pages/gui/ToolCallDiv/ApprovalCard.tsx"]
+    ],
+    [
+      "Parse arguments when the model writes invalid JSON",
+      ["core/tools/parseArgs.ts", "core/util/incrementalParseJson.ts"]
+    ],
+    [
+      "How is the prompt for fill-in-the-middle built for each model?",
+      ["core/autocomplete/templating/AutocompleteTemplate.ts"]
+    ],
+    [
+      "Debounce requests while the user is typing",
+      ["core/autocomplete/util/AutocompleteDebouncer.ts"]
+    ],
+    [
+      "Stop a custom script that uses too much memory",
+      [
+        "core/tools/custom/sandbox/sandbox.ts",
+        "core/tools/custom/sandbox/worker.ts"
+      ]
+    ],
+    ["estimateTokens is wrong for long numbers", ["core/util/tokenEstimate.ts"]]
+  ],
+  "python": [
+    [
+      "Parse command line options and print help text",
+      ["argparse.py", "optparse.py"]
+    ],
+    [
+      "How is a header of an email folded into several lines?",
+      [
+        "email/_policybase.py",
+        "email/_header_value_parser.py",
+        "email/header.py"
+      ]
+    ],
+    ["Retry or time out when a TCP connection is opened", ["socket.py"]],
+    [
+      "Create a temporary directory that is removed afterwards",
+      ["tempfile.py"]
+    ],
+    ["Compute the difference between two lists of lines", ["difflib.py"]],
+    [
+      "Limit how many worker threads run submitted jobs",
+      ["concurrent/futures/thread.py"]
+    ],
+    ["Write rows to a comma separated file", ["csv.py"]],
+    ["Serve files of a folder over HTTP", ["http/server.py"]],
+    ["Rotate log files when they get too big", ["logging/handlers.py"]],
+    [
+      "Cancel a coroutine after some seconds",
+      ["asyncio/timeouts.py", "asyncio/tasks.py"]
+    ],
+    ["Find out which arguments a function takes", ["inspect.py"]],
+    ["Copy a folder with everything in it", ["shutil.py"]],
+    ["Decode percent escapes in an address", ["urllib/parse.py"]],
+    [
+      "ZipFile.extractall writes outside of the target folder",
+      ["zipfile/__init__.py"]
+    ],
+    [
+      "Cookies that a server sends are kept for the next request",
+      ["http/cookiejar.py", "http/cookies.py"]
+    ],
+    [
+      "Mock an object in a unit test and check how it was called",
+      ["unittest/mock.py"]
+    ],
+    [
+      "Convert json text to objects, error message with line and column",
+      ["json/decoder.py", "json/scanner.py"]
+    ],
+    ["Share memory between processes", ["multiprocessing/shared_memory.py"]],
+    ["Least recently used cache for function results", ["functools.py"]],
+    ["Read settings from an ini file", ["configparser.py"]]
+  ],
+  "go": [
+    [
+      "Follow redirects of a client request and drop sensitive headers",
+      ["net/http/client.go"]
+    ],
+    [
+      "Decode an object into a struct, matching field names without regard to case",
+      ["encoding/json/decode.go"]
+    ],
+    ["Cancel work when a deadline has passed", ["context/context.go"]],
+    ["Pool of idle connections that are used again", ["net/http/transport.go"]],
+    [
+      "Route patterns with wildcards and methods",
+      ["net/http/pattern.go", "net/http/routing_tree.go", "net/http/server.go"]
+    ],
+    [
+      "Resolve host names without the C library",
+      ["net/dnsclient_unix.go", "net/dnsclient.go", "net/lookup_unix.go"]
+    ],
+    [
+      "Escape text for html attributes in templates",
+      ["html/template/attr.go", "html/template/html.go", "html/escape.go"]
+    ],
+    ["Scan a file line by line, token too long", ["bufio/scan.go"]],
+    ["Wait until all goroutines are finished", ["sync/waitgroup.go"]],
+    ["Format a date with a layout", ["time/format.go"]],
+    ["Open a transaction and roll it back", ["database/sql/sql.go"]],
+    ["Read entries of a zip archive", ["archive/zip/reader.go"]],
+    [
+      "Verify a certificate chain against root certificates",
+      ["crypto/x509/verify.go"]
+    ],
+    [
+      "TLS handshake on the server side",
+      ["crypto/tls/handshake_server.go", "crypto/tls/handshake_server_tls13.go"]
+    ],
+    ["Structured logging as JSON", ["log/slog/json_handler.go"]],
+    ["ReadDir sorted entries of a folder", ["os/dir.go", "os/dir_unix.go"]],
+    [
+      "Parse floating point numbers from text",
+      ["internal/strconv/atof.go", "strconv/number.go"]
+    ],
+    [
+      "Compile a pattern into a program",
+      ["regexp/syntax/compile.go", "regexp/regexp.go"]
+    ]
+  ]
+}

@@ -426,6 +426,8 @@ export function describeActivity(st: ToolCallState): ToolActivity {
       return make("web", "Reading page", short(pick(args, ["url"]), 60));
     case T.UpdatePlan:
       return make("plan", "Planning");
+    case T.RunReadScript:
+      return make("search", "Looking things up with a script");
     case T.FindCapabilities:
       return make(
         "search",

@@ -107,6 +107,10 @@ export interface ILLM
 
   lastRequestId?: string;
 
+  /** `contextLength` of the config, before it was limited to what the server has. */
+  configuredContext?: number;
+  useContextOf?(server: number): void;
+
   complete(
     prompt: string,
     signal: AbortSignal,

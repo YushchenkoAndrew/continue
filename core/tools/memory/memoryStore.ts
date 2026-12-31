@@ -32,7 +32,30 @@ export const MAX_FILE_CHARS = 6000;
 export interface Entry {
   status: "verified" | "assumed" | "";
   text: string;
+  /** Files that show it, as they were on that day (see knowledge.ts). */
+  from?: { on: string; files: { path: string; hash: string }[] };
 }
+
+/** `<!-- seen 2026-12-31: src/a.ts@1a2b3c4d -->` at the end of an entry. */
+const SEEN = /\s*<!-- seen (\d{4}-\d\d-\d\d): ([^>]*?) -->\s*$/;
+function seenOf(text: string): Pick<Entry, "text" | "from"> {
+  const m = SEEN.exec(text);
+  if (!m) return { text };
+  const files = [...m[2].matchAll(/(\S+)@([0-9a-f]{8})(?=\s|$)/g)].map(
+    ([, path, hash]) => ({ path, hash }),
+  );
+  return {
+    text: text.slice(0, m.index),
+    ...(files.length > 0 && { from: { on: m[1], files } }),
+  };
+}
+const seenNote = (from: Entry["from"]) =>
+  from
+    ? ` <!-- seen ${from.on}: ${from.files.map((f) => `${f.path}@${f.hash}`).join(" ")} -->`
+    : "";
+/** What an entry costs to read; the notes on its files are not shown. */
+export const readingLength = (markdown: string) =>
+  markdown.split("\n").reduce((n, l) => n + l.replace(SEEN, "").length + 1, 0);
 export type Doc = Record<string, Entry[]>;
 
 const SECRET_PATTERNS: RegExp[] = [
@@ -89,7 +112,7 @@ export function parseDoc(markdown: string, sections: readonly string[]): Doc {
     if (m)
       doc[current].push({
         status: (m[1] as Entry["status"]) ?? "",
-        text: m[2],
+        ...seenOf(m[2]),
       });
   }
   return doc;
@@ -120,7 +143,9 @@ export function renderDoc(
     if (entries.length === 0) continue;
     parts.push(`## ${s}`);
     for (const e of entries)
-      parts.push(`- ${e.status ? `[${e.status}] ` : ""}${e.text}`);
+      parts.push(
+        `- ${e.status ? `[${e.status}] ` : ""}${e.text}${seenNote(e.from)}`,
+      );
     parts.push("");
   }
   return parts.join("\n").trimEnd() + "\n";
@@ -154,6 +179,7 @@ export function applyMemoryOp(
   text: string | undefined,
   status: Entry["status"],
   match: string | undefined,
+  from?: Entry["from"],
 ): string {
   const list = doc[section];
   if (!list) throw new Error(`Unknown section "${section}".`);
@@ -188,13 +214,17 @@ export function applyMemoryOp(
 
   if (op === "update") {
     const i = findMatch();
-    list[i] = { status: status || list[i].status, text: text.trim() };
+    list[i] = { status: status || list[i].status, text: text.trim(), from };
     return `Updated ${section}.`;
   }
   // add: fold near-duplicates into the existing entry instead of accumulating
   const dup = list.findIndex((e) => similarity(e.text, text) >= 0.7);
   if (dup >= 0) {
-    list[dup] = { status: status || list[dup].status, text: text.trim() };
+    list[dup] = {
+      status: status || list[dup].status,
+      text: text.trim(),
+      from,
+    };
     return `Merged with an existing similar entry in ${section}.`;
   }
   if (list.length >= MAX_ENTRIES_PER_SECTION) {
@@ -202,7 +232,7 @@ export function applyMemoryOp(
       `${section} is full (${MAX_ENTRIES_PER_SECTION} entries). Remove or merge outdated entries first.`,
     );
   }
-  list.push({ status: status || "assumed", text: text.trim() });
+  list.push({ status: status || "assumed", text: text.trim(), from });
   return `Added to ${section}.`;
 }
 

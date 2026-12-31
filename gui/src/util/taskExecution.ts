@@ -6,6 +6,7 @@ import {
   ContextItem,
   ContextItemWithId,
   ToolCallState,
+  Tool,
 } from "core";
 import { CUSTOM_TOOL_GROUP, FILES_WRITTEN } from "core/tools/custom/types";
 import { normalizeStatus } from "core/tools/memory/plan";
@@ -16,9 +17,11 @@ import {
 } from "core/util/messageContent";
 import {
   CallContext,
+  comparedWith,
   EvidenceEntry,
   EvidenceRegistry,
   EvidenceVersion,
+  KEPT_ON_DISK,
   normalizePathArg,
   operationKey,
   readRange,
@@ -96,6 +99,13 @@ import {
 import type { InspectedChange } from "core/edit/journal/inspect";
 import { inferRole } from "core/util/contextMap";
 import { ContextBudget, contextBudget } from "core/util/contextBudget";
+import {
+  advanceParts,
+  currentPart,
+  openParts,
+  setParts,
+} from "core/util/taskParts";
+import { isAskedFor, toolsThatFit } from "core/util/toolBudget";
 import { stripAnsi } from "core/util/ansi";
 import { summaryOf } from "core/tools/verification/testResult";
 import { viewOf } from "core/util/resultView";
@@ -110,7 +120,7 @@ import { lastUserIndex, userMessageText } from "./agentPlan";
 import { effectOf } from "./editCoordinator";
 import { onRuntimeChange, peekRuntime, userTaskId } from "./agentRuntime";
 import { fileFingerprint } from "./staleFileGuard";
-import { serverCounted, tokenFactor } from "./tokenFactor";
+import { answerWasLong, serverCounted, tokenFactor } from "./tokenFactor";
 import { taskRefOfToolCall } from "./taskRef";
 
 /**
@@ -137,6 +147,15 @@ interface Session {
   messageId?: string;
   messageAt: number;
   wantsFresh: boolean;
+  /** Searches that are out of date, by their key. */
+  earlier: Map<string, EvidenceEntry>;
+  /** Results to put on the disk with the task, and those that are there. */
+  toKeep: Set<string>;
+  onDisk: Set<string>;
+  /** The last call for notes or the plan, and the last other call before it. */
+  noted?: { key: string; after?: string };
+  /** A part of the task has ended since the last request. */
+  partEnded?: boolean;
   /** The task was just taken over: what it had read is loaded once for the request. */
   resume?: boolean;
   /** Repeats of a failed call let through because the workspace had changed, per call. */
@@ -218,6 +237,9 @@ function sessionFor(id: string): Session {
       trace: [],
       messageAt: 0,
       wantsFresh: false,
+      earlier: new Map(),
+      toKeep: new Set(),
+      onDisk: new Set(),
       retried: new Map(),
       takenOver: false,
       inFlight: new Map(),
@@ -246,6 +268,11 @@ function sessionFor(id: string): Session {
 }
 
 function changed(s: Session) {
+  const t = s.ledger;
+  if (t?.parts) {
+    const ended = advanceParts(t, Date.now());
+    if (ended) s.partEnded = true;
+  }
   version++;
   if (s.ledger) scheduleSave(s.ledger);
   for (const l of listeners) l();
@@ -292,12 +319,47 @@ export function flushTasks(): Promise<void> {
         const res = await m.request("tasks/save", { ledger });
         if (res.status === "success" && !res.content.saved)
           await adoptStored(m, ledger);
+        await keepOnDisk(m, ledger);
       } catch (e) {
         console.warn("Could not save the task", e);
       }
     }
   });
   return saving;
+}
+
+/** Results of this task that may be on the disk, for whoever takes it up after a restart. */
+async function keepOnDisk(m: IIdeMessenger, ledger: TaskLedger) {
+  const s = [...sessions.values()].find((x) => x.ledger?.id === ledger.id);
+  if (!s || s.toKeep.size === 0) return;
+  const results = [...s.toKeep].flatMap((ref) => {
+    const e = s.registry.byRef(ref);
+    if (!e) return [];
+    return [
+      {
+        ref,
+        tool: e.tool,
+        args: e.args,
+        items: e.items,
+        summary: e.summary,
+        at: e.at,
+        repo: e.repo,
+        ...(e.tool === T.RunTests && {
+          files: ledger.changes
+            .filter((c) => c.state === "applied")
+            .flatMap((c) => c.files),
+        }),
+      },
+    ];
+  });
+  s.toKeep.clear();
+  const res = await m.request("evidence/keep", {
+    workspace: ledger.workspace,
+    task: ledger.id,
+    results,
+  });
+  if (res.status === "success")
+    for (const ref of res.content?.kept ?? []) s.onDisk.add(ref);
 }
 
 /** Another window got further with this task: go on from there instead of overwriting it. */
@@ -374,6 +436,9 @@ function forgetEvidence(s: Session) {
   s.asked.clear();
   s.nextPart.clear();
   s.cutBy.clear();
+  s.earlier.clear();
+  s.toKeep.clear();
+  s.onDisk.clear();
 }
 
 /**
@@ -422,7 +487,7 @@ export async function taskRequestStarted(
         const ledger = await loadLedger(m, workspace, t.id);
         if (ledger?.sessions.at(-1) === sessionId) {
           s.ledger = ledger;
-          await checkLedger(m, ledger, now);
+          s.onDisk = await checkLedger(m, ledger, now);
           break;
         }
       }
@@ -441,7 +506,7 @@ export async function taskRequestStarted(
           forgetEvidence(s);
           s.takenOver = true;
           s.resume = true;
-          await checkLedger(m, ledger, now);
+          s.onDisk = await checkLedger(m, ledger, now);
         }
       }
       if (s.ledger) continueLedger(s.ledger, sessionId, text, now);
@@ -631,6 +696,8 @@ async function refresh(
   const prints = new Map<string, string | undefined>();
   const drop = (e: EvidenceEntry, why: string) => {
     s.registry.forget(e);
+    // for saying what is different when it is asked for again
+    if (e.tool === T.GrepSearch) s.earlier.set(e.key, e);
     if (s.ledger) invalidateOp(s.ledger, e.key, why, now);
   };
   for (const e of s.registry.list()) {
@@ -708,6 +775,33 @@ async function checkLedger(m: IIdeMessenger, t: TaskLedger, now: number) {
         invalidateOp(t, o.key, "another commit is checked out", now);
     } else if (o.version !== "o") o.unchecked = true;
   }
+  return checkKept(m, t, now);
+}
+
+/** Compares the results on the disk with the files as they are; returns those that can be had. */
+async function checkKept(
+  m: IIdeMessenger,
+  t: TaskLedger,
+  now: number,
+): Promise<Set<string>> {
+  const res = await m
+    .request("evidence/check", { workspace: t.workspace, task: t.id })
+    .catch(() => undefined);
+  const there = new Set<string>();
+  if (res?.status !== "success") return there;
+  for (const k of res.content ?? []) {
+    const why = `${k.changed.slice(0, 2).join(" and ")} changed`;
+    for (const v of t.verifications)
+      if (v.ref === k.ref && k.standing === "changed") v.stale = why;
+    const o = t.ops.find((x) => x.ref === k.ref);
+    if (!o || o.stale) continue;
+    if (k.standing === "changed") invalidateOp(t, o.key, why, now);
+    else {
+      there.add(k.ref);
+      if (k.standing === "same") o.unchecked = undefined;
+    }
+  }
+  return there;
 }
 const stored = (version: string | undefined) => version?.slice(0, 160);
 
@@ -724,6 +818,8 @@ export interface ToolTicket {
   decision: ToolDecision;
   version?: CallVersion;
   startedAt: number;
+  /** The same search before files changed, still in front of the model. */
+  was?: Pick<EvidenceEntry, "ref" | "items">;
   done: () => void;
 }
 
@@ -742,10 +838,19 @@ function provenPlan(s: Session, args: any): ToolDecision {
   const t = s.ledger;
   const plan = peekRuntime(s.id)?.plan ?? [];
   if (!t) return { action: "run" };
+  // the list that is on the disk is that of a part that is done
+  const part = currentPart(t);
+  const fresh = !!part && t.steps.length === 0 && t.parts![0] !== part;
+  if (fresh && !Array.isArray(args?.steps) && !Array.isArray(args?.parts))
+    return {
+      action: "refuse",
+      message: `The plan is that of a finished part. Send steps for ${part.id} "${part.title}".`,
+    };
   const open: string[] = [];
   const check = (item: any, text: string | undefined) => {
     if (normalizeStatus(item?.status) !== "done" || !text) return item;
-    if (plan.some((p) => p.text === text && p.status === "done")) return item;
+    if (!fresh && plan.some((p) => p.text === text && p.status === "done"))
+      return item;
     const problem = stepProblem(t, text);
     if (!problem) return item;
     open.push(`"${text.slice(0, 80)}": ${problem}`);
@@ -753,9 +858,16 @@ function provenPlan(s: Session, args: any): ToolDecision {
   };
   const next = { ...args };
   if (Array.isArray(args?.steps))
-    next.steps = args.steps.map((x: any) =>
-      check(x, x?.text && String(x.text)),
-    );
+    next.steps = args.steps.map((x: any) => {
+      const step = typeof x === "string" ? { text: x } : x;
+      return check(
+        // a step that is called as one of the last part is not done because that was
+        fresh && !normalizeStatus(step?.status)
+          ? { ...step, status: "pending" }
+          : step,
+        step?.text && String(step.text),
+      );
+    });
   if (Array.isArray(args?.set))
     next.set = args.set.map((x: any) =>
       check(
@@ -765,7 +877,7 @@ function provenPlan(s: Session, args: any): ToolDecision {
       ),
     );
   return open.length === 0
-    ? { action: "run" }
+    ? { action: "run", ...(fresh && { args: next }) }
     : {
         action: "run",
         args: next,
@@ -884,6 +996,59 @@ function relevantLines(s: Session, text: string, max: number): string {
 const EXCERPT_CHARS = 700;
 
 /** `get_task_state evidence="E4"`: the kept result, or the call once more for a stated reason. */
+const ago = (ms: number) =>
+  ms < 5_400_000
+    ? `${Math.max(1, Math.round(ms / 60_000))} minutes`
+    : ms < 172_800_000
+      ? `${Math.round(ms / 3_600_000)} hours`
+      : `${Math.round(ms / 86_400_000)} days`;
+
+/** A result from before the restart, if what it depends on has not changed. */
+async function fromDisk(
+  m: IIdeMessenger,
+  s: Session,
+  ref: string,
+): Promise<EvidenceEntry | undefined> {
+  const t = s.ledger;
+  if (!t || !s.budget.on("keep") || !t.ops.some((o) => o.ref === ref))
+    return undefined;
+  const res = await m
+    .request("evidence/load", { workspace: t.workspace, task: t.id, ref })
+    .catch(() => undefined);
+  const kept = res?.status === "success" ? res.content : undefined;
+  if (!kept) return undefined;
+  if (kept.standing === "changed") {
+    const op = t.ops.find((o) => o.ref === ref)!;
+    invalidateOp(
+      t,
+      op.key,
+      `${kept.changed.slice(0, 2).join(" and ")} changed`,
+      Date.now(),
+    );
+    return undefined;
+  }
+  const standing = {
+    same: "what it depends on has not changed since",
+    "its-files":
+      "the files in it have not changed since; whether other files belong in it now was not checked",
+    unknown: "whether it still holds was not checked",
+  }[kept.standing];
+  const note = `[${ref} was collected ${ago(Date.now() - kept.at)} ago, before a restart; ${standing}. refresh="<why>" makes the call again.]`;
+  s.registry.record(
+    kept.tool,
+    kept.args,
+    undefined,
+    withNote(kept.items, note),
+    {
+      epoch: s.messageId ?? "",
+      now: kept.at,
+      ref,
+      repo: kept.repo,
+    },
+  );
+  return s.registry.byRef(ref);
+}
+
 async function evidenceById(
   m: IIdeMessenger,
   s: Session,
@@ -893,7 +1058,7 @@ async function evidenceById(
   const args = call.parsedArgs ?? {};
   const ref = String(args.evidence).trim().toUpperCase();
   await refresh(m, s);
-  const entry = s.registry.byRef(ref);
+  const entry = s.registry.byRef(ref) ?? (await fromDisk(m, s, ref));
   if (!entry) {
     const op = s.ledger?.ops.find((o) => o.ref === ref);
     return {
@@ -1161,6 +1326,10 @@ function keep(
       : version?.key;
   const ref = s.ledger ? nextRef(s.ledger) : `E${++s.refs}`;
   hold(s, ref, callId);
+  if (s.ledger && KEPT_ON_DISK.has(tool) && s.budget.on("keep")) {
+    s.toKeep.add(ref);
+    scheduleSave(s.ledger);
+  }
   const { novel, summary } = s.registry.record(tool, args, key, items, {
     epoch: s.messageId ?? "",
     now: about.now,
@@ -1339,7 +1508,12 @@ export async function beforeTool(
         (before?.status === "failed" ? "it failed before" : undefined) ??
         (before ? "the earlier result is not kept any more" : undefined));
   if (why) noteRetry(s, tool, args, why);
-  return ticket(run, v, done);
+  const old = s.earlier.get(key);
+  s.earlier.delete(key);
+  return {
+    ...ticket(run, v, done),
+    ...(old?.callId && context.visible!(old.callId) && { was: old }),
+  };
 }
 
 function blockedText(
@@ -1483,14 +1657,44 @@ function noteFailure(
  * A call whose arguments did not hold: it never ran, but it is a failure like any other. Not
  * counted, the same broken call could be repeated for as long as the model likes.
  */
+/**
+ * Notes and the plan are no work on the task, so they do not count as calls that brought nothing. But
+ * the same one again, with nothing in between, is going in circles like any other.
+ */
+function noteAgain(s: Session, call: ToolCallState) {
+  const tool = call.toolCall.function.name;
+  const last = s.trace.at(-1)?.callId;
+  const key = `${tool} ${JSON.stringify(call.parsedArgs ?? {})}`;
+  const again = s.noted?.key === key && s.noted.after === last;
+  if (again)
+    push(
+      s,
+      {
+        key,
+        outcome: "ran",
+        progress: false,
+        callId: call.toolCallId,
+        summary: `${tool} with the same content again`,
+      },
+      Date.now(),
+    );
+  s.noted = { key, after: s.trace.at(-1)?.callId };
+}
+
+/** What the user asked for in this task before the latest message, the latest first. */
+export function earlierRequests(sessionId: string): string[] {
+  const t = sessions.get(sessionId)?.ledger;
+  return t ? [...t.followUps].reverse().concat(t.request) : [];
+}
+
 export function failedBeforeRun(
   sessionId: string,
   call: ToolCallState,
   error: string,
 ) {
   const tool = call.toolCall.function.name;
-  if (BOOKKEEPING.has(tool)) return;
   const s = sessionFor(sessionId);
+  if (BOOKKEEPING.has(tool)) return noteAgain(s, call);
   const key = operationKey(tool, call.parsedArgs ?? {});
   noteFailure(s, call, key, error, 0, Date.now());
 }
@@ -1508,6 +1712,7 @@ export function afterTool(
   const tool = call.toolCall.function.name;
   const args = call.parsedArgs ?? {};
   const now = Date.now();
+  if (BOOKKEEPING.has(tool)) noteAgain(s, call);
   if (tool === T.GetTaskState && !error && args.task) {
     void adoptTask(s, String(args.task), now);
     return output;
@@ -1520,6 +1725,18 @@ export function afterTool(
     );
     changed(s);
   }
+  if (
+    tool === T.UpdatePlan &&
+    !error &&
+    s.ledger &&
+    Array.isArray(args.parts)
+  ) {
+    setParts(s.ledger, args.parts.map(String), now);
+    changed(s);
+  }
+  // the same words can be the plan of the next part
+  if (tool === T.UpdatePlan && !error && s.ledger?.steps.length === 0)
+    s.planSeen = undefined;
   if (tool === T.UpdatePlan && !error && ticket.decision.action === "run") {
     const { note } = ticket.decision;
     // after the list, which is what the panel reads
@@ -1585,7 +1802,27 @@ export function afterTool(
     repo: git?.repo,
     head: git?.head,
   });
-  items = inBudget(s, tool, ref, items);
+  const compared =
+    ticket.was &&
+    s.budget.on("repeats") &&
+    complete.length === 1 &&
+    comparedWith(
+      renderContextItems(ticket.was.items),
+      complete[0].content,
+      ticket.was.ref,
+    );
+  if (compared && estimateTokens(compared, tokenFactor()) < s.budget.result) {
+    // only a part of it is in the conversation
+    const entry = s.registry.byRef(ref);
+    if (entry) entry.callId = undefined;
+    s.holders.delete(ref);
+    items = [
+      {
+        ...complete[0],
+        content: `${compared}\n[All of it: get_task_state evidence="${ref}"]`,
+      },
+    ];
+  } else items = inBudget(s, tool, ref, items);
   const mixed = git && gitConsistency(s, git, ref, !!args.repo, now);
   if (mixed) items = withNote(items, mixed);
   if (ticket.decision.note) items = withNote(items, ticket.decision.note);
@@ -1808,13 +2045,14 @@ async function adoptTask(s: Session, id: string, now: number) {
   const { workspace } = await listTasks(messenger);
   const ledger = await loadLedger(messenger, workspace, id);
   if (!ledger || !isUnfinished(ledger)) return;
-  await checkLedger(messenger, ledger, now);
+  const there = await checkLedger(messenger, ledger, now);
   if (s.ledger) {
     setLedgerStatus(s.ledger, "abandoned", now);
     scheduleSave(s.ledger);
   }
   s.ledger = ledger;
   forgetEvidence(s);
+  s.onDisk = there;
   s.planSeen = undefined;
   s.takenOver = true;
   s.choice = undefined;
@@ -1941,10 +2179,15 @@ export async function resumeContext(
     string,
     { from: number; to: number; version?: string }
   >();
+  const behind = new Set(
+    (t.parts ?? []).flatMap((p) => p.handoff?.changed.map((c) => c.file) ?? []),
+  );
   for (const o of [...t.ops].reverse()) {
     const r = /(?:^| in )(\S+) lines (\d+)-(\d+)(?: of (\d+))?/.exec(o.summary);
     if (o.status !== "ok" || !/^read_(file|symbol)/.test(o.tool) || !r)
       continue;
+    // the work on it is over, its handoff says what was done
+    if (behind.has(r[1]) && o.at < (currentPart(t)?.startedAt ?? 0)) continue;
     const from = Number(r[2]);
     const most = from + RESUME_LINES - 1;
     // read to the end: to wherever the end is now
@@ -2138,6 +2381,8 @@ function whereRefsAre(
       present.add(ref);
     else if (s.registry.byRef(ref)) hidden.push(ref);
   }
+  for (const ref of s.onDisk)
+    if (!present.has(ref) && !hidden.includes(ref)) hidden.push(ref);
   return { hidden, present };
 }
 const isResumed = (callId: string) => callId.startsWith("resume-");
@@ -2171,6 +2416,8 @@ export interface RequestShape {
     cached?: number;
     firstTokenMs: number;
     written?: { tokens: number; ms: number };
+    /** The answer ended because nothing more fitted into the context. */
+    full?: boolean;
   };
 }
 const MAX_SHAPES = 60;
@@ -2293,6 +2540,46 @@ export function requestCompiled(
 
 /** The tools are the same objects from step to step. */
 const measuredTools = new WeakMap<object, number>();
+/** Tools that were left out for room, by session. */
+const offered = new Map<string, { left: string[] }>();
+
+/** The tools of a request; the same ones for the whole conversation (see core/util/toolBudget.ts). */
+export function offeredTools(
+  sessionId: string,
+  history: ChatHistoryItem[],
+  tools: Tool[],
+  /** Missing where neither the config nor the server says it: then nothing is left out on a guess. */
+  context: number | undefined,
+): Tool[] {
+  if (tools.length === 0 || !context) return tools;
+  const request = history
+    .filter((h) => h.message.role === "user")
+    .map((h) => renderChatMessage(h.message))
+    .join("\n");
+  const used = new Set(
+    history.flatMap((h) =>
+      (h.toolCallStates ?? []).map((c) => c.toolCall.function.name),
+    ),
+  );
+  const before = offered.get(sessionId);
+  let list: Tool[];
+  let left: string[];
+  if (before) {
+    // counts get better from step to step; that must not change the beginning of the request
+    left = before.left.filter((n) => !used.has(n) && !isAskedFor(n, request));
+    list = tools.filter((t) => !left.includes(t.function.name));
+  } else
+    ({ tools: list, left } = toolsThatFit(
+      tools,
+      context,
+      (some) => toolTokens(some) * tokenFactor(),
+      request,
+      used,
+    ));
+  offered.set(sessionId, { left });
+  return list;
+}
+
 export function toolTokens(tools: unknown[]): number {
   let n = 0;
   for (const tool of tools as { function: object }[]) {
@@ -2329,6 +2616,9 @@ export function serverWrote(sessionId: string, tokens: number, ms: number) {
   const served = shapes.get(sessionId)?.at(-1)?.served;
   if (!s || !served || !(ms > 0)) return;
   served.written = { tokens, ms: Math.round(ms) };
+  answerWasLong(tokens);
+  // nothing fits behind it: the answer was cut off, not ended
+  served.full = served.tokens + tokens >= s.contextLength - 8;
   if (!s.ledger) return;
   const m = s.ledger.metrics;
   m.writtenTokens = (m.writtenTokens ?? 0) + tokens;
@@ -2343,6 +2633,34 @@ export function answerCalled(sessionId: string, calls: number) {
   m.callsAsked = (m.callsAsked ?? 0) + calls;
   m.mostCalls = Math.max(m.mostCalls ?? 0, calls);
   if (calls > 1) m.answersWithSeveral = (m.answersWithSeveral ?? 0) + 1;
+}
+
+/** Tokens a request of this session can have, as decided for the last one. */
+export const contextOf = (sessionId: string): number | undefined =>
+  sessions.get(sessionId)?.contextLength;
+
+/** Configured, on the server, used; the difference is what people look for when something is cut. */
+function contextLine(says: ServerSupport, used: number, reserve: number) {
+  const { context, configured, textFactor } = says;
+  if (!context)
+    return `Context: ${used} tokens, as configured; the server did not say what it has. ${reserve} kept free for the answer`;
+  const where =
+    context.from === "running"
+      ? "on the server"
+      : "as the server will start it";
+  const advice =
+    configured && configured > context.tokens
+      ? "; config.yaml has more than there is, the smaller number is used"
+      : configured && configured < context.tokens * 0.9
+        ? "; config.yaml leaves the rest unused"
+        : "";
+  const flags = Object.entries(context.flags ?? {})
+    .filter(([k]) => k !== "ctx-size" && k !== "parallel")
+    .map(([k, v]) => `${k} ${v}`);
+  return [
+    `Context: ${used} tokens used of ${context.tokens} ${where}${context.slots ? ` (${context.slots} slot${context.slots > 1 ? "s" : ""})` : ""}, ${configured ?? "nothing"} in config.yaml${advice}. ${reserve} kept free for the answer`,
+    `Token counts: estimated${textFactor ? `, corrected by the server's tokenizer (×${textFactor})` : ""} and by what it reports${context.build ? `. Server ${context.build}` : ""}${flags.length > 0 ? `, ${flags.join(", ")}` : ""}`,
+  ].join("\n");
 }
 
 /** What the server does with the requests of this session, for the report. */
@@ -2762,6 +3080,23 @@ const achieved = (t: TaskLedger) =>
  * few requests without the task getting any further does not help: then only the last round is kept
  * (a fresh start from the recorded state), and if that does not help either, the turn ends.
  */
+export const partsDone = (sessionId: string): number =>
+  sessions.get(sessionId)?.ledger?.parts?.filter((p) => p.state === "done")
+    .length ?? 0;
+
+/**
+ * A part of the task has ended since the last request, and what is needed of it is on the disk: the
+ * next one can begin without the conversation of this one. Whether it does is decided by how much
+ * of the context is taken.
+ */
+export async function takeFreshStart(sessionId: string): Promise<boolean> {
+  const s = sessions.get(sessionId);
+  if (!s?.partEnded || !s.budget.on("compaction")) return false;
+  s.partEnded = false;
+  await flushTasks();
+  return true;
+}
+
 export function compactionPlan(
   sessionId: string,
 ): "usual" | "handoff" | "stop" {
@@ -2958,13 +3293,24 @@ export function taskReport(sessionId: string): string | undefined {
       ? [
           `Several tool calls per answer: ${says.severalCalls.on ? "asked for" : "not asked for"} (${{ config: "set in config.yaml", template: "as the model's template on the server says", "no answer": "the server did not say whether the model can", "not a local server": "not a local server" }[says.severalCalls.from]})`,
           `Thinking while collecting: ${s.budget.readingThought === undefined ? "no limit set" : says.thinkingBudget ? `at most ${s.budget.readingThought} tokens` : "limit set, but this server does not take one, or config.yaml sets its own"}`,
+          contextLine(says, s.contextLength, s.budget.reserve),
+        ]
+      : []),
+    ...(offered.get(sessionId)?.left.length
+      ? [
+          `Tools left out, for the list would take more than a third of this context: ${offered.get(sessionId)!.left.join(", ")}`,
+        ]
+      : []),
+    ...(s.onDisk.size > 0
+      ? [
+          `Results on the disk for after a restart: ${[...s.onDisk].slice(-20).join(" ")}`,
         ]
       : []),
     "",
     "Last requests (results in full / shortened / missing)",
     ...list.map(
       (r, i) =>
-        `- ${i - list.length + 1}: ${r.tokens} tokens (${Math.round(r.share * 100)}%), ${r.full.join(" ") || "-"} / ${r.short.join(" ") || "-"} / ${r.missing.join(" ") || "-"}${r.reasoning ? `, reasoning of ${r.reasoning} steps` : ""}${r.parts ? `; about ${r.parts.system} system, ${r.parts.tools} tools, ${r.parts.results} results, ${r.parts.state} state${r.stateApart ? " in its own message" : ""} (version ${r.state ?? "-"})` : ""}${r.served ? `; server: ${r.served.tokens} tokens${r.served.cached !== undefined ? `, ${r.served.cached} of them cached` : ""}, first token after ${r.served.firstTokenMs} ms${r.served.written ? `, wrote ${r.served.written.tokens} at ${speed(r.served.written.tokens, r.served.written.ms)}` : ""}` : ""}${r.trimmed ? ", trimmed" : ""}${r.hasUserRequest ? "" : ", WITHOUT the request"}${r.unpaired.length ? `, unpaired: ${r.unpaired.length}` : ""}`,
+        `- ${i - list.length + 1}: ${r.tokens} tokens (${Math.round(r.share * 100)}%), ${r.full.join(" ") || "-"} / ${r.short.join(" ") || "-"} / ${r.missing.join(" ") || "-"}${r.reasoning ? `, reasoning of ${r.reasoning} steps` : ""}${r.parts ? `; about ${r.parts.system} system, ${r.parts.tools} tools, ${r.parts.results} results, ${r.parts.state} state${r.stateApart ? " in its own message" : ""} (version ${r.state ?? "-"})` : ""}${r.served ? `; server: ${r.served.tokens} tokens${r.served.cached !== undefined ? `, ${r.served.cached} of them cached` : ""}, first token after ${r.served.firstTokenMs} ms${r.served.written ? `, wrote ${r.served.written.tokens} at ${speed(r.served.written.tokens, r.served.written.ms)}` : ""}${r.served.full ? ", CUT OFF: the context was full" : ""}` : ""}${r.trimmed ? ", trimmed" : ""}${r.hasUserRequest ? "" : ", WITHOUT the request"}${r.unpaired.length ? `, unpaired: ${r.unpaired.length}` : ""}`,
     ),
   ].join("\n");
 }
@@ -2999,6 +3345,7 @@ export function taskNote(
     !s.takenOver &&
     !s.loop &&
     !s.editNote &&
+    !t.parts &&
     t.changes.every((c) => c.found?.onDisk !== false) &&
     hidden.length === 0 &&
     !t.ops.some((o) => o.stale) &&
@@ -3108,6 +3455,9 @@ export function endOfTurnProblem(
   if (ANNOUNCES.test(last) && !NO_ANNOUNCEMENT.test(last)) {
     return `\n\nYou announced "${last.slice(0, 140)}" and stopped without doing it. Call the tool for it now, or give the final answer.${t ? ` ${nextStep(t)}` : ""}`;
   }
+  const part = t?.implementation && !t.blocker ? openParts(t)[0] : undefined;
+  if (t && part && !/\?\s*$/.test(last))
+    return `\n\nThe task is not finished: ${part} is left. ${nextStep(t)} If something keeps you from it, mark the step blocked and say what is needed.`;
   if (t && t.changes.some((c) => c.state === "applied")) {
     const claim = sentences.find(
       (x) => CLAIMS_TESTS_PASS.test(x) && !NEGATED.test(x),

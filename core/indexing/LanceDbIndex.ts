@@ -1,3 +1,4 @@
+import { embeddedText } from "../tools/projectIndex/facts";
 import { RunResult } from "sqlite3";
 import { v4 as uuidv4 } from "uuid";
 
@@ -43,7 +44,8 @@ export class LanceDbIndex implements CodebaseIndex {
 
   relativeExpectedTime: number = 13;
   get artifactId(): string {
-    return `vectordb::${this.embeddingsProvider?.embeddingId}`;
+    // 2: chunks are embedded with their place and names in front
+    return `vectordb2::${this.embeddingsProvider?.embeddingId}`;
   }
 
   /**
@@ -200,7 +202,9 @@ export class LanceDbIndex implements CodebaseIndex {
       return [];
     }
     try {
-      return await this.embeddingsProvider.embed(chunks.map((c) => c.content));
+      return await this.embeddingsProvider.embed(
+        chunks.map((c) => embeddedText(c.filepath, c.content)),
+      );
     } catch (err) {
       throw new Error(
         `Failed to generate embeddings for ${chunks.length} chunks with provider: ${this.embeddingsProvider.embeddingId}: ${err}`,
@@ -264,6 +268,15 @@ export class LanceDbIndex implements CodebaseIndex {
     const lanceTableName = this.tableNameForTag(tag);
     const lanceDb = await lance.connect(getLanceDbPath());
     const existingLanceTables = await lanceDb.tableNames();
+    // vectors of an earlier form cannot be compared with these
+    const former = this.artifactId.replace("vectordb2::", "vectordb::");
+    const formerTable = this.tableNameForTag({ ...tag, artifactId: former });
+    if (existingLanceTables.includes(formerTable)) {
+      await lanceDb.dropTable(formerTable);
+      await sqliteDb.run("DELETE FROM lance_db_cache WHERE artifact_id = ?", [
+        former,
+      ]);
+    }
 
     let lanceTable: LanceType.Table<number[]> | undefined = undefined;
     let needToCreateLanceTable = !existingLanceTables.includes(lanceTableName);

@@ -43,6 +43,7 @@ export enum BuiltInToolNames {
   GetTaskState = "get_task_state",
   UpdatePlan = "update_plan",
   AskUser = "ask_user",
+  RunReadScript = "run_read_script",
   FindCapabilities = "find_capabilities",
   DraftCapability = "draft_capability",
   ChangeCapability = "change_capability",

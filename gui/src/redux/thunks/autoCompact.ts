@@ -3,6 +3,7 @@ import { agentStateBlock } from "core/util/runtimeState";
 import { foldRuntime } from "../../util/agentRuntime";
 import {
   carriedEvidence,
+  contextOf,
   recordedConversation,
 } from "../../util/taskExecution";
 import {
@@ -74,7 +75,7 @@ export const autoCompact = createAsyncThunk<
     const prompt = buildCompactionPrompt(
       history,
       idx,
-      model.contextLength ?? 8192,
+      contextOf(sessionId) ?? model.contextLength ?? 8192,
     );
     const res = await extra.ideMessenger.request("llm/complete", {
       prompt,

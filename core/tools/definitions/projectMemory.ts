@@ -64,6 +64,12 @@ export const updateProjectMemoryTool: Tool = {
           description: "The fact (max 300 chars); for add and update",
         },
         status: { type: "string", enum: ["verified", "assumed"] },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Files that show it; when they change it is marked for a new check",
+        },
         match: {
           type: "string",
           description: "Substring of the entry to update/remove",

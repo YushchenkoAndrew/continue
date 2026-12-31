@@ -1,6 +1,6 @@
 import type { IDE } from "../..";
 import { isTestTask } from "../../util/taskLedger";
-import { extractTaskTerms } from "../implementations/prepareContext";
+import { extractTaskTerms } from "../../util/taskTerms";
 import {
   getProjectIndex,
   ProjectIndex,

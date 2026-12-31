@@ -6,6 +6,7 @@ import { v4 as uuidv4 } from "uuid";
 
 import { CompletionProvider } from "./autocomplete/CompletionProvider";
 import { AutocompleteLruCache } from "./autocomplete/util/AutocompleteLruCache";
+import { checkResults, keepResults, loadResult } from "./util/evidenceStore";
 import {
   openedFilesLruCache,
   prevFilepaths,
@@ -111,6 +112,7 @@ import {
   cancelVerification,
   rawTestOutput,
 } from "./tools/implementations/verification";
+import { cancelReadScript } from "./tools/script/readScript";
 import { startingPoints } from "./tools/projectIndex/startingPoints";
 import { unloadRouterModel } from "./llm/unloadModel";
 import { BeforeAfterDiff } from "./nextEdit/context/diffFormatting";
@@ -379,6 +381,16 @@ export class Core {
     on("tasks/load", (msg) => loadTask(msg.data.workspace, msg.data.id));
 
     on("tasks/save", (msg) => saveTask(msg.data.ledger));
+
+    on("evidence/keep", ({ data }) =>
+      keepResults(this.ide, data.workspace, data.task, data.results),
+    );
+    on("evidence/check", ({ data }) =>
+      checkResults(this.ide, data.workspace, data.task),
+    );
+    on("evidence/load", ({ data }) =>
+      loadResult(this.ide, data.workspace, data.task, data.ref),
+    );
 
     on("evidence/version", (msg) => evidenceVersion(this.ide, msg.data?.since));
 
@@ -700,7 +712,10 @@ export class Core {
     on("llm/serverSupport", async () => {
       const model = (await this.configHandler.loadConfig()).config
         ?.selectedModelByRole.chat;
-      return model ? serverSupport(model) : undefined;
+      if (!model) return undefined;
+      const says = await serverSupport(model);
+      if (says.context) model.useContextOf?.(says.context.tokens);
+      return says;
     });
 
     // Provide messenger to utils so they can interact with GUI + state
@@ -1165,6 +1180,7 @@ export class Core {
     on("tools/cancel", async ({ data: { toolCallId, rejected } }) => {
       CustomToolManager.getInstance().cancel(toolCallId);
       cancelVerification(toolCallId);
+      cancelReadScript(toolCallId);
       cancelRemoteCall(toolCallId);
       void killTerminalProcess(toolCallId);
       const plan = dropPlan(toolCallId);

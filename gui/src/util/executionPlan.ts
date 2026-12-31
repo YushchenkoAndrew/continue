@@ -2,6 +2,7 @@ import type { ChatHistoryItem, ToolCallState } from "core";
 import { type ExecutionPlan, maskSecrets } from "core/tools/approval/plan";
 import { latestPlanFromHistory, parseChecklist } from "core/tools/memory/plan";
 import { renderChatMessage } from "core/util/messageContent";
+import { needOf } from "core/util/taskLedger";
 
 /** What an approval of this call would run, as core described it when it checked the call. */
 export function planOf(
@@ -38,6 +39,13 @@ const NO_REASON: Partial<Record<Asked, string>> = {
 const clip = (text: string) =>
   text.length > MAX_REASON ? `${text.slice(0, MAX_REASON - 1)}…` : text;
 
+/** What a step of the plan has to be about to be the reason for this. */
+const STEP_FOR: Partial<Record<Asked, ReturnType<typeof needOf>>> = {
+  tests: "run",
+  checks: "run",
+  edit: "edit",
+};
+
 /** Why the agent wants this, from what it has said already. No model is asked. */
 export function reasonFor(
   history: ChatHistoryItem[],
@@ -68,9 +76,17 @@ export function reasonFor(
     // not from an earlier request: its plan is about something else
     const asked = history.findLastIndex((h) => h.message.role === "user");
     const plan = latestPlanFromHistory(history.slice(asked + 1, at + 1));
+    const underWay =
+      (plan &&
+        parseChecklist(plan)?.steps.filter(
+          (s) => s.status === "in_progress",
+        )) ||
+      [];
+    // of several, one that nothing has shown yet can be left over from before
     const step =
-      plan &&
-      parseChecklist(plan)?.steps.find((s) => s.status === "in_progress");
+      underWay.find(
+        (s) => STEP_FOR[kind] && needOf(s.text) === STEP_FOR[kind],
+      ) ?? underWay.at(-1);
     if (step) return { text: maskSecrets(step.text).text, from: "plan" };
   }
   return {

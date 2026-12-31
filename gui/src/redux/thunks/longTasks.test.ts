@@ -237,6 +237,34 @@ describe("B: a change through six long files", () => {
   }, 120_000);
 });
 
+describe("the server has less than the config says", () => {
+  it.each([16_384, 24_576])(
+    "%i tokens: no request is longer, and the task is done",
+    async (has) => {
+      SCENARIOS.orders.write(repo, git);
+      world.contextLength = 131_072;
+      world.support = {
+        severalCalls: { on: false, from: "template" },
+        thinkingBudget: false,
+        context: { tokens: has, from: "running", slots: 1 },
+        contextLength: has,
+        configured: 131_072,
+      };
+      const model = standIn("orders");
+      const one = start("less");
+      await one.say(SCENARIOS.orders.text, model.next);
+      soundRequests(one.bodies);
+      const m = measure(one.bodies, world.executed, lines);
+      expect(m.largestRequest).toBeLessThan(has);
+      expect(one.ledger().status).toBe("completed");
+      expect(taskReport("less")).toContain(
+        `Context: ${has} tokens used of ${has} on the server (1 slot), 131072 in config.yaml; config.yaml has more than there is`,
+      );
+    },
+    120_000,
+  );
+});
+
 describe("C: taking old results out", () => {
   /** Reads of three thousand tokens, one after the other. */
   const reads = (n: number): Step[] =>

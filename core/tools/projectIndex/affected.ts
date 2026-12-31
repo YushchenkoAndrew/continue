@@ -1,5 +1,5 @@
 import type { IDE } from "../..";
-import { getProjectIndex, toFileUri, toRelative } from "./projectIndex";
+import { indexOf, toFileUri } from "./projectIndex";
 
 const MAX_IMPORTERS_READ = 12;
 const MAX_AFFECTED = 8;
@@ -15,10 +15,14 @@ export async function affectedImporters(
   symbols: string[],
 ): Promise<{ affected: string[]; importers: number }> {
   const names = symbols.filter((s) => s.length >= 3);
-  const index = await getProjectIndex(ide);
-  const rel = toRelative(index, path);
+  const { index, path: rel } = await indexOf(ide, path);
   const importers = [
-    ...new Set((index.importedBy.get(rel) ?? []).map((e) => e.from)),
+    ...new Set(
+      [
+        ...(index.importedBy.get(rel) ?? []),
+        ...(index.behindBy.get(rel) ?? []),
+      ].map((e) => e.from),
+    ),
   ];
   if (names.length === 0) return { affected: [], importers: importers.length };
 

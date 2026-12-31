@@ -10,7 +10,8 @@ import type { Execution } from "../approval/plan";
 import type { PlanDraft } from "../approval/registry";
 import { RUN_ENV, showCommand, showTests } from "../approval/showCommand";
 import { BuiltInToolNames as T } from "../builtIn";
-import { getProjectIndex } from "../projectIndex/projectIndex";
+import { countOf, hashWord, wordsIn } from "../projectIndex/facts";
+import { getProjectIndex, indexOf } from "../projectIndex/projectIndex";
 import { noteFacts } from "../callFacts";
 import { OutputBuffer } from "../verification/outputBuffer";
 import { endsWithExtension, killTree } from "../verification/processTree";
@@ -513,8 +514,10 @@ function testTitles(content: string): string[] {
 }
 
 export const findTestsImpl: ToolImpl = async (args, extras) => {
-  const index = await getProjectIndex(extras.ide);
   const files = sanitizeRelativePaths(args?.files);
+  const { index } = files[0]
+    ? await indexOf(extras.ide, files[0])
+    : { index: await getProjectIndex(extras.ide) };
   const symbols: string[] = (
     Array.isArray(args?.symbols)
       ? args.symbols
@@ -542,16 +545,41 @@ export const findTestsImpl: ToolImpl = async (args, extras) => {
       )
         add(t, `name matches ${f}`);
     }
-    for (const e of index.importedBy.get(f) ?? []) {
+    const users = [
+      ...(index.importedBy.get(f) ?? []),
+      ...(index.behindBy.get(f) ?? []),
+    ];
+    for (const e of users) {
       if (TEST_FILE.test(e.from))
         add(e.from, `imports ${f} (line ${e.line}, verified)`);
     }
+    // an e2e test imports the module, which has the controller, which has the service
+    for (const u of users.filter((e) => !TEST_FILE.test(e.from)).slice(0, 12))
+      for (const e of [
+        ...(index.importedBy.get(u.from) ?? []),
+        ...(index.behindBy.get(u.from) ?? []),
+      ])
+        if (TEST_FILE.test(e.from) && !found.has(e.from))
+          add(
+            e.from,
+            `imports ${u.from}, which imports ${f} (verified; whether it runs this code is not known)`,
+          );
   }
   if (symbols.length) {
     const re = new RegExp(
       `(?<![\\w$])(${symbols.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w$])`,
     );
-    for (const t of tests.slice(0, 400)) {
+    // the index knows which files have the words of these names; only those are opened
+    const having = tests.filter((t) => {
+      const words = index.facts.get(t)?.words;
+      return (
+        words &&
+        symbols.some((s) =>
+          wordsIn(s).every((w) => countOf(words, hashWord(w)) > 0),
+        )
+      );
+    });
+    for (const t of having.slice(0, 200)) {
       try {
         const content = await extras.ide.readFile(
           `${index.rootUri.replace(/\/$/, "")}/${t.split("/").map(encodeURIComponent).join("/")}`,

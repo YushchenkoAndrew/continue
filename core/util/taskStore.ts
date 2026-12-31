@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { IDE } from "..";
+import { dropResults } from "./evidenceStore";
 import { listRepos } from "../git/gitCore";
 import {
   getSessionRuntimePath,
@@ -30,6 +31,8 @@ import {
 
 const MAX_FINISHED = 60;
 const ABANDON_AFTER_MS = 45 * 24 * 60 * 60 * 1000;
+/** A finished task can be asked about for a while. */
+const EVIDENCE_AFTER_END_MS = 3 * 24 * 60 * 60 * 1000;
 const ID = /^[\w-]{1,80}$/;
 
 export interface WorkspaceIdentity {
@@ -173,6 +176,14 @@ export function unfinishedTasks(
   for (const t of finished.slice(MAX_FINISHED))
     for (const end of ["", BEFORE])
       fs.rmSync(`${fileOf(workspace, t.id)}${end}`, { force: true });
+  // nobody goes on with these; what they looked up is of no use to another task
+  for (const t of tasks)
+    if (
+      now - t.updatedAt > ABANDON_AFTER_MS ||
+      (!isUnfinished(t) &&
+        (t.status === "abandoned" || now - t.updatedAt > EVIDENCE_AFTER_END_MS))
+    )
+      dropResults(workspace, t.id);
   return tasks
     .filter((t) => isUnfinished(t) && now - t.updatedAt < ABANDON_AFTER_MS)
     .map(summaryOf);

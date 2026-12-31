@@ -1,6 +1,7 @@
 import type { RuleWithSource } from "core";
 import { clearRepoCache } from "core/git/gitCore";
-import { loadTask } from "core/util/taskStore";
+import { currentVerifications } from "core/util/taskLedger";
+import { loadTask, saveTask } from "core/util/taskStore";
 import { workspaceChanged } from "core/util/workspaceVersion";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -217,6 +218,8 @@ describe("continuity", () => {
 
   it("a result that was shortened can be had back by its id, without running it", async () => {
     world.budget = { off: ["compaction"] };
+    // not at the edge, where a few tokens decide whether there is a summary as well
+    world.contextLength = 35_000;
     const model = investigator();
     const one = start("one");
     await one.say(REQUEST_TEXT, (messages) => {
@@ -266,12 +269,137 @@ describe("continuity", () => {
     expect(state).toContain("Check that GET /v1/requests/:id returns");
     expect(known).toContain(`read ${PROJECT.fixture.path}`);
     expect(known).toContain("git_show: 1 file(s) changed");
+    // the search had found something in the file that changed
     expect(known).toMatch(
-      /not checked since the restart\) grep_search: "output": \d+ matches in/,
+      /Out of date: E\d+ output \(\S*request-details\.response\.dto\.ts changed\)/,
     );
     // the changed file was read again for the resumed task, so it is current
     expect(textOf(two.bodies[0])).toContain("(changed since it was last read)");
   });
+});
+
+describe("D: what was found out is there after a restart", () => {
+  async function before() {
+    const one = start("one");
+    await one.say(REQUEST_TEXT, [
+      search("output"),
+      [["file_outline", { filepath: PROJECT.dto.path }]],
+      [["file_outline", { filepath: PROJECT.fixture.path }]],
+      show(),
+      "stop",
+      "stop",
+    ]);
+    runtimeStopped("one", one.session().history, false);
+    await flushTasks();
+    const ops = one.ledger().ops;
+    const ref = (tool: string, target = "") =>
+      ops.find((o) => o.tool === tool && o.target.includes(target))!.ref!;
+    restart("one");
+    world.executed = [];
+    return {
+      grep: ref("grep_search"),
+      dto: ref("file_outline", PROJECT.dto.path),
+      fixture: ref("file_outline", PROJECT.fixture.path),
+      commit: ref("git_show"),
+    };
+  }
+  const state = (evidence: string, refresh?: string): Step => [
+    ["get_task_state", { evidence, ...(refresh && { refresh }) }],
+  ];
+
+  it("by its id, without running anything, and it says how old it is", async () => {
+    const e = await before();
+    const two = start("two");
+    await two.say("continue", [
+      state(e.grep),
+      state(e.dto),
+      state(e.commit),
+      "stop",
+      "stop",
+    ]);
+    const [grep, dto, commit] = two.outputs().slice(-3);
+    expect(grep).toMatch(
+      /was collected \d+ minutes ago, before a restart; the files in it have not changed since; whether other files belong in it now was not checked/,
+    );
+    expect(grep).toContain("./src/");
+    expect(dto).toContain("what it depends on has not changed since");
+    expect(dto).toMatch(/class|interface/);
+    expect(commit).toContain("commit ");
+    expect(world.executed.map(([n]) => n)).not.toEqual(
+      expect.arrayContaining(["grep_search"]),
+    );
+    expect(count("file_outline") + count("git_show")).toBe(0);
+    // the model is told which there are
+    expect(two.requests[0]).toMatch(
+      new RegExp(`Not in full in this conversation any more:.*${e.dto}`),
+    );
+  });
+
+  it("only what the changed file is in is out of date; the rest stays", async () => {
+    const e = await before();
+    change("dto");
+    const two = start("two");
+    await two.say("continue", [state(e.dto), state(e.fixture), "stop", "stop"]);
+    const [dto, fixture] = two.outputs().slice(-2);
+    expect(dto).toContain("is out of date");
+    expect(dto).toContain("changed");
+    expect(fixture).toContain("has not changed since");
+    expect(count("file_outline")).toBe(0);
+  });
+
+  it("is made again when a reason is given, and only then", async () => {
+    const e = await before();
+    const two = start("two");
+    await two.say("continue", [
+      state(e.grep, "new files were added"),
+      "stop",
+      "stop",
+    ]);
+    expect(count("grep_search")).toBe(1);
+    expect(two.outputs().at(-1)).toContain("collected again");
+  });
+
+  it("a test that passed before the file was changed by somebody is no proof any more", async () => {
+    world.structuredTests = true;
+    world.testResult = "Tests: 1 passed, 1 total";
+    const file = "src/requests/details.e2e-spec.ts";
+    const one = start("one");
+    await one.say(REQUEST_TEXT, [
+      [["create_new_file", { filepath: file, contents: "// t\n" }]],
+      [["run_tests", { files: [file] }]],
+      "I stop here?",
+    ]);
+    expect(currentVerifications(one.ledger())).toHaveLength(1);
+    const kept = one.ledger();
+    const { id } = kept;
+    const again = async () => {
+      restart("one");
+      restart("two");
+      const { workspace } = kept;
+      const l = loadTask(workspace, id)!;
+      saveTask({ ...l, rev: l.rev + 1, status: "interrupted" });
+      const two = start("two");
+      await two.say("continue", ["I stop here?", "stop"]);
+      expect(two.ledger().id).toBe(id);
+      return currentVerifications(two.ledger());
+    };
+    expect(await again()).toHaveLength(1);
+    fs.writeFileSync(path.join(repo, file), "// changed by the user\n");
+    expect(await again()).toHaveLength(0);
+  });
+
+  it("switched off nothing is on the disk", async () => {
+    world.budget = { off: ["keep"] };
+    const e = await before();
+    const kept = fs
+      .readdirSync(path.join(tmp, "home", "tasks"), { recursive: true })
+      .filter((f) => String(f).endsWith(".evidence"));
+    expect(kept).toEqual([]);
+    const two = start("two");
+    await two.say("continue", [state(e.dto), "stop", "stop"]);
+    expect(two.outputs().at(-1)).toContain("is not kept any more");
+  });
+  const count = (name: string) => ran(name).length;
 });
 
 describe("evidence", () => {
@@ -386,6 +514,49 @@ describe("evidence", () => {
       /This is the repository \S*inner .*must not be mixed/,
     );
     expect(new Set(one.ledger().ops.map((o) => o.repo)).size).toBe(2);
+  });
+});
+
+describe("the same search after a change", () => {
+  it("says what is different; the whole result can be had by its id", async () => {
+    for (let i = 0; i < 12; i++)
+      fs.writeFileSync(
+        path.join(repo, `src/part-${i}.ts`),
+        `// ${"filler ".repeat(12)}\nexport const shipping${i} = rate(${i}); // ${"cost ".repeat(20)}\n`,
+      );
+    const one = start("one");
+    await one.say(REQUEST_TEXT, [
+      search("shipping"),
+      [
+        [
+          "create_new_file",
+          {
+            filepath: "src/shipping-new.ts",
+            contents: "export const shippingNew = 1;\n",
+          },
+        ],
+      ],
+      search("shipping"),
+      "stop",
+      "stop",
+    ]);
+    const [first, , second] = one.outputs();
+    expect(second).toMatch(
+      /Compared with E\d+, the same search before files changed:/,
+    );
+    expect(second).toContain("src/shipping-new.ts");
+    expect(second).toContain("shippingNew = 1");
+    expect(second).not.toContain("rate(3)");
+    expect(second.length).toBeLessThan(first.length / 2);
+    const ref = /get_task_state evidence="(E\d+)"/.exec(second)![1];
+    await one.say("continue", [
+      [["get_task_state", { evidence: ref }]],
+      "stop",
+      "stop",
+    ]);
+    const whole = one.outputs().at(-1)!;
+    expect(whole).toContain("rate(3)");
+    expect(whole).toContain("shippingNew = 1");
   });
 });
 

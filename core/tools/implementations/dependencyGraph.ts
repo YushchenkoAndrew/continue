@@ -3,7 +3,8 @@ import { ToolExtras } from "../..";
 import { ContinueError, ContinueErrorReason } from "../../util/errors";
 import { resolvePosition } from "../languageIntel/indexedPosition";
 import {
-  getProjectIndex,
+  indexOf,
+  ProjectIndex,
   toFileUri,
   toRelative,
   Edge,
@@ -52,7 +53,7 @@ async function symbolUsage(
   target: string,
   symbol: string,
   importers: string[],
-  index: Awaited<ReturnType<typeof getProjectIndex>>,
+  index: ProjectIndex,
 ): Promise<string> {
   const uri = toFileUri(index, target);
   const content = await extras.ide.readFile(uri);
@@ -107,12 +108,17 @@ async function symbolUsage(
   return `Mentions of ${symbol} in importing files (INFERRED by text match, no language provider):\n${rows.join("\n") || "  none"}`;
 }
 
+const nameOf = (i: ProjectIndex) =>
+  decodeURIComponent(i.rootUri.replace(/\/$/, "").split("/").pop() ?? "");
+const some = (list: string[], max = 15) =>
+  `${list.slice(0, max).join(", ")}${list.length > max ? `, … (${list.length - max} more)` : ""}`;
+
 export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
-  const index = await getProjectIndex(extras.ide);
-  const target = toRelative(
+  const {
     index,
-    String(args?.target ?? args?.filepath ?? ""),
-  );
+    path: target,
+    others,
+  } = await indexOf(extras.ide, String(args?.target ?? args?.filepath ?? ""));
   if (!target || !index.files.includes(target)) {
     throw new ContinueError(
       ContinueErrorReason.FileNotFound,
@@ -128,6 +134,11 @@ export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
 
   const out: string[] = [
     `${target}  (verified: resolved import statements; external packages are not graphed)`,
+    ...(others.length > 0
+      ? [
+          `(in ${nameOf(index)}; ${others.map(nameOf).join(", ")} ${others.length > 1 ? "have" : "has"} a file of this name, too: pass its full path)`,
+        ]
+      : []),
   ];
   if (direction !== "importedBy") {
     const r = walk(
@@ -147,6 +158,16 @@ export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
       out.push(
         `  [${r.total - r.lines.length} more; lower depth or raise limit]`,
       );
+    const behind = index.behind.get(target) ?? [];
+    if (behind.length > 0)
+      out.push(
+        `Through index files (verified: they declare the imported names): ${some(behind.map((e) => `${e.to} [${e.line}]`))}`,
+      );
+    const lost = index.unresolved.filter((u) => u.from === target);
+    if (lost.length > 0)
+      out.push(
+        `Not found: ${some(lost.map((u) => `"${u.spec}" (line ${u.line})`))}`,
+      );
     const ext = index.externals.get(target);
     if (ext?.length)
       out.push(
@@ -162,7 +183,10 @@ export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
       depth,
       limit,
     );
-    importers = (index.importedBy.get(target) ?? []).map((e) => e.from);
+    const behind = index.behindBy.get(target) ?? [];
+    importers = [...(index.importedBy.get(target) ?? []), ...behind].map(
+      (e) => e.from,
+    );
     out.push(
       `Imported by (${r.total}):`,
       ...(r.lines.length
@@ -172,6 +196,10 @@ export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
     if (r.total > r.lines.length)
       out.push(
         `  [${r.total - r.lines.length} more; lower depth or raise limit]`,
+      );
+    if (behind.length > 0)
+      out.push(
+        `Used through index files (verified, ${behind.length}): ${some(behind.map((e) => `${e.from}:${e.line}`))}`,
       );
   }
   if (typeof args?.symbol === "string" && args.symbol.trim()) {
@@ -186,7 +214,9 @@ export const dependencyGraphImpl: ToolImpl = async (args, extras) => {
     }
   }
   if (index.truncated)
-    out.push("[note: graph covers only the shallowest 4000 source files]");
+    out.push(
+      `[note: ${index.stats.beyond} more source files are beyond the limit of the graph]`,
+    );
 
   let text = out.join("\n");
   const max = readBudgetChars(

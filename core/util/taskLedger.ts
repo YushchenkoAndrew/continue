@@ -1,3 +1,12 @@
+import {
+  currentPart,
+  openParts,
+  partDoubt,
+  partHint,
+  renderParts,
+  showHandoff,
+  type TaskPart,
+} from "./taskParts";
 import { type Counts, renderCounts } from "./toolHealth";
 import { redactSecretText, similarity } from "../tools/memory/memoryStore";
 import { BuiltInToolNames } from "../tools/builtIn";
@@ -164,6 +173,8 @@ export interface Verification {
   unclear?: boolean;
   summary: string;
   at: number;
+  /** Files it was about are not what they were, though nothing here changed them. */
+  stale?: string;
 }
 
 export interface LedgerEvent {
@@ -180,7 +191,9 @@ export interface LedgerEvent {
     /** Git results of different repositories or commits */
     | "git"
     /** the older conversation was replaced, or could not be */
-    | "compaction";
+    | "compaction"
+    /** a part of the task has ended */
+    | "part";
   text: string;
 }
 
@@ -254,6 +267,8 @@ export interface TaskLedger {
   rev: number;
   status: LedgerStatus;
   steps: LedgerStep[];
+  /** Of a task too big for one plan; `steps` are those of the part under way. */
+  parts?: TaskPart[];
   findings: Finding[];
   /** What there was no room for any more. Nothing is deleted: it can be searched. */
   archive: Finding[];
@@ -311,7 +326,7 @@ const clip = (s: string, max: number) =>
   s.length > max ? `${s.slice(0, max - 1)}…` : s;
 const line = (s: string, max = MAX.text) =>
   clip(redactSecretText(s).replace(/\s+/g, " ").trim(), max);
-const isTestFile = (p: string) => inferRole(p) === "test";
+export const isTestFile = (p: string) => inferRole(p) === "test";
 /** A test, as opposed to what tests are built from: a new one can be modelled on it. */
 export const isSpec = (p: string) =>
   isTestFile(p) &&
@@ -378,7 +393,7 @@ function defaultCriteria(request: string): Criterion[] {
 }
 
 /** What it takes to show that a criterion the model or the user wrote is met. */
-function criterionKind(text: string): CriterionKind {
+export function criterionKind(text: string): CriterionKind {
   if (/\b(tests?|specs?|suite)\b/i.test(text)) {
     if (/\b(pass|green|succeed|successful)/i.test(text)) return "tests-pass";
     if (/\b(run|ran|execut)/i.test(text)) return "tests-run";
@@ -863,7 +878,7 @@ export function lastChangeAt(t: TaskLedger): number {
 /** Verifications of the files as they are now: the ones since the last applied change. */
 export function currentVerifications(t: TaskLedger): Verification[] {
   const since = lastChangeAt(t);
-  return t.verifications.filter((v) => v.at >= since);
+  return t.verifications.filter((v) => v.at >= since && !v.stale);
 }
 
 export interface CriterionState extends Criterion {
@@ -918,12 +933,12 @@ export function criteriaState(t: TaskLedger): CriterionState[] {
 }
 
 const CHANGES =
-  /^(add|create|write|edit|implement|change|fix|update|refactor|remove|rename|replace|delete|extract|move|adjust|modify|correct|insert)$/;
+  /^(add|create|write|edit|implement|change|fix|update|refactor|remove|rename|replace|delete|extract|move|adjust|modify|correct|insert|migrate|port|convert|split|introduce|document|rework|wire)$/;
 const LOOKS =
   /^(read|find|inspect|look|search|check|understand|locate|review|trace|analy[sz]e|identify|determine|investigate|explore|study)$/;
 
 /** What has to happen for a step to be done, from its first word. */
-function needOf(text: string): LedgerStep["needs"] {
+export function needOf(text: string): LedgerStep["needs"] {
   const lead =
     /^\W*(?:\d+[.)]\s*)?([a-z]+)/.exec(text.toLowerCase())?.[1] ?? "";
   if (CHANGES.test(lead)) return "edit";
@@ -943,10 +958,15 @@ function needOf(text: string): LedgerStep["needs"] {
  */
 export function stepProblem(t: TaskLedger, text: string): string | undefined {
   const need = needOf(text);
-  const ok = t.ops.filter((o) => o.status === "ok");
+  // what was done for an earlier part shows nothing for this one
+  const since = currentPart(t)?.startedAt ?? 0;
+  const ok = t.ops.filter((o) => o.status === "ok" && o.at >= since);
   if (need === "edit") {
     const changed =
-      t.changes.some((c) => c.state === "applied" || c.state === "pending") ||
+      t.changes.some(
+        (c) =>
+          (c.state === "applied" || c.state === "pending") && c.at >= since,
+      ) ||
       // commands and other tools can change files, too; running tests is not a change
       ok.some(
         (o) =>
@@ -957,7 +977,7 @@ export function stepProblem(t: TaskLedger, text: string): string | undefined {
     return changed ? undefined : "no edit was applied";
   }
   if (need === "run")
-    return currentVerifications(t).length > 0
+    return currentVerifications(t).some((v) => v.at >= since)
       ? undefined
       : "nothing was run since the last change";
   if (need === "lookup" && ok.length === 0 && t.changes.length === 0)
@@ -1393,6 +1413,13 @@ export function readyToImplement(t: TaskLedger): boolean {
 export function stageOf(t: TaskLedger): Stage {
   if (t.blocker) return "blocked";
   const state = criteriaState(t);
+  // what the whole task is measured by can be met by its first part
+  if (
+    t.implementation &&
+    currentPart(t) &&
+    t.changes.some((c) => c.state === "applied")
+  )
+    return "implement";
   if (t.implementation && state.length > 0 && state.every((c) => c.met))
     return "report";
   if (t.changes.some((c) => c.state === "applied")) {
@@ -1447,6 +1474,11 @@ export function lookupProblem(t: TaskLedger, tool: string): string | undefined {
 
 export function nextStep(t: TaskLedger): string {
   if (t.blocker) return `Blocked: ${t.blocker}. Tell the user what is needed.`;
+  const part = currentPart(t);
+  const doubt = t.parts?.flatMap((p) => partDoubt(t, p) ?? [])[0];
+  if (!part && doubt) return `${doubt}: repair that and run the check again.`;
+  if (part && t.steps.length === 0)
+    return `Plan ${part.id} "${clip(part.title, 100)}": update_plan steps=[…] for this part only, then do them.`;
   const doubtful = t.steps.find((s) => s.state === "needs_verification");
   if (doubtful && t.changes.some((c) => c.state === "applied"))
     return `"${clip(doubtful.text, 90)}" is not settled: ${doubtful.note}. Fix that and run it again.`;
@@ -1477,7 +1509,10 @@ export function nextStep(t: TaskLedger): string {
           ? `Write the test now, following ${testFile}.`
           : "Make the change now.";
     case "implement":
-      return step?.text ?? "Finish the change.";
+      return (
+        step?.text ??
+        ((part && partHint(t, part).trim()) || "Finish the change.")
+      );
     case "verify": {
       const open = criteriaState(t).find((c) => !c.met);
       const specs = changed.filter(isSpec);
@@ -1506,6 +1541,7 @@ export function completion(t: TaskLedger): { done: boolean; open: string[] } {
       )
         open.push(s.text);
   }
+  if (t.implementation) open.push(...openParts(t));
   const { unsaved, gone } = notOnDisk(t);
   if (unsaved.length > 0) open.push(`save ${unsaved.join(", ")}`);
   if (gone.length > 0) open.push(`${gone.join(", ")} no longer on disk`);
@@ -1631,6 +1667,18 @@ export function renderBrief(
   if (criteria.length > 0)
     always(
       `Done when: ${criteria.map((c) => `[${c.met ? "x" : " "}] ${c.text}`).join("; ")}`,
+    );
+  const [partsTitle, ...parts] = renderParts(t);
+  // the oldest go first when there is no room; the one under way and what comes never do
+  if (partsTitle)
+    list(
+      1,
+      Math.min(
+        parts.length,
+        t.parts!.filter((p) => p.state !== "done").length + 2,
+      ),
+      partsTitle,
+      parts,
     );
   const steps = t.steps.filter((s) => s.state !== "superseded");
   if (full && steps.length > 0) {
@@ -1908,6 +1956,16 @@ export function renderTaskReport(t: TaskLedger): string {
     ),
     ...(open.length ? [`Open: ${open.join("; ")}`] : []),
     ...(t.blocker ? [`Blocker: ${t.blocker}`] : []),
+    ...(t.parts?.length
+      ? [
+          "",
+          "Parts",
+          ...t.parts.map((p) => {
+            const doubt = p.state === "done" ? partDoubt(t, p) : undefined;
+            return `- ${p.id} [${doubt ? `in doubt: ${doubt}` : p.state}] ${p.title}${p.handoff ? `\n    ${showHandoff(p, true)}` : ""}`;
+          }),
+        ]
+      : []),
     "",
     "Steps",
     ...(t.steps.length ? t.steps : [{ state: "-", text: "no plan" }]).map((s) =>
@@ -2043,6 +2101,10 @@ export function lostSince(
   };
   if (missing(before.changes, after.changes, (c) => c.op, MAX.changes))
     return "changes are missing";
+  const done = (l: TaskLedger) =>
+    (l.parts ?? []).filter((p) => p.state === "done");
+  if (missing(done(before), done(after), (p) => p.id, Infinity))
+    return "finished parts are missing";
   if (missing(before.failures, after.failures, (f) => f, MAX.failures))
     return "failures are missing";
   if (missing(before.reviews, after.reviews, (r) => r.id, MAX.reviews))
@@ -2079,6 +2141,7 @@ export function readLedger(raw: unknown): TaskLedger | undefined {
     followUps: list("followUps"),
     criteria: list("criteria"),
     steps: list("steps"),
+    parts: Array.isArray(t.parts) ? t.parts : undefined,
     findings: list("findings"),
     archive: list("archive"),
     lastFinding: t.lastFinding ?? 0,

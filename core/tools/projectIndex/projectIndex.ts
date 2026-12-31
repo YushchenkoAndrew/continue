@@ -1,5 +1,7 @@
 import type { IDE } from "../..";
 import { walkDirs } from "../../indexing/walkDir";
+import { factsFrom, FileFacts } from "./facts";
+import { readGraph, writeGraph } from "./graphStore";
 import {
   extractImports,
   RawImport,
@@ -14,6 +16,22 @@ export interface Edge {
   line: number; // line of the import statement in `from`
 }
 
+/** What there is to say about an index besides its content. */
+export interface IndexStats {
+  /** Files left out because their path says that they are generated or built. */
+  excluded: number;
+  /** Source files beyond the limit, which are not in the graph. */
+  beyond: number;
+  declarations: number;
+  /** Relative imports that lead to no file. */
+  unresolved: number;
+  /** Files that were read for the last update, and how long it took. */
+  updated: number;
+  ms: number;
+  /** The files were known from an earlier start of the editor. */
+  restored: number;
+}
+
 export interface ProjectIndex {
   rootUri: string;
   files: string[];
@@ -22,11 +40,22 @@ export interface ProjectIndex {
   importsOf: Map<string, Edge[]>;
   importedBy: Map<string, Edge[]>;
   externals: Map<string, string[]>; // file -> unresolved (external) specifiers
+  /** Words and declarations of each source file. */
+  facts: Map<string, FileFacts>;
+  /**
+   * Edges that go through an `index` file to the files that declare the imported names. They are
+   * not in `importsOf`, which says what the statements say.
+   */
+  behind: Map<string, Edge[]>;
+  behindBy: Map<string, Edge[]>;
+  /** Relative imports that lead nowhere. */
+  unresolved: { from: string; spec: string; line: number }[];
+  stats: IndexStats;
   truncated: boolean;
   builtAt: number;
 }
 
-const MAX_SOURCE_FILES = 4000;
+export const MAX_SOURCE_FILES = 20_000;
 const FRESH_MS = 5000;
 const GENERATED =
   /(^|\/)(dist|build|out|target|vendor|coverage|\.next|\.nuxt|__pycache__|generated|\.venv|venv)\/|\.min\.(js|css)$|\.d\.ts$|\.pb\.go$|_pb2\.py$|\.generated\./;
@@ -51,10 +80,12 @@ export const MANIFEST_NAMES = new Set([
   "Package.swift",
 ]);
 
-interface FileEntry {
+export interface FileEntry {
   mtime: number;
   imports: RawImport[];
+  facts: FileFacts;
 }
+const NO_FACTS: FileFacts = { words: new Uint32Array(), size: 0, declared: [] };
 
 interface CacheState {
   perFile: Map<string, FileEntry>;
@@ -64,6 +95,10 @@ interface CacheState {
 }
 
 const caches = new Map<string, CacheState>();
+/** For tests: as if the editor had been started again. */
+export const forgetIndexes = () => caches.clear();
+/** One update of a folder at a time; whoever asks meanwhile gets the same. */
+const updating = new Map<string, Promise<ProjectIndex>>();
 
 function hash(s: string): string {
   let h = 5381;
@@ -94,29 +129,74 @@ async function inBatches<T, R>(
   return out;
 }
 
+/** The index of the first workspace folder, or of the one that is named. */
 export async function getProjectIndex(
   ide: IDE,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; rootUri?: string } = {},
 ): Promise<ProjectIndex> {
-  const dirs = await ide.getWorkspaceDirs();
-  const rootUri = dirs[0];
+  const rootUri = opts.rootUri ?? (await ide.getWorkspaceDirs())[0];
   if (!rootUri) throw new Error("No workspace folder is open.");
+  const under = updating.get(rootUri);
+  if (under && !opts.force) return under;
+  const update = updateIndex(ide, rootUri, !!opts.force).finally(() =>
+    updating.delete(rootUri),
+  );
+  updating.set(rootUri, update);
+  return update;
+}
 
+const MAX_ROOTS = 8;
+/**
+ * One index per workspace folder. No edge leads from one folder into another: they can be different
+ * repositories that have the same names.
+ */
+export async function getProjectIndexes(ide: IDE): Promise<ProjectIndex[]> {
+  const dirs = (await ide.getWorkspaceDirs()).slice(0, MAX_ROOTS);
+  if (dirs.length === 0) throw new Error("No workspace folder is open.");
+  // a folder inside of another one is part of it already
+  const own = dirs.filter(
+    (d) =>
+      !dirs.some((o) => o !== d && d.startsWith(`${o.replace(/\/$/, "")}/`)),
+  );
+  const out: ProjectIndex[] = [];
+  for (const rootUri of own) out.push(await getProjectIndex(ide, { rootUri }));
+  return out;
+}
+
+/** The folder a path belongs to: by its address, or the first that has such a file. */
+export async function indexOf(
+  ide: IDE,
+  path: string,
+): Promise<{ index: ProjectIndex; path: string; others: ProjectIndex[] }> {
+  const all = await getProjectIndexes(ide);
+  const has = all.filter((i) => i.files.includes(toRelative(i, path)));
+  const index = has[0] ?? all[0];
+  return { index, path: toRelative(index, path), others: has.slice(1) };
+}
+
+async function updateIndex(
+  ide: IDE,
+  rootUri: string,
+  force: boolean,
+): Promise<ProjectIndex> {
   const cached = caches.get(rootUri);
-  if (cached && !opts.force && Date.now() - cached.index.builtAt < FRESH_MS) {
+  if (cached && !force && Date.now() - cached.index.builtAt < FRESH_MS) {
     return cached.index;
   }
+  const began = Date.now();
 
-  const files = (
-    await walkDirs(ide, { returnRelativeUrisPaths: true, include: "files" }, [
-      rootUri,
-    ])
-  ).filter((f) => !GENERATED.test(f));
+  const walked = await walkDirs(
+    ide,
+    { returnRelativeUrisPaths: true, include: "files" },
+    [rootUri],
+  );
+  const files = walked.filter((f) => !GENERATED.test(f));
   files.sort();
   const fingerprint = `${files.length}:${hash(files.join("\n"))}`;
 
   let sourceFiles = files.filter((f) => SOURCE_EXTENSIONS.has(extOf(f)));
-  const truncated = sourceFiles.length > MAX_SOURCE_FILES;
+  const found = sourceFiles.length;
+  const truncated = found > MAX_SOURCE_FILES;
   if (truncated) {
     // keep shallow files first: they are the structural ones
     sourceFiles = [...sourceFiles]
@@ -157,13 +237,14 @@ export async function getProjectIndex(
     cached &&
     cached.fingerprint === fingerprint &&
     cached.statFingerprint === statFingerprint &&
-    !opts.force
+    !force
   ) {
     cached.index.builtAt = Date.now();
     return cached.index;
   }
 
-  const perFile = cached?.perFile ?? new Map<string, FileEntry>();
+  const kept = cached ? undefined : readGraph(rootUri);
+  const perFile = cached?.perFile ?? kept ?? new Map<string, FileEntry>();
   const stale = sourceFiles.filter(
     (f) => perFile.get(f)?.mtime !== stats.get(f),
   );
@@ -173,12 +254,26 @@ export async function getProjectIndex(
       perFile.set(rel, {
         mtime: stats.get(rel) ?? 0,
         imports: extractImports(content, rel),
+        facts: factsFrom(content, rel),
       });
     } catch {
-      perFile.set(rel, { mtime: stats.get(rel) ?? 0, imports: [] });
+      perFile.set(rel, {
+        mtime: stats.get(rel) ?? 0,
+        imports: [],
+        facts: NO_FACTS,
+      });
     }
   });
-  for (const k of [...perFile.keys()]) if (!stats.has(k)) perFile.delete(k);
+  const restored = kept ? sourceFiles.length - stale.length : 0;
+  const listed = new Set(sourceFiles);
+  let gone = 0;
+  for (const k of [...perFile.keys()])
+    if (!listed.has(k)) {
+      perFile.delete(k);
+      gone++;
+    }
+  // the times of an IDE that does not tell them are made up and worth nothing later
+  if (stale.length + gone > 0) writeGraph(rootUri, perFile);
 
   // resolution context
   const fileSet = new Set(files);
@@ -208,6 +303,10 @@ export async function getProjectIndex(
   const importsOf = new Map<string, Edge[]>();
   const importedBy = new Map<string, Edge[]>();
   const externals = new Map<string, string[]>();
+  const unresolved: ProjectIndex["unresolved"] = [];
+  /** What was imported from an `index` file, to follow it further. */
+  const passed: { from: string; to: string; line: number; names: string[] }[] =
+    [];
   for (const [from, entry] of perFile) {
     const seen = new Set<string>();
     for (const imp of entry.imports) {
@@ -226,9 +325,12 @@ export async function getProjectIndex(
           const list =
             externals.get(from) ?? externals.set(from, []).get(from)!;
           if (!list.includes(imp.spec)) list.push(imp.spec);
-        }
+        } else if (imp.spec.startsWith(".") && !GENERATED.test(imp.spec))
+          unresolved.push({ from, spec: imp.spec, line: imp.line });
         continue;
       }
+      if (imp.names && BARREL.test(to) && !BARREL.test(from))
+        passed.push({ from, to, line: imp.line, names: imp.names });
       if (to === from || seen.has(to)) continue;
       seen.add(to);
       const edge = { from, to, line: imp.line };
@@ -237,6 +339,11 @@ export async function getProjectIndex(
     }
   }
 
+  const { behind, behindBy } = followBarrels(passed, perFile, (spec, from) =>
+    resolveImport(spec, from, fileSet, { byBase, byDir, tsConfigs }),
+  );
+
+  const facts = new Map([...perFile].map(([f, e]) => [f, e.facts]));
   const index: ProjectIndex = {
     rootUri,
     files,
@@ -245,11 +352,84 @@ export async function getProjectIndex(
     importsOf,
     importedBy,
     externals,
+    facts,
+    behind,
+    behindBy,
+    unresolved,
+    stats: {
+      excluded: walked.length - files.length,
+      beyond: found - sourceFiles.length,
+      declarations: [...facts.values()].reduce(
+        (n, f) => n + f.declared.length,
+        0,
+      ),
+      unresolved: unresolved.length,
+      updated: stale.length,
+      ms: Date.now() - began,
+      restored,
+    },
     truncated,
     builtAt: Date.now(),
   };
   caches.set(rootUri, { perFile, fingerprint, statFingerprint, index });
   return index;
+}
+
+const BARREL = /(^|\/)index\.[cm]?[jt]sx?$/;
+const MAX_PASSES = 4;
+
+/**
+ * An `index` file only passes names on. Of what it lists, the files count that declare the names
+ * that were imported; `export *` is looked through by the declarations of the files behind it.
+ */
+function followBarrels(
+  passed: { from: string; to: string; line: number; names: string[] }[],
+  perFile: Map<string, FileEntry>,
+  resolve: (spec: string, from: string) => string | undefined,
+): Pick<ProjectIndex, "behind" | "behindBy"> {
+  /** Per index file: where each name comes from. */
+  const sources = new Map<string, Map<string, string>>();
+  const sourcesOf = (barrel: string, depth: number): Map<string, string> => {
+    const known = sources.get(barrel);
+    if (known) return known;
+    const out = new Map<string, string>();
+    sources.set(barrel, out); // two that pass on each other end here
+    const own = perFile.get(barrel);
+    for (const d of own?.facts.declared ?? [])
+      if (d.exported) out.set(d.name, barrel);
+    if (depth >= MAX_PASSES) return out;
+    for (const imp of own?.imports ?? []) {
+      const to = resolve(imp.spec, barrel);
+      if (!to || to === barrel) continue;
+      const there = BARREL.test(to) ? sourcesOf(to, depth + 1) : undefined;
+      if (imp.names)
+        for (const n of imp.names) {
+          const at = there ? there.get(n) : to;
+          if (at && !out.has(n)) out.set(n, at);
+        }
+      else if (there) {
+        for (const [n, at] of there) if (!out.has(n)) out.set(n, at);
+      } else
+        for (const d of perFile.get(to)?.facts.declared ?? [])
+          if (d.exported && !out.has(d.name)) out.set(d.name, to);
+    }
+    return out;
+  };
+  const behind = new Map<string, Edge[]>();
+  const behindBy = new Map<string, Edge[]>();
+  for (const p of passed) {
+    const from = sourcesOf(p.to, 0);
+    for (const n of p.names) {
+      const to = from.get(n);
+      if (!to || to === p.from || to === p.to) continue;
+      const list = behind.get(p.from) ?? behind.set(p.from, []).get(p.from)!;
+      if (list.some((e) => e.to === to)) continue;
+      const edge = { from: p.from, to, line: p.line };
+      list.push(edge);
+      (behindBy.get(to) ?? behindBy.set(to, []).get(to)!).push(edge);
+    }
+  }
+  return { behind, behindBy };
 }
 
 export function toFileUri(index: ProjectIndex, rel: string): string {
@@ -262,6 +442,12 @@ export function toRelative(index: ProjectIndex, input: string): string {
   if (p.startsWith("file://")) {
     const root = index.rootUri.replace(/\/$/, "") + "/";
     p = p.startsWith(root) ? decodeURIComponent(p.slice(root.length)) : p;
+  } else if (/^(?:\/|[A-Za-z]:[\\/])/.test(p)) {
+    const root = decodeURIComponent(
+      index.rootUri.replace(/^file:\/\//, "").replace(/\/$/, ""),
+    ).replace(/^\/(?=[A-Za-z]:)/, "");
+    const at = p.replace(/\\/g, "/");
+    if (at.startsWith(`${root}/`)) return at.slice(root.length + 1);
   }
   return p.replace(/^\.\//, "").replace(/\\/g, "/");
 }

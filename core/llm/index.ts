@@ -230,6 +230,7 @@ export abstract class BaseLLM implements ILLM {
     this.basePlanSystemMessage = options.basePlanSystemMessage;
     this.baseChatSystemMessage = options.baseChatSystemMessage;
     this._contextLength = options.contextLength ?? llmInfo?.contextLength;
+    this.configuredContext = options.contextLength;
     this.maxStopWords = options.maxStopWords ?? this.maxStopWords;
     this.completionOptions = {
       ...options.completionOptions,
@@ -307,6 +308,14 @@ export abstract class BaseLLM implements ILLM {
 
   get contextLength() {
     return this._contextLength ?? DEFAULT_CONTEXT_LENGTH;
+  }
+
+  /** `contextLength` of the config; undefined when it was guessed from the name of the model. */
+  configuredContext: number | undefined;
+
+  /** What the server really has. Requests are cut to fit into that, whatever the config says. */
+  useContextOf(server: number) {
+    this._contextLength = Math.min(server, this.configuredContext ?? server);
   }
 
   getConfigurationStatus() {

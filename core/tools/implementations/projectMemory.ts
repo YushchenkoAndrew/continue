@@ -22,10 +22,12 @@ import {
   MemoryOp,
   parseDoc,
   PROJECT_SECTIONS,
+  readingLength,
   renderDoc,
   TASK_SECTIONS,
   validateEntryText,
 } from "../memory/memoryStore";
+import { doubtAbout, showEntry, sourcesOf } from "../memory/knowledge";
 import { stepToLine } from "../memory/plan";
 import { writeAsAi } from "./aiWrite";
 
@@ -73,9 +75,32 @@ export const getProjectMemoryImpl: ToolImpl = async (args, extras) => {
       "No project memory yet. Use update_project_memory to record verified facts.",
     );
   }
+  // facts whose files changed are told apart from those that still hold
+  const doc = parseDoc(text, PROJECT_SECTIONS);
+  let doubtful = 0;
+  const shown: string[] = [];
+  for (const section of PROJECT_SECTIONS) {
+    if (doc[section].length === 0) continue;
+    shown.push(`## ${section}`);
+    for (const e of doc[section]) {
+      const doubt = await doubtAbout(extras.ide, e);
+      if (doubt) doubtful++;
+      shown.push(`- ${showEntry(e, doubt)}`);
+    }
+  }
+  // written by hand in another form: as it is
+  const readable = shown.length > 0 ? shown.join("\n") : text;
+  const section = typeof args?.section === "string" ? args.section : undefined;
   return result(
     "Project memory",
-    limit(text, typeof args?.section === "string" ? args.section : undefined),
+    [
+      limit(readable, section),
+      ...(doubtful > 0
+        ? [
+            `${doubtful} to check again: look at the file, then op="update" (or "remove") with match.`,
+          ]
+        : []),
+    ].join("\n"),
   );
 };
 
@@ -93,6 +118,16 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
         : "";
   const base = await existingText(extras.ide, project);
   const doc: Doc = parseDoc(base ?? "", PROJECT_SECTIONS);
+  const { from, missing } =
+    op === "remove"
+      ? { from: undefined, missing: [] }
+      : await sourcesOf(
+          extras.ide,
+          String(args?.text ?? ""),
+          ([] as unknown[]).concat(args?.files ?? []).map(String),
+        );
+  if (missing.length > 0)
+    throw new Error(`No such file: ${missing.join(", ")}. Nothing was stored.`);
   const message = applyMemoryOp(
     doc,
     section,
@@ -100,6 +135,7 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
     args?.text,
     status,
     args?.match,
+    from,
   );
   const rendered = renderDoc(
     "Project memory",
@@ -107,7 +143,7 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
     PROJECT_SECTIONS,
     "Maintained by the coding agent; entries are tagged [verified] or [assumed].",
   );
-  if (rendered.length > MAX_FILE_CHARS) {
+  if (readingLength(rendered) > MAX_FILE_CHARS) {
     throw new Error(
       `Project memory would exceed ${MAX_FILE_CHARS} characters. Remove outdated entries first.`,
     );
@@ -119,7 +155,7 @@ export const updateProjectMemoryImpl: ToolImpl = async (args, extras) => {
   });
   return result(
     "Project memory",
-    `${message} (file: .continue/memory/project.md)`,
+    `${message}${from ? ` It is marked for a new check when ${from.files.map((f) => f.path).join(", ")} changes.` : status === "verified" ? " No file was named that shows it, so it cannot be told when it is out of date." : ""} (file: .continue/memory/project.md)`,
   );
 };
 

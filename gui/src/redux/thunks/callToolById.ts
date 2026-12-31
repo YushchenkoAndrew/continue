@@ -28,6 +28,7 @@ import {
   runtimeTurnEnded,
 } from "../../util/agentRuntime";
 import {
+  earlierRequests,
   afterTool,
   beforeTool,
   boundMessage,
@@ -104,6 +105,9 @@ function identicalCallRefusal(
  * Verification tools run only when the user's latest message asks for them, or, for tests, on test
  * files this task changed: those are part of what was asked for.
  */
+const NOT_TO_RUN =
+  /\b(?:do not|don't|dont|without|no need to|never)\s+(?:run|execut)\w*[^.,;\n]*/gi;
+
 export function verificationRefusal(
   sessionId: string,
   history: RootState["session"]["history"],
@@ -124,7 +128,12 @@ export function verificationRefusal(
     .reverse()
     .find((h) => h.message.role === "user");
   const text = lastUser ? renderChatMessage(lastUser.message) : "";
-  if (userRequestedVerification(text, kind)) return undefined;
+  // "continue" goes on with a task, and what its request asked for is still asked for
+  for (const said of [text, ...earlierRequests(sessionId)]) {
+    const left = said.replace(NOT_TO_RUN, " ");
+    if (userRequestedVerification(left, kind)) return undefined;
+    if (left !== said) break;
+  }
   if (kind !== "tests") return NOT_REQUESTED_MESSAGE;
   const own = [
     ...new Set([
