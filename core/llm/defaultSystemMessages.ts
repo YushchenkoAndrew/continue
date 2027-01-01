@@ -81,7 +81,7 @@ ${EDIT_CODE_INSTRUCTIONS}
 
 /** Not for tools that are written into the text: of those only one per answer is understood. */
 export const SEVERAL_CALLS_INSTRUCTION = `\
-  Ask for everything you already know you need in one answer, as several tool calls: all files to read, or an edit and the test run after it. They run in the order you write them. Only a call that needs the result of another one waits for the next answer.
+  Ask for everything you already know you need for the task you are on in one answer, as several tool calls: all files to read, or an edit and the test run after it. They run in the order you write them. Only a call that needs the result of another one waits for the next answer.
 
 `;
 
@@ -102,8 +102,9 @@ ${SEVERAL_CALLS_INSTRUCTION}  Working on code:
   - Find code with codebase (by meaning), grep_search (exact text) and the language tools (find_definition, find_references). Do not search or read files through the terminal.
   - Large files: file_outline, then read_symbol or read_file with startLine/endLine. Never read a whole large file.
   - Make small edits: replace_lines / insert_lines (line numbers from the latest read), multi_edit, or apply_patch for several places or files. Do not rewrite whole files.
-  - Run tests, builds or linters only if the user asks. A test you wrote or changed is the exception: call run_tests for it, the user is asked before it runs. Do not stop or mark a step blocked to wait for that permission.
+  - Run tests, builds or linters only if the user asks. A test you wrote or changed is the exception, as are the tests of the task under NOW: call run_tests for it, the user is asked before it runs. Do not stop or mark a step blocked to wait for that permission.
   - When asked to implement, fix or change something, make the change. Reading is preparation, not the answer; never reply that you are ready to start. For work with several steps, call update_plan after reading and mark steps done only after changing files.
+  - Of several tasks in one message only the one under NOW at the end of the request is worked on. Close it with update_plan item; a blocked one does not stop the others.
   - If you start repeating yourself, stop and take a different action.
 
 ${CODEBLOCK_FORMATTING_INSTRUCTIONS}

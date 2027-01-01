@@ -310,7 +310,11 @@ function summarize(st: ToolCallState): { summary?: string; sources: string[] } {
         sources: [],
       };
     case T.UpdatePlan: {
+      // of a task of a list: what has become of it stands below, in the note itself
+      const said = items?.find((i) => i.name === "Plan" || i.name === "Task");
       const n = Array.isArray(args.steps) ? args.steps.length : 0;
+      if (said && n === 0 && !/^Progress: /.test(said.content))
+        return { summary: "", sources: [] };
       return {
         summary: n ? `Plan has ${plural(n, "step")}` : "Updated the plan",
         sources: [],
@@ -658,8 +662,10 @@ export function describeActivity(st: ToolCallState): ToolActivity {
     case T.FetchUrl:
     case T.FetchUrlContent:
       return make("web", "Reading page", short(pick(args, ["url"]), 60));
-    case T.UpdatePlan:
-      return make("plan", "Planning");
+    case T.UpdatePlan: {
+      const id = (args.item as { id?: unknown } | undefined)?.id;
+      return id ? make("plan", "Task", String(id)) : make("plan", "Planning");
+    }
     case T.RunReadScript:
       return make("search", "Looking things up with a script");
     case T.FindCapabilities:

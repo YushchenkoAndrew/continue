@@ -1,4 +1,4 @@
-import { hasTestName } from "../../util/testFile";
+import { hasTestName, testSubject } from "../../util/testFile";
 import type { IDE } from "../..";
 import { isTestTask } from "../../util/taskLedger";
 import { extractTaskTerms } from "../../util/taskTerms";
@@ -19,13 +19,21 @@ import {
 export interface StartingPoints {
   /** Revision for git_show. */
   commit?: string;
-  files: { path: string; why: string; tokens: number }[];
+  files: {
+    path: string;
+    why: string;
+    tokens: number;
+    /** It comes as an outline when all of it is asked for. */
+    long?: boolean;
+  }[];
   /** Files that were looked at to choose these. */
   considered: number;
 }
 
 const COMMIT =
-  /\b(?:last|latest|newest|recent|previous|this|my|the)\s+(?:\w+\s+)?commit\b|\bHEAD\b/i;
+  /\b(?:last|latest|newest|recent|previous|this|my|the)\s+(?:\w+\s+)?commit\b/i;
+/** In capitals: "the export has no head" is about something else. */
+const HEAD = /\bHEAD\b/;
 const HASH = /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/;
 /** What tests are made of. */
 const SUPPORT =
@@ -201,6 +209,20 @@ export async function supportOf(
   return [...out].sort((a, b) => rank(a) - rank(b));
 }
 
+/** The test file with the name of a source file, the nearest one if there are several. */
+export function testOf(path: string, files: string[]): string | undefined {
+  const at = path.lastIndexOf("/");
+  const name = path.slice(at + 1).replace(/\.[^.]+$/, "");
+  const shared = (f: string) => {
+    let n = 0;
+    while (n < f.length && f[n] === path[n]) n++;
+    return n;
+  };
+  return files
+    .filter((f) => f !== path && hasTestName(f) && testSubject(f) === name)
+    .sort((a, b) => shared(b) - shared(a))[0];
+}
+
 export async function startingPoints(
   ide: IDE,
   request: string,
@@ -208,9 +230,12 @@ export async function startingPoints(
   budget: number,
   /** Tokens from which on a file comes as an outline. */
   perFile: number,
+  /** Also the tests of the files that are named. */
+  withTests = false,
 ): Promise<StartingPoints> {
   const commit =
-    request.match(HASH)?.[0] ?? (COMMIT.test(request) ? "HEAD" : undefined);
+    request.match(HASH)?.[0] ??
+    (COMMIT.test(request) || HEAD.test(request) ? "HEAD" : undefined);
   const terms = extractTaskTerms(request);
   const test = isTestTask(request);
   if (!test && terms.paths.length === 0)
@@ -227,6 +252,12 @@ export async function startingPoints(
     const found = index.files.filter((f) => f === rel || f.endsWith(`/${rel}`));
     if (found.length === 1) want(found[0], "named in the request");
   }
+  if (withTests)
+    for (const w of [...wanted]) {
+      const spec = !hasTestName(w.path) && testOf(w.path, index.sourceFiles);
+      if (spec)
+        want(spec, `tests ${w.path.slice(w.path.lastIndexOf("/") + 1)}`);
+    }
   const specs = test ? index.sourceFiles.filter((f) => hasTestName(f)) : [];
   if (test) {
     const spec =
@@ -261,7 +292,7 @@ export async function startingPoints(
     const tokens = whole > perFile ? OUTLINE : whole;
     if (tokens > left) continue;
     left -= tokens;
-    files.push({ ...w, tokens });
+    files.push({ ...w, tokens, ...(whole > perFile && { long: true }) });
   }
   return { commit, files, considered: specs.length + wanted.length };
 }

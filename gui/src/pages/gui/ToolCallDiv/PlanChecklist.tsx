@@ -15,6 +15,48 @@ const GLYPH: Record<PlanStep["status"], string> = {
   blocked: "⊘",
 };
 
+const WORDS: [RegExp, string, string][] = [
+  [/ done and verified| nothing to change| settled with/, "✓", "text-success"],
+  [/ done, NOT verified/, "✓", "text-warning"],
+  [/ blocked: /, "!", "text-warning"],
+  [/ failed: /, "✗", "text-error"],
+  [/^Now /, "→", "text-foreground"],
+  [/^- /, "○", "text-description"],
+];
+
+/** What has become of a task of the list, and which one follows: a line each, from the result. */
+function TaskNote({ text }: { text: string }) {
+  const lines = text.split("\n").filter((l) => l.trim());
+  return (
+    <div
+      className="flex flex-col gap-0.5 px-3 py-2 text-xs"
+      data-testid="task-note"
+    >
+      {lines.map((l, i) => {
+        const [, mark, color] = WORDS.find(([re]) => re.test(l)) ?? [
+          undefined,
+          "",
+          i === 0 ? "text-foreground" : "text-description",
+        ];
+        return (
+          <div key={i} className="flex min-w-0 gap-1.5">
+            {(mark || i > 0) && (
+              <span className={`w-3.5 flex-shrink-0 text-center ${color}`}>
+                {mark}
+              </span>
+            )}
+            <span
+              className={`min-w-0 [overflow-wrap:anywhere] ${mark === "→" || (i === 0 && !mark) ? "text-foreground font-semibold" : "text-description"}`}
+            >
+              {l.replace(/^- /, "")}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /**
  * Checklist for update_plan. The result of the call (the persisted plan) is authoritative;
  * while the call is still streaming/running it falls back to the steps in the arguments.
@@ -39,7 +81,10 @@ export function PlanChecklist({
 
   const objective = toolCallState.parsedArgs?.objective;
   if (steps.length === 0) {
-    return null;
+    const said = toolCallState.output?.find(
+      (i) => i.name === "Plan" || i.name === "Task",
+    )?.content;
+    return said ? <TaskNote text={said} /> : null;
   }
   const { done, total } = planProgress(steps);
 

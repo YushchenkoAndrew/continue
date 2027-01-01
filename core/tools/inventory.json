@@ -1298,6 +1298,7 @@
       "files",
       "steps",
       "set",
+      "item",
       "parts",
       "risks",
       "done_when"

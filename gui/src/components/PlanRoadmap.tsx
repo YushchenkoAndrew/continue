@@ -1,5 +1,5 @@
 import { ChevronDownIcon, ChevronRightIcon } from "@heroicons/react/24/outline";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useAppSelector } from "../redux/hooks";
 import { selectActivityTitle } from "../util/activityTitle";
 import {
@@ -8,6 +8,7 @@ import {
   RunStatus,
   StepState,
 } from "../util/agentRun";
+import { hasItems, taskView } from "../util/taskExecution";
 
 // The selectors return strings only, so the panel re-renders when the task state or the
 // activity changes, not on every streamed token.
@@ -78,13 +79,16 @@ export function PlanRoadmap() {
   });
   const activity = useAppSelector(selectActivityTitle);
   const [open, setOpen] = useState(true);
+  const sessionId = useAppSelector((s) => s.session.id);
+  useSyncExternalStore(taskView.subscribe, taskView.getVersion);
 
   const run = useMemo<AgentRun | undefined>(
     () => (key ? (JSON.parse(key) as AgentRun) : undefined),
     [key],
   );
 
-  if (mode !== "agent" || !run) return null;
+  // a list of tasks has its own panel; two of them would say two things
+  if (mode !== "agent" || !run || hasItems(sessionId)) return null;
 
   // Small tasks: a lightweight line, no roadmap.
   const compact =

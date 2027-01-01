@@ -9,11 +9,17 @@ import {
   TaskSummary,
   notOnDisk,
 } from "core/util/taskLedger";
-import { currentPart, partDoubt, showHandoff } from "core/util/taskParts";
+import {
+  currentPart,
+  itemized,
+  partDoubt,
+  showHandoff,
+} from "core/util/taskParts";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { IdeMessengerContext } from "../context/IdeMessenger";
 import useCopy from "../hooks/useCopy";
 import { useAppSelector } from "../redux/hooks";
+import { selectActivityTitle } from "../util/activityTitle";
 import { getRelativeTime } from "../util/relativeTime";
 import {
   abandonTask,
@@ -22,6 +28,7 @@ import {
   taskView,
   unfinishedTasksOf,
 } from "../util/taskExecution";
+import { listProgress, TaskList } from "./TaskList";
 
 const STAGE: Record<Stage, string> = {
   inspect: "Investigating",
@@ -78,13 +85,17 @@ function Details({ t, sessionId }: { t: TaskLedger; sessionId: string }) {
   return (
     <div className="max-h-56 overflow-y-auto px-3 pb-2">
       <Row label="Task">{t.deliverable}</Row>
-      {t.parts && (
+      {t.parts && !itemized(t) && (
         <Row label="Parts">
           {t.parts.map((p) => {
             const doubt = p.state === "done" ? partDoubt(t, p) : undefined;
             return (
               <div key={p.id} title={showHandoff(p, true)}>
-                {doubt ? "?" : { done: "✓", active: "▸", open: "·" }[p.state]}{" "}
+                {doubt
+                  ? "?"
+                  : (({ done: "✓", active: "▸" } as Record<string, string>)[
+                      p.state
+                    ] ?? "·")}{" "}
                 {p.title}
                 {doubt && <span className="text-warning"> {doubt}</span>}
               </div>
@@ -92,7 +103,9 @@ function Details({ t, sessionId }: { t: TaskLedger; sessionId: string }) {
           })}
         </Row>
       )}
-      {open.length > 0 && <Row label="Open">{open.slice(0, 4).join("; ")}</Row>}
+      {open.length > 0 && !itemized(t) && (
+        <Row label="Open">{open.slice(0, 4).join("; ")}</Row>
+      )}
       <Row label="Changed">
         {changed.join(", ") || "nothing yet"}
         {unsaved.length > 0 && (
@@ -175,7 +188,9 @@ export function TaskActivity() {
   const [open, setOpen] = useState(false);
   useSyncExternalStore(taskView.subscribe, taskView.getVersion);
   const t = taskView.ledger(sessionId);
-  if (mode === "chat" || !t || t.metrics.toolCalls < 3) return null;
+  if (mode === "chat" || !t) return null;
+  if (itemized(t)) return <ListActivity t={t} sessionId={sessionId} />;
+  if (t.metrics.toolCalls < 3) return null;
 
   const looping = taskView.looping(sessionId);
   const saved = t.metrics.reused + t.metrics.prevented;
@@ -209,6 +224,72 @@ export function TaskActivity() {
   );
 }
 
+/** Several tasks in one request: the list is what is shown, the numbers are behind "Details". */
+function ListActivity({ t, sessionId }: { t: TaskLedger; sessionId: string }) {
+  const [open, setOpen] = useState(true);
+  const [details, setDetails] = useState(false);
+  const { done, total, percent } = listProgress(t);
+  const unverified = t.parts!.filter(
+    (p) => p.state === "done" && !p.verified && !p.nothing,
+  ).length;
+  const now = currentPart(t);
+  const looping = taskView.looping(sessionId);
+  const activity = useAppSelector(selectActivityTitle);
+  const state =
+    t.status === "interrupted"
+      ? "Interrupted"
+      : now
+        ? `Now ${now.id}`
+        : done === total
+          ? unverified > 0
+            ? `Completed, ${unverified} not verified`
+            : "Completed"
+          : "Not all done";
+  return (
+    <div
+      className="border-chat-border rounded-chat mx-2 mb-1.5 min-w-0 border border-solid text-xs"
+      data-testid="task-activity"
+    >
+      <button
+        className="text-description flex w-full min-w-0 cursor-pointer items-center gap-1.5 border-none bg-transparent px-3 py-1 text-left"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        {open ? (
+          <ChevronDownIcon className="h-3 w-3 flex-shrink-0" />
+        ) : (
+          <ChevronRightIcon className="h-3 w-3 flex-shrink-0" />
+        )}
+        <span
+          className="text-foreground min-w-0 truncate"
+          title={t.deliverable}
+        >
+          {t.deliverable}
+        </span>
+        <span
+          className={`ml-auto flex-shrink-0 ${looping ? "text-warning" : ""}`}
+        >
+          {looping ? "Going in circles, redirected" : state} · {done}/{total}{" "}
+          completed · {percent}%
+        </span>
+      </button>
+      {open && (
+        <>
+          <TaskList t={t} activity={activity} />
+          <button
+            className="text-link mb-1 ml-3 cursor-pointer border-none bg-transparent p-0 text-xs hover:underline"
+            onClick={() => setDetails((v) => !v)}
+            aria-expanded={details}
+          >
+            {details ? "Hide details" : "Details"}
+          </button>
+          {details && <Details t={t} sessionId={sessionId} />}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** Unfinished tasks of the workspace, in an empty chat: pick one to go on with it here. */
 export function UnfinishedTasks() {
   const ideMessenger = useContext(IdeMessengerContext);
@@ -237,6 +318,7 @@ export function UnfinishedTasks() {
             {t.request}
           </span>
           <span className="text-description flex-shrink-0">
+            {t.parts ? `${t.done}/${t.total} · ` : ""}
             {getRelativeTime(t.updatedAt)}
           </span>
           <button

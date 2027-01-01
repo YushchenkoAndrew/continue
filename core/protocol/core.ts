@@ -326,7 +326,12 @@ export type ToCoreFromIdeOrWebviewProtocol = {
   "llm/takesNoteAfterResults": [{ reasoning: boolean }, boolean];
   /** The commit and the files a task obviously begins with. */
   "tasks/startingPoints": [
-    { request: string; budget: number; perFile: number },
+    {
+      request: string;
+      budget: number;
+      perFile: number;
+      withTests?: boolean;
+    },
     StartingPoints,
   ];
   /** Several tool calls per answer and a limit of thinking: whether the chat model's server does it. */

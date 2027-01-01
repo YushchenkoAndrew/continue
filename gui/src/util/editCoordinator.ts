@@ -108,6 +108,12 @@ export function mustWaitFor(
   return states.slice(0, i).filter((other) => {
     if (!OPEN.has(other.status)) return false;
     const theirs = effectOf(other);
+    // what comes after a task was closed belongs to the next one
+    if (
+      other.toolCall.function.name === BuiltInToolNames.UpdatePlan &&
+      other.parsedArgs?.item
+    )
+      return true;
     if (theirs === "read" || theirs === "record") return false;
     // still waits for the user: only what would run on top of it is held back
     if (other.status === "generated" && effect !== "run") return false;

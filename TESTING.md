@@ -11,6 +11,16 @@ Every built-in tool gets the same checks, by being in the registry: `core/tools/
 
 **A new tool:** add its name, definition, dispatch and implementation as before. Then the contract test fails until `EXAMPLES` in `world.ts` has a valid call of it; with that it gets all checks. `UPDATE_INVENTORY=1 npx vitest run tools/inventory` adds it to the list.
 
+# Tests of a list of tasks
+
+| File                                          | What it checks                                                                                                                                                    |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `core/util/taskItems.vitest.ts`               | Which messages are lists of tasks and which are not; ids, words, places, dependencies                                                                             |
+| `core/util/taskPlan.vitest.ts`                | Order, one active task, blocking, circles, evidence, what the user says in between, storage                                                                       |
+| `gui/src/redux/thunks/findings.test.ts`       | A review with six findings from the message to the report. Files, edits, test runs, restart and Stop are real, the model is written                               |
+| `gui/src/redux/thunks/findings.bench.test.ts` | What it costs: `BENCH=out.jsonl SETS=3,6,10 CONTEXTS=32768,98304 npx vitest run src/redux/thunks/findings.bench.test.ts`                                          |
+| `gui/src/redux/thunks/findings.live.test.ts`  | The same with the local model: `LIVE=1 npx vitest run src/redux/thunks/findings.live.test.ts`; 3, 6 and 10 findings, and a window that is closed after the second |
+
 # PR #2 Testing Checklist — Strip Hub/Mission Control Code
 
 ## Critical

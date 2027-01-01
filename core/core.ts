@@ -717,7 +717,13 @@ export class Core {
     });
 
     on("tasks/startingPoints", async ({ data }) =>
-      startingPoints(this.ide, data.request, data.budget, data.perFile),
+      startingPoints(
+        this.ide,
+        data.request,
+        data.budget,
+        data.perFile,
+        data.withTests,
+      ),
     );
 
     on("llm/serverSupport", async () => {

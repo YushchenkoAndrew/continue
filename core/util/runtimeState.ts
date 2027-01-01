@@ -710,12 +710,15 @@ const STATUS_TEXT: Record<GroupStatus, string> = {
 export function takeGroupNotes(rt: RuntimeState): string {
   const notes: string[] = [];
   for (const g of editGroups(rt)) {
-    if (g.edits.length < 2 || g.status === "pending" || g.status === "applied")
-      continue;
-    if (g.edits.every((e) => e.reported)) continue;
-    for (const e of g.edits) e.reported = true;
+    if (g.edits.length < 2 || g.status === "pending") continue;
+    const fresh = g.edits.filter((e) => !e.reported);
+    if (fresh.length === 0) continue;
+    for (const e of fresh) e.reported = true;
+    if (groupStatus(fresh) === "applied") continue;
+    // a long request has many edits: only what is new since the last note
+    const labels = [...new Set(fresh.map(editLabel))];
     notes.push(
-      `Edit group for ${groupTitle(g)}: ${STATUS_TEXT[g.status]}. ${g.edits.map(editLabel).join("; ")}. ` +
+      `Edit group for ${groupTitle(g)}: ${STATUS_TEXT[groupStatus(fresh)]}. ${labels.join("; ")}. ` +
         `Accepted edits were NOT reverted and stay in the files; do not redo them. ` +
         `Re-read the files before editing them again.`,
     );

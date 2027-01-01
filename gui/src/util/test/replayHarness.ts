@@ -49,7 +49,7 @@ import {
 import { RootState } from "../../redux/store";
 import { handleApplyStateUpdate } from "../../redux/thunks/handleApplyStateUpdate";
 import { streamNormalInput } from "../../redux/thunks/streamNormalInput";
-import { forgetRuntime } from "../agentRuntime";
+import { forgetRuntime, peekRuntime } from "../agentRuntime";
 import { resetFileKnowledge } from "../staleFileGuard";
 import { forgetStatePlaces } from "../statePlace";
 import {
@@ -373,7 +373,7 @@ export function createReplay(tmp: string) {
       "llm/serverSupport": async () => world.support,
       "tasks/startingPoints": async (d) =>
         world.start
-          ? startingPoints(ide, d.request, d.budget, d.perFile)
+          ? startingPoints(ide, d.request, d.budget, d.perFile, d.withTests)
           : { files: [], considered: 0 },
       // the summariser of a compaction: a brief as bad as a small model's
       "llm/complete": async (d) => {
@@ -552,9 +552,17 @@ export function createReplay(tmp: string) {
         await new Promise((r) => setTimeout(r, 25));
         const { isStreaming, history } = (store.getState() as RootState)
           .session;
-        const waiting = history
-          .at(-1)
-          ?.toolCallStates?.some((t) => t.status === "calling");
+        // a run that waits for an edit goes on when that is decided; a question waits for the user
+        const stopped = peekRuntime(sessionId)?.status === "interrupted";
+        const waiting =
+          !stopped &&
+          history
+            .findLast((h) => h.toolCallStates?.length)
+            ?.toolCallStates?.some(
+              (t) =>
+                t.status === "calling" &&
+                t.toolCall.function.name !== "ask_user",
+            );
         quiet = isStreaming || waiting ? 0 : quiet + 1;
       }
     }

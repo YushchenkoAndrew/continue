@@ -5,6 +5,7 @@ import {
   ChatMessage,
   ContextItem,
   ContextItemWithId,
+  ToolCallDelta,
   ToolCallState,
   Tool,
 } from "core";
@@ -102,13 +103,39 @@ import { ContextBudget, contextBudget } from "core/util/contextBudget";
 import {
   advanceParts,
   currentPart,
+  itemized,
+  nextPart,
+  own,
   openParts,
+  partView,
   setParts,
+  stageOfPart,
 } from "core/util/taskParts";
+import {
+  answered,
+  belongsElsewhere,
+  canGoOn,
+  type ItemUpdate,
+  itemsToTake,
+  lastRunDue,
+  planCreated,
+  questionsDue,
+  setAside,
+  settleItem,
+  showItem,
+  standingOf,
+  testsUnwanted,
+  unresolved,
+  withoutItems,
+} from "core/util/taskPlan";
+import { mentions } from "core/util/taskItems";
+import { normalizeQuestions } from "core/tools/askUser";
+import { editedPathsOf } from "core/util/compactionLedger";
 import { toolsAsked } from "core/capabilities/catalog";
 import { isAskedFor, toolsThatFit } from "core/util/toolBudget";
 import { stripAnsi } from "core/util/ansi";
 import { summaryOf } from "core/tools/verification/testResult";
+import { userRequestedVerification } from "core/tools/verification/verify";
 import { viewOf } from "core/util/resultView";
 import { estimateTokens } from "core/util/tokenEstimate";
 import { v4 as uuidv4 } from "uuid";
@@ -157,6 +184,12 @@ interface Session {
   noted?: { key: string; after?: string };
   /** A part of the task has ended since the last request. */
   partEnded?: boolean;
+  /** The part under way, and where in the conversation it began. */
+  part?: { id: string; from?: number };
+  /** Files of other tasks that the model was told about once, by task and file. */
+  toldElsewhere: Set<string>;
+  /** Messages of the user as the model gets them, without the text of the listed tasks. */
+  asSent: Map<string, string>;
   /** The task was just taken over: what it had read is loaded once for the request. */
   resume?: boolean;
   /** Repeats of a failed call let through because the workspace had changed, per call. */
@@ -258,6 +291,8 @@ function sessionFor(id: string): Session {
       compactions: [],
       nextPart: new Map(),
       cutBy: new Map(),
+      toldElsewhere: new Set(),
+      asSent: new Map(),
     };
   sessions.set(id, s);
   while (sessions.size > MAX_SESSIONS) {
@@ -271,12 +306,36 @@ function sessionFor(id: string): Session {
 function changed(s: Session) {
   const t = s.ledger;
   if (t?.parts) {
-    const ended = advanceParts(t, Date.now());
-    if (ended) s.partEnded = true;
+    advanceParts(t, Date.now());
+    partChanged(s, t);
   }
   version++;
   if (s.ledger) scheduleSave(s.ledger);
   for (const l of listeners) l();
+}
+
+/** Another part is under way: what is counted for one does not count for the next. */
+function partChanged(s: Session, t: TaskLedger) {
+  const p = currentPart(t);
+  if (s.part?.id === p?.id) return;
+  const before = !!s.part;
+  s.part = p && { id: p.id };
+  s.readySince = undefined;
+  if (before) {
+    s.partEnded = true;
+    s.loop = undefined;
+    s.stuck = false;
+    // a call that failed the same way each time is not tried again by the next one either
+    s.trace = s.trace.filter((o) => o.outcome === "failed");
+    if (p)
+      s.trace.push({
+        key: `part:${p.id}`,
+        outcome: "ran",
+        progress: true,
+        summary: `${p.id} begins`,
+      });
+  }
+  if (p?.text !== undefined) s.targets = taskTargets(p.text);
 }
 
 export const taskView = {
@@ -426,6 +485,7 @@ function leaveCurrent(s: Session, now: number) {
   s.loop = undefined;
   s.stuck = false;
   s.planSeen = undefined;
+  s.part = undefined;
 }
 
 /** Another task comes with ids of its own: `E3` must not be two things. */
@@ -440,6 +500,7 @@ function forgetEvidence(s: Session) {
   s.earlier.clear();
   s.toKeep.clear();
   s.onDisk.clear();
+  s.part = undefined;
 }
 
 /**
@@ -452,6 +513,8 @@ export async function taskRequestStarted(
   sessionId: string,
   history: ChatHistoryItem[],
   withTask = true,
+  /** The tasks a message lists become a plan; needs the tool that says how each ends. */
+  withItems = false,
 ): Promise<void> {
   const i = lastUserIndex(history);
   if (i < 0) return;
@@ -478,6 +541,8 @@ export async function taskRequestStarted(
   if (!withTask) return;
 
   try {
+    // a run that ended with everything else is not one that was refused
+    const stopped = s.ledger?.status === "interrupted";
     const { workspace, repos, tasks } = await listTasks(m);
     // the session was reopened: its task is the one that names it
     if (
@@ -510,7 +575,7 @@ export async function taskRequestStarted(
           s.onDisk = await checkLedger(m, ledger, now);
         }
       }
-      if (s.ledger) continueLedger(s.ledger, sessionId, text, now);
+      if (s.ledger) continueLedger(s.ledger, sessionId, text, now, withItems);
     } else if (choice.action === "ask") {
       leaveCurrent(s, now);
       s.ledger = undefined;
@@ -520,7 +585,9 @@ export async function taskRequestStarted(
       if (choice.action !== "ask") {
         leaveCurrent(s, now);
         const lastRef = s.ledger?.lastRef ?? s.refs;
+        s.part = undefined;
         s.ledger = createLedger({
+          items: withItems ? itemsToTake(text) : undefined,
           id: uuidv4(),
           workspace,
           repo: repos.length === 1 ? repos[0] : undefined,
@@ -533,16 +600,58 @@ export async function taskRequestStarted(
         s.takenOver = false;
       }
     }
+    if (s.ledger) await settleEdits(m, s.ledger, now);
     if (s.ledger) {
       s.targets = taskTargets(
         [s.ledger.request, ...s.ledger.followUps, text].join("\n"),
       );
       s.repo ??= s.ledger.repo;
+      if (userRequestedVerification(text, "tests"))
+        for (const p of s.ledger.parts ?? []) p.noRun = undefined;
+      else if (!stopped) noteRefusedRuns(s.ledger, history.slice(0, i));
     }
     changed(s);
+    const p = s.ledger && currentPart(s.ledger);
+    if (p?.text !== undefined) s.targets = taskTargets(p.text);
   } catch (e) {
     console.warn("Could not determine the task", e);
   }
+}
+
+/**
+ * With a new message no edit waits for a decision any more: an open review is rejected when it is sent,
+ * and what was cut off by a stop or a restart never got one. What became of it is told by the file, not
+ * by the call: it is as it was when it was read, or it is not.
+ */
+async function settleEdits(m: IIdeMessenger, t: TaskLedger, now: number) {
+  for (const c of t.changes.filter((x) => x.state === "pending")) {
+    let changed = false;
+    for (const file of c.files) {
+      const path = normalizePathArg(file);
+      const before = t.ops.findLast(
+        (o) => sameFile(o.target, path) && !!o.version?.startsWith("f:"),
+      )?.version;
+      const { key } = await currentVersion(m, T.ReadFile, { filepath: path });
+      changed ||= !!before && !!key && stored(key) !== before;
+    }
+    recordChange(t, { ...c, state: changed ? "applied" : "rejected" }, now);
+    addEvent(
+      t,
+      "interrupted",
+      `the edit of ${c.files.join(", ")} was cut off; ${changed ? "the file has changed since it was read" : "the file is as it was"}`,
+      now,
+    );
+  }
+}
+
+/** A run of tests that the user has refused is not asked for again for the same task. */
+function noteRefusedRuns(t: TaskLedger, history: ChatHistoryItem[]) {
+  const p = currentPart(t);
+  if (!p) return;
+  const last = history
+    .flatMap((h) => h.toolCallStates ?? [])
+    .findLast((c) => c.toolCall.function?.name === T.RunTests);
+  if (last?.status === "canceled") p.noRun = "the user refused the test run";
 }
 
 /** The user chose an unfinished task: the next message of this session continues it. */
@@ -845,7 +954,9 @@ function provenPlan(s: Session, args: any): ToolDecision {
   if (fresh && !Array.isArray(args?.steps) && !Array.isArray(args?.parts))
     return {
       action: "refuse",
-      message: `The plan is that of a finished part. Send steps for ${part.id} "${part.title}".`,
+      message: itemized(t)
+        ? `Those were the steps of a task that has ended. ${nextStep(t)}`
+        : `The plan is that of a finished part. Send steps for ${part.id} "${part.title}".`,
     };
   const open: string[] = [];
   const check = (item: any, text: string | undefined) => {
@@ -884,6 +995,212 @@ function provenPlan(s: Session, args: any): ToolDecision {
         args: next,
         note: `[Not marked done, because nothing shows it yet: ${open.join("; ")}. Do it, then update the plan.]`,
       };
+}
+
+const jsonOf = (x: unknown) => {
+  if (typeof x !== "string") return x;
+  try {
+    return JSON.parse(x);
+  } catch {
+    return undefined;
+  }
+};
+const said = (name: string, content: string): ToolDecision => ({
+  action: "answer",
+  output: [{ name, description: "", content, hidden: true }],
+});
+/** What the calls of the extension itself begin with, see `firstLook` and `ownCalls`. */
+const FIRST_CALL = "first_";
+
+/**
+ * A call of update_plan. What it says about a task of the list is compared with what was executed, and
+ * the list decides what is next; none of that needs the plan on the disk. Steps are checked as before.
+ */
+function planCall(s: Session, call: ToolCallState): ToolDecision {
+  const args = call.parsedArgs ?? {};
+  const t = s.ledger;
+  if (!t?.parts && !args.item) return provenPlan(s, args);
+  if (!t) return provenPlan(s, args);
+  const list = itemized(t);
+  if (list && call.toolCallId.startsWith(FIRST_CALL))
+    return said("Plan", planCreated(t));
+  const now = Date.now();
+  const p = currentPart(t);
+  const noTests =
+    p?.noRun ??
+    (testsUnwanted(t) ? "the user does not want tests to be run" : undefined);
+
+  const settle = (item: ItemUpdate): ToolDecision => {
+    const res = settleItem(t, item, now, noTests);
+    changed(s);
+    if ("problem" in res) return { action: "refuse", message: res.problem };
+    void flushTasks();
+    return said("Task", res.text);
+  };
+  const item = jsonOf(args.item);
+  if (item && typeof item === "object") return settle(item as ItemUpdate);
+
+  if (list && Array.isArray(args.parts) && !Array.isArray(args.steps)) {
+    setParts(t, args.parts.map(String), now);
+    changed(s);
+    return said("Plan", planCreated(t));
+  }
+  if (!list) return provenPlan(s, args);
+  // a blocked step blocks its task, not the others
+  const stops = [
+    ...(Array.isArray(args.set) ? args.set : []),
+    ...(Array.isArray(args.steps) ? args.steps : []),
+  ].find((x: any) => normalizeStatus(x?.status) === "blocked" && x?.note);
+  if (stops && p)
+    return settle({ status: "blocked", note: stops.note, needs: stops.note });
+  // "step 2 is done" without any steps can only mean the task itself
+  if (
+    Array.isArray(args.set) &&
+    !Array.isArray(args.steps) &&
+    !t.steps.some((x) => x.state !== "superseded")
+  ) {
+    const last = args.set.at(-1);
+    return p && normalizeStatus(last?.status) === "done"
+      ? settle({ status: "done", note: last.note })
+      : said(
+          "Plan",
+          `${p?.id ?? "The list"} has no steps${p ? ", and needs none" : ""}. ${nextStep(t)}`,
+        );
+  }
+  // the list once more as steps: it is there already
+  const named = (Array.isArray(args.steps) ? args.steps : []).filter((x: any) =>
+    t.parts!.some((q) => q !== p && mentions(String(x?.text ?? x), q.id)),
+  );
+  if (named.length >= 2)
+    return said(
+      "Plan",
+      `The tasks are planned already, and one is worked on at a time. steps are only for ${p?.id ?? "the task under way"}, if it needs any. ${nextStep(t)}`,
+    );
+  return provenPlan(s, args);
+}
+
+/**
+ * A question belongs to the task under way. As long as another one can be done, that task steps aside
+ * with it, and the user is asked when nothing else is left.
+ */
+function questionCall(s: Session, args: any): ToolDecision | undefined {
+  const t = s.ledger;
+  const p = t && currentPart(t);
+  const questions = normalizeQuestions(args?.questions);
+  if (!t || !p || !itemized(t) || !nextPart(t) || questions.length === 0)
+    return undefined;
+  setAside(
+    t,
+    {
+      why: questions.map((q) => q.question).join(" "),
+      needs: "an answer of the user",
+      questions: questions.map((q) => ({
+        question: q.question,
+        ...(q.options.length > 0 && { options: q.options }),
+        ...(q.multiple && { multiple: true }),
+      })),
+    },
+    Date.now(),
+  );
+  changed(s);
+  void flushTasks();
+  return said(
+    "Question",
+    `Noted for ${p.id}. The user is asked when nothing else can be done, so that the other tasks go on. ${nextStep(t)}`,
+  );
+}
+
+/**
+ * Calls the extension makes itself because nothing has to be decided: the questions of blocked tasks
+ * once nothing else is left, and the note that a task is done when the model ends its answer with the
+ * work done, tested, and that note missing.
+ */
+export function ownCalls(
+  sessionId: string,
+  /** What the model has said, if it has just ended its answer. */
+  answer?: string,
+): ToolCallDelta[] | undefined {
+  const s = sessions.get(sessionId);
+  const t = s?.ledger;
+  if (!s || !t || !itemized(t)) return undefined;
+  const call = (name: string, args: unknown, id: string) => ({
+    id,
+    type: "function" as const,
+    function: { name, arguments: JSON.stringify(args) },
+  });
+  const p = currentPart(t);
+  if (p) {
+    if (
+      answer === undefined ||
+      stageOfPart(t, p) !== "verified" ||
+      t.steps.some((x) => x.state === "pending" || x.state === "in_progress") ||
+      t.changes.some((c) => c.state === "pending")
+    )
+      return undefined;
+    const note = answer
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 300);
+    return [
+      call(
+        T.UpdatePlan,
+        { item: { id: p.id, status: "done", note } },
+        `own_${uuidv4()}`,
+      ),
+    ];
+  }
+  const due = questionsDue(t).slice(0, 3);
+  if (due.length === 0 || nextPart(t)) return undefined;
+  for (const q of due) {
+    const b = t.parts!.find((x) => x.id === q.id)?.blocker;
+    if (b) b.asked = true;
+  }
+  changed(s);
+  return [
+    call(
+      T.AskUser,
+      {
+        questions: due.map(({ id, question, options, multiple }) => ({
+          question: `${id}: ${question}`,
+          ...(options && { options }),
+          ...(multiple && { multiple }),
+        })),
+      },
+      `own_${uuidv4()}`,
+    ),
+  ];
+}
+
+/** The user has answered a question: it is kept with the task it is about, and not asked again. */
+export function questionsAnswered(
+  sessionId: string,
+  questions: { question: string }[],
+  answers: string[],
+) {
+  const s = sessions.get(sessionId);
+  const t = s?.ledger;
+  if (!s || !t?.parts || !itemized(t)) return;
+  const p = currentPart(t);
+  const now = Date.now();
+  answered(
+    t,
+    questions.flatMap((q, i) => {
+      const about =
+        t.parts!.find((x) => q.question.startsWith(`${x.id}: `)) ?? p;
+      return about
+        ? [
+            {
+              id: about.id,
+              text: `${q.question.replace(`${about.id}: `, "")} The user: ${answers[i] ?? "no answer"}`,
+            },
+          ]
+        : [];
+    }),
+    now,
+  );
+  changed(s);
+  void flushTasks();
 }
 
 /** The hypotheses of a save_task_state call, checked against what was already ruled out. */
@@ -1352,6 +1669,57 @@ function withRepo(s: Session, tool: string, args: any, repo?: string): any {
     : args;
 }
 
+const filesOf = (call: ToolCallState): string[] => {
+  const name = call.toolCall.function.name;
+  const args = call.parsedArgs ?? {};
+  const edited = editedPathsOf(name, args);
+  return (
+    edited.length > 0
+      ? edited
+      : /^(read_|file_outline)/.test(name) && args.filepath
+        ? [String(args.filepath)]
+        : []
+  ).map(normalizePathArg);
+};
+
+/**
+ * A call that is about another task of the list. An edit is held up once: it may be needed for this
+ * task as well, and then the same call goes through. A read is only held up when one answer reaches for
+ * the files of several other tasks, which is how all of them get opened before any is begun.
+ */
+function otherTask(
+  s: Session,
+  history: ChatHistoryItem[],
+  call: ToolCallState,
+): string | undefined {
+  const t = s.ledger;
+  const p = t && currentPart(t);
+  if (!t || !p || !itemized(t) || call.toolCallId.startsWith(FIRST_CALL))
+    return undefined;
+  const edit = isEditing(call.toolCall.function.name);
+  const key = (f: string) => `${p.id}|${edit ? "edit" : "read"}|${f}`;
+  const others = filesOf(call).flatMap((f) => {
+    const x = belongsElsewhere(t, f);
+    return x && !s.toldElsewhere.has(key(f)) ? [{ f, x }] : [];
+  });
+  if (others.length === 0) return undefined;
+  if (!edit) {
+    const states =
+      history.findLast((h) =>
+        h.toolCallStates?.some((c) => c.toolCallId === call.toolCallId),
+      )?.toolCallStates ?? [];
+    const about = new Set(
+      states.flatMap((c) =>
+        filesOf(c).flatMap((f) => belongsElsewhere(t, f)?.id ?? []),
+      ),
+    );
+    if (about.size < 2) return undefined;
+  }
+  for (const { f } of others) s.toldElsewhere.add(key(f));
+  const { f, x } = others[0];
+  return `Not ${edit ? "changed" : "read"}: ${f} is what ${x.id} is about ("${x.title.slice(0, 80)}"), and ${p.id} is under way. ${x.id} gets its turn. If ${p.id} itself needs this, send the same call again.`;
+}
+
 export async function beforeTool(
   m: IIdeMessenger,
   sessionId: string,
@@ -1373,6 +1741,8 @@ export async function beforeTool(
     return ticket(message ? { action: "refuse", message } : { action: "run" });
   }
   if (tool === T.GetTaskState) {
+    const item = s.ledger && showItem(s.ledger, String(args.evidence ?? ""));
+    if (item) return ticket(said("Task", item));
     if (args.evidence) return ticket(await evidenceById(m, s, call, startedAt));
     const noted = s.ledger && notes(s.ledger, args);
     if (noted)
@@ -1382,8 +1752,12 @@ export async function beforeTool(
       });
     await flushTasks();
   }
-  if (tool === T.UpdatePlan) return ticket(provenPlan(s, args));
+  if (tool === T.UpdatePlan) return ticket(planCall(s, call));
+  if (tool === T.AskUser)
+    return ticket(questionCall(s, args) ?? { action: "run" });
   if (BOOKKEEPING.has(tool)) return ticket({ action: "run" });
+  const elsewhere = otherTask(s, history, call);
+  if (elsewhere) return ticket({ action: "refuse", message: elsewhere });
 
   // the state before something with side effects is on disk before it happens
   if (call.tool && !call.tool.readonly) await flushTasks();
@@ -1558,7 +1932,27 @@ function push(s: Session, op: OpTrace, now: number) {
   const limit = s.budget.on("watchdog")
     ? Math.max(GIVE_UP_LIMIT, s.budget.watchdog + 3)
     : GIVE_UP_LIMIT;
-  if (idleTail(s.trace).length >= limit) s.stuck = true;
+  if (idleTail(s.trace).length >= limit && !stepsAside(s)) s.stuck = true;
+}
+
+/** Calls that bring nothing end the task they are for; the others of the list go on. */
+function stepsAside(s: Session): boolean {
+  const t = s.ledger;
+  if (!t || !itemized(t) || !currentPart(t)) return false;
+  const idle = idleTail(s.trace);
+  setAside(
+    t,
+    {
+      why: `${idle.length} calls in a row brought nothing new, the last ones: ${[
+        ...new Set(idle.slice(-3).map((o) => o.summary)),
+      ].join("; ")}`,
+      needs: "a hint where the cause is, or another way to do it",
+    },
+    Date.now(),
+    "failed",
+  );
+  partChanged(s, t);
+  return canGoOn(t);
 }
 
 /** Handing the same result back this often is not a matter of room any more. */
@@ -2133,7 +2527,7 @@ export function taskTurnEnded(
   if (!s || !t) return false;
   s.turnEnded = true;
   const { done } = completion(t);
-  if (s.stuck && !done && reason === "idle" && !t.blocker) {
+  if (s.stuck && !done && reason === "idle" && !t.blocker && !itemized(t)) {
     const idle = idleTail(s.trace);
     t.blocker =
       `${idle.length} calls in a row brought nothing new, the last ones: ${[
@@ -2141,14 +2535,17 @@ export function taskTurnEnded(
       ].join("; ")}`.slice(0, 300);
     addEvent(t, "blocked", t.blocker, Date.now());
   }
+  const left = itemized(t) && !canGoOn(t) ? unresolved(t) : [];
   const status: LedgerStatus =
     reason === "approval"
       ? "waiting"
       : done
         ? "completed"
-        : t.blocker
-          ? "blocked"
-          : "waiting";
+        : left.length > 0 && left.every((p) => p.state === "failed")
+          ? "failed"
+          : t.blocker || left.length > 0
+            ? "blocked"
+            : "waiting";
   if (setLedgerStatus(t, status, Date.now())) changed(s);
   void flushTasks();
   return !done;
@@ -2180,10 +2577,12 @@ export async function resumeContext(
     string,
     { from: number; to: number; version?: string }
   >();
+  const p = currentPart(t);
+  if (p) p.looked = true;
   const behind = new Set(
     (t.parts ?? []).flatMap((p) => p.handoff?.changed.map((c) => c.file) ?? []),
   );
-  for (const o of [...t.ops].reverse()) {
+  for (const o of [...(itemized(t) ? partView(t) : t).ops].reverse()) {
     const r = /(?:^| in )(\S+) lines (\d+)-(\d+)(?: of (\d+))?/.exec(o.summary);
     if (o.status !== "ok" || !/^read_(file|symbol)/.test(o.tool) || !r)
       continue;
@@ -2344,7 +2743,8 @@ const RECORD_NOTE_FROM_OPS = 6;
  * as a hint: a model that is unsure names one with every step.
  */
 const READY = { note: 5, decide: 14, firm: 24, refuse: 34 };
-function stepsSinceReady(s: Session, t: TaskLedger): number {
+function stepsSinceReady(s: Session, all: TaskLedger): number {
+  const t = partView(all);
   if (!readyToImplement(t) || t.changes.some((c) => c.state === "applied")) {
     s.readySince = undefined;
     return 0;
@@ -2497,6 +2897,7 @@ export function requestCompiled(
         ],
     hasUserRequest:
       !t ||
+      itemized(t) ||
       messages.some((m) =>
         renderChatMessage(m).includes(t.request.slice(0, 60)),
       ),
@@ -2678,12 +3079,65 @@ const servers = new Map<string, ServerSupport>();
 export const serverSays = (sessionId: string, support: ServerSupport) =>
   servers.set(sessionId, support);
 
-/** Room for a first look: at most an eighth of the context, and only before anything was done. */
-export function startBudget(
+export interface StartBudget {
+  request: string;
+  budget: number;
+  perFile: number;
+  /** For a task of a list: the lines it names, and whether the plan is new. */
+  lines?: Map<string, number>;
+  withTests?: boolean;
+  newPlan?: boolean;
+}
+
+/** A task of a list begins with the places it names and their tests, and with nothing of the others. */
+function itemStart(s: Session, t: TaskLedger): StartBudget | undefined {
+  const p = currentPart(t);
+  if (!p || p.looked) return undefined;
+  p.looked = true;
+  const read = s.budget.on("start") && own(t.ops, p).length === 0;
+  return {
+    request: read ? (p.text ?? p.title) : "",
+    budget: Math.min(8_000, Math.round(s.contextLength / 10)),
+    perFile: s.budget.wholeFile,
+    lines: new Map(
+      (p.files ?? []).flatMap((f) =>
+        f.line ? [[f.path, f.line] as [string, number]] : [],
+      ),
+    ),
+    withTests: true,
+    newPlan: t.metrics.requests === 0 && t.ops.length === 0,
+  };
+}
+/** A task of the list has just begun, and the extension has not read what it names yet. */
+export function itemBegins(sessionId: string): boolean {
+  const t = sessions.get(sessionId)?.ledger;
+  const p = t && currentPart(t);
+  return !!p && itemized(t) && !p.looked;
+}
+export const hasItems = (sessionId: string): boolean => {
+  const t = sessions.get(sessionId)?.ledger;
+  return !!t && itemized(t);
+};
+/** Tests of the task under way may be run: its verification is part of what was asked for. */
+export function mayTest(
   sessionId: string,
-): { request: string; budget: number; perFile: number } | undefined {
+  kind: "tests" | "find-tests",
+  files: string[],
+): boolean {
+  const t = sessions.get(sessionId)?.ledger;
+  return (
+    !!t &&
+    itemized(t) &&
+    !testsUnwanted(t) &&
+    (kind === "find-tests" || files.length > 0)
+  );
+}
+
+/** Room for a first look: at most an eighth of the context, and only before anything was done. */
+export function startBudget(sessionId: string): StartBudget | undefined {
   const s = sessions.get(sessionId);
   const t = s?.ledger;
+  if (s && t && itemized(t)) return itemStart(s, t);
   if (
     !s ||
     !t ||
@@ -2857,6 +3311,9 @@ const LISTED = { share: 0.08, chars: 6000 };
  * What a summary of the older conversation has to carry besides the summariser's words: the user's
  * request as it was, and what was found, by id and with the lines that matter.
  */
+const sameFile = (a: string, b: string) =>
+  a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+
 export function carriedEvidence(
   sessionId: string,
   history: ChatHistoryItem[] = [],
@@ -2879,7 +3336,22 @@ export function carriedEvidence(
   let left = wide
     ? Math.min(LISTED.chars, LISTED.share * forAll * 3.2)
     : CARRIED_CHARS;
-  const all = s.registry.list().reverse();
+  const t = s.ledger;
+  const mine = t && itemized(t) ? partView(t) : undefined;
+  const named = (mine && currentPart(t!)?.files) ?? [];
+  const all = s.registry
+    .list()
+    .reverse()
+    // what was read for a task that has ended can be had back, and is not carried along
+    .filter(
+      (e) =>
+        !mine ||
+        mine.ops.some((o) => o.ref === e.ref) ||
+        (!!e.args?.filepath &&
+          named.some((f) =>
+            sameFile(f.path, normalizePathArg(String(e.args.filepath))),
+          )),
+    );
   const stays = new Set(
     history
       .slice(endIdx + 1)
@@ -3091,7 +3563,9 @@ const achieved = (t: TaskLedger) =>
  * (a fresh start from the recorded state), and if that does not help either, the turn ends.
  */
 export const partsDone = (sessionId: string): number =>
-  sessions.get(sessionId)?.ledger?.parts?.filter((p) => p.state === "done")
+  sessions
+    .get(sessionId)
+    ?.ledger?.parts?.filter((p) => p.state !== "open" && p.state !== "active")
     .length ?? 0;
 
 /**
@@ -3099,12 +3573,14 @@ export const partsDone = (sessionId: string): number =>
  * next one can begin without the conversation of this one. Whether it does is decided by how much
  * of the context is taken.
  */
-export async function takeFreshStart(sessionId: string): Promise<boolean> {
+export async function takeFreshStart(
+  sessionId: string,
+): Promise<"part" | "task" | undefined> {
   const s = sessions.get(sessionId);
-  if (!s?.partEnded || !s.budget.on("compaction")) return false;
+  if (!s?.partEnded || !s.budget.on("compaction")) return undefined;
   s.partEnded = false;
   await flushTasks();
-  return true;
+  return s.ledger && itemized(s.ledger) ? "task" : "part";
 }
 
 export function compactionPlan(
@@ -3129,6 +3605,7 @@ export function compactionPlan(
     );
     return "handoff";
   }
+  if (stepsAside(s)) return "handoff";
   s.stuck = true;
   addEvent(
     t,
@@ -3156,12 +3633,21 @@ export function recordedConversation(
   const gone = history.slice(0, endIdx + 1);
   const said = gone
     .filter((h) => h.message.role === "user")
-    .map((h) => userMessageText(h).trim())
+    .map((h) => sentText(s, h).trim())
     .filter(Boolean);
-  const request = s.takenOver || said.length === 0 ? t.request : said[0];
+  // of a task that has ended only its record counts, not what was thought about it
+  const list = itemized(t);
+  const from = list ? (s.part?.from ?? 0) : 0;
+  const request =
+    s.takenOver || said.length === 0
+      ? list
+        ? withoutItems(t, t.request)
+        : t.request
+      : said[0];
   const later = said.slice(1).slice(-4);
   // what it said, or else thought: the end, where the conclusions are. Without them it draws them anew.
   const concluded = gone
+    .slice(from)
     .filter(
       (h) => h.message.role === "assistant" || h.message.role === "thinking",
     )
@@ -3177,7 +3663,7 @@ export function recordedConversation(
     .map((x) =>
       x.length > COMPACTED.chars ? `…${x.slice(-COMPACTED.chars)}` : x,
     );
-  const kept = notRunAgain(sessionId, gone);
+  const kept = notRunAgain(sessionId, gone.slice(from));
   const { evidence, files, whole } = carriedEvidence(
     sessionId,
     history,
@@ -3257,7 +3743,11 @@ function recordProblem(
     limit: s.budget.state * 1.5,
     factor: tokenFactor(),
   });
-  if (!text.includes(t.request.slice(0, 200).trim()) && !s.takenOver)
+  if (
+    !text.includes(t.request.slice(0, 200).trim()) &&
+    !s.takenOver &&
+    !itemized(t)
+  )
     if (!text.includes(t.request.slice(0, 60).trim()))
       return "the request is missing";
   if (later.some((x) => !text.includes(x.slice(0, 60))))
@@ -3267,7 +3757,10 @@ function recordProblem(
     return "criteria are missing";
   const files = [
     ...new Set(
-      t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
+      // of a list, those of the task under way
+      (itemized(t) ? (currentPart(t) ? partView(t).changes : []) : t.changes)
+        .filter((c) => c.state === "applied")
+        .flatMap((c) => c.files),
     ),
   ];
   if (files.length > 0 && !files.slice(0, 12).every((f) => brief.includes(f)))
@@ -3331,6 +3824,43 @@ export function taskReport(sessionId: string): string | undefined {
   requests: () => requestShapes([...sessions.keys()].at(-1) ?? ""),
 };
 
+/** A message of the user as it is sent: the text of the listed tasks comes one at a time, at the end. */
+function sentText(s: Session, h: ChatHistoryItem): string {
+  const text = userMessageText(h);
+  const t = s.ledger;
+  if (!t || !itemized(t)) return text;
+  const id = (h.message as { id?: string }).id ?? text.slice(0, 200);
+  let sent = s.asSent.get(id);
+  // decided once: the beginning of the requests must not change
+  if (sent === undefined) s.asSent.set(id, (sent = withoutItems(t, text)));
+  return sent;
+}
+export function historyAsSent(
+  sessionId: string,
+  history: ChatHistoryItem[],
+): ChatHistoryItem[] {
+  const s = sessions.get(sessionId);
+  if (!s?.ledger || !itemized(s.ledger)) return history;
+  return history.map((h) => {
+    if (h.message.role !== "user") return h;
+    const sent = sentText(s, h);
+    if (sent === userMessageText(h)) return h;
+    const { content } = h.message;
+    return {
+      ...h,
+      message: {
+        ...h.message,
+        content: Array.isArray(content)
+          ? [
+              { type: "text" as const, text: sent },
+              ...content.filter((x) => x.type !== "text"),
+            ]
+          : sent,
+      },
+    };
+  });
+}
+
 /** What the model is told about its task at the end of a request, or "". */
 export function taskNote(
   sessionId: string,
@@ -3349,6 +3879,7 @@ export function taskNote(
   }
   const t = s.ledger;
   if (!t) return "";
+  if (s.part) s.part.from ??= history.length;
   const { hidden, present } = whereRefsAre(s, history, replaced);
   // after a single lookup its result, which is right above, says it all
   if (
@@ -3403,7 +3934,7 @@ export function taskNote(
         .map((o) => o.summary)
         .join(
           "; ",
-        )}. These will not be run again. Do something else now: ${nextStep(t)} If that is not possible, name the one thing that stops you (update_plan with a blocked step, or ask_user).`,
+        )}. These will not be run again. Do something else now: ${nextStep(t)} If that is not possible, name the one thing that stops you (update_plan with ${itemized(t) ? 'item status "blocked"' : "a blocked step"}, or ask_user).`,
     );
   } else {
     const n = stepsSinceReady(s, t);
@@ -3424,16 +3955,27 @@ export function taskNote(
  * parts of it that the extension can tell are given, so that the model decides and does not search.
  */
 function synthesis(t: TaskLedger, idle: OpTrace[]): string {
-  const open = completion(t).open;
+  const p = itemized(t) ? currentPart(t) : undefined;
+  const open = p ? [`${p.id} ${p.title}`] : completion(t).open;
   const unknown = t.findings.filter((f) => f.kind === "unknown");
-  const files = t.reviews.slice(-6).map((r) => r.path);
+  const files = p
+    ? [
+        ...new Set(
+          partView(t, p)
+            .ops.filter((o) => o.status === "ok" && /^read_/.test(o.tool))
+            .map((o) => o.target),
+        ),
+      ].slice(-6)
+    : t.reviews.slice(-6).map((r) => r.path);
   return [
     `STOP AND SUM UP: the last ${idle.length} calls brought nothing new (${[...new Set(idle.slice(-4).map((o) => o.summary))].join("; ")}). They will not be run again. Before your next call, write in at most five lines:`,
     `1. What is known. On record: ${files.length ? `${files.join(", ")} were read` : "no file was read yet"}${t.lastFinding ? `, ${t.lastFinding} findings` : ", no findings were written down"}.`,
     `2. What is still to be met: ${open.slice(0, 4).join("; ") || "nothing"}.`,
     `3. The one question that is open${unknown.length ? ` (on record: ${unknown[0].text})` : ""}, or "none".`,
     `4. The action that brings the task forward. Suggested: ${nextStep(t)}`,
-    "Then take that action. If it is not possible, say what stops you with ask_user or a blocked step of the plan.",
+    p
+      ? `Then take that action. If it is not possible: update_plan item={"id":"${p.id}","status":"blocked","note":"what stops it","needs":"what would solve it"}, and the next task begins.`
+      : "Then take that action. If it is not possible, say what stops you with ask_user or a blocked step of the plan.",
   ].join("\n");
 }
 
@@ -3447,6 +3989,20 @@ const NO_ANNOUNCEMENT =
 const ANNOUNCES =
   /^(?:(?:now|next|first|then|ok(?:ay)?|so|alright)[,.]?\s+)*(?:let me|let's|i(?:'ll| will| am going to|'m going to| need to| should)|we (?:should|need to))\b/i;
 
+/** Whether an answer ends with something that is still to be done, or with a question. */
+export function endOfAnnouncement(answer: string): boolean {
+  const last = sentencesOf(answer).at(-1) ?? "";
+  return (
+    /\?\s*$/.test(last) || (ANNOUNCES.test(last) && !NO_ANNOUNCEMENT.test(last))
+  );
+}
+const sentencesOf = (answer: string) =>
+  answer
+    .replace(/```[\s\S]*?```/g, " ")
+    .split(/(?<=[.!?:])\s+|\n+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+
 /**
  * A turn that ended without a tool call although it only announces one, or that reports a test
  * result nobody produced. Returns the note for one more attempt.
@@ -3456,15 +4012,12 @@ export function endOfTurnProblem(
   answer: string,
 ): string | undefined {
   const t = sessions.get(sessionId)?.ledger;
-  const sentences = answer
-    .replace(/```[\s\S]*?```/g, " ")
-    .split(/(?<=[.!?:])\s+|\n+/)
-    .map((x) => x.trim())
-    .filter(Boolean);
+  const sentences = sentencesOf(answer);
   const last = sentences.at(-1) ?? "";
   if (ANNOUNCES.test(last) && !NO_ANNOUNCEMENT.test(last)) {
     return `\n\nYou announced "${last.slice(0, 140)}" and stopped without doing it. Call the tool for it now, or give the final answer.${t ? ` ${nextStep(t)}` : ""}`;
   }
+  if (t && itemized(t)) return endOfItems(t, answer, last);
   const part = t?.implementation && !t.blocker ? openParts(t)[0] : undefined;
   if (t && part && !/\?\s*$/.test(last))
     return `\n\nThe task is not finished: ${part} is left. ${nextStep(t)} If something keeps you from it, mark the step blocked and say what is needed.`;
@@ -3479,6 +4032,40 @@ export function endOfTurnProblem(
       return `\n\nYou wrote "${claim.slice(0, 140)}", but no test run passed since the last change. Run the test now if you may, or correct the answer: say what was changed and that it was not verified.`;
     }
   }
+  return undefined;
+}
+
+const CLAIMS_ALL =
+  /\b(?:all|every|both|each)\b[^.\n]{0,40}\b(?:tasks?|findings?|issues?|bugs?|items?|points?|of them)\b[^.\n]{0,40}\b(?:fixed|done|complete[d]?|resolved|addressed|implemented|finished)\b/i;
+
+/** The answer ended while there is a list: whether something can still be done, and what the report leaves out. */
+function endOfItems(
+  t: TaskLedger,
+  answer: string,
+  last: string,
+): string | undefined {
+  const p = currentPart(t);
+  if (p)
+    return /\?\s*$/.test(last)
+      ? `\n\nA question about ${p.id} goes through ask_user; the other tasks go on meanwhile. ${nextStep(t)}`
+      : `\n\nThe list is not finished: ${p.id} is under way. ${nextStep(t)}`;
+  if (
+    !t.finalRun &&
+    !testsUnwanted(t) &&
+    !t.parts!.some((x) => x.noRun) &&
+    lastRunDue(t).length > 0
+  ) {
+    t.finalRun = true;
+    return `\n\n${nextStep({ ...t, finalRun: undefined })}`;
+  }
+  const open = unresolved(t);
+  const missing = open.filter((x) => !mentions(answer, x.id));
+  const names = (list: typeof open) =>
+    list.map((x) => `${x.id} (${standingOf(t, x)})`).join(", ");
+  if (open.length > 0 && CLAIMS_ALL.test(answer))
+    return `\n\nNot all is done: ${names(open)}. Write the report again by the groups under Next, with every task.`;
+  if (missing.length > 0)
+    return `\n\nThe report leaves out ${names(missing)}. Write it again by the groups under Next, with every task.`;
   return undefined;
 }
 
@@ -3511,7 +4098,12 @@ export function testRunDue(
   can: { runTests?: "asks" | "runs"; askUser: boolean },
 ): string | undefined {
   const t = sessions.get(sessionId)?.ledger;
-  if (!t || !(isTestTask(t.request) || isTestTask(t.deliverable)))
+  // with a list each task is asked for its own tests
+  if (
+    !t ||
+    itemized(t) ||
+    !(isTestTask(t.request) || isTestTask(t.deliverable))
+  )
     return undefined;
   const request = history[lastUserIndex(history)];
   if (

@@ -1,12 +1,33 @@
+import { itemsIn, mentions, type RequestItems } from "./taskItems";
 import {
   currentPart,
+  findingsOf,
+  itemized,
   openParts,
   partDoubt,
   partHint,
+  partView,
   renderParts,
   showHandoff,
   type TaskPart,
 } from "./taskParts";
+import {
+  heard,
+  itemsToTake,
+  lastRunDue,
+  nextForItem,
+  outcome,
+  questionsDue,
+  renderNow,
+  renderOutcome,
+  renderPlan,
+  resumed as takenUpAgain,
+  standingOf,
+  takeItems,
+  takeItemsLater,
+  testsUnwanted,
+  wake,
+} from "./taskPlan";
 import { type Counts, renderCounts } from "./toolHealth";
 import { redactSecretText, similarity } from "../tools/memory/memoryStore";
 import { BuiltInToolNames } from "../tools/builtIn";
@@ -107,6 +128,8 @@ export interface Finding {
   refs?: string[];
   /** What it rests on changed since: why it may not hold any more. */
   stale?: string;
+  /** The part of the task it was found out in (see taskParts.ts). */
+  part?: string;
 }
 
 export interface LedgerOp {
@@ -137,6 +160,9 @@ export interface LedgerOp {
   unchecked?: boolean;
   /** The model got only a part of it so far. */
   partial?: boolean;
+  /** The part of the task it was run for, and others that have used the result. */
+  part?: string;
+  also?: string[];
 }
 
 export interface LedgerChange {
@@ -146,6 +172,8 @@ export interface LedgerChange {
   files: string[];
   state: "pending" | "applied" | "rejected" | "failed";
   at: number;
+  /** The part of the task it was made for. */
+  part?: string;
   /** What was found in the files after it was applied (see edit/journal/inspect.ts). */
   found?: {
     onDisk: boolean;
@@ -175,6 +203,8 @@ export interface Verification {
   at: number;
   /** Files it was about are not what they were, though nothing here changed them. */
   stale?: string;
+  /** The part of the task it was run for. */
+  part?: string;
 }
 
 export interface LedgerEvent {
@@ -267,8 +297,12 @@ export interface TaskLedger {
   rev: number;
   status: LedgerStatus;
   steps: LedgerStep[];
-  /** Of a task too big for one plan; `steps` are those of the part under way. */
+  /** The tasks in it, or parts of one too big for one plan; `steps` are those of the part under way. */
   parts?: TaskPart[];
+  /** The user wants the parts in the order in which they are written. */
+  inOrder?: boolean;
+  /** The model was told to run the tests of all parts once more at the end. */
+  finalRun?: boolean;
   findings: Finding[];
   /** What there was no room for any more. Nothing is deleted: it can be searched. */
   archive: Finding[];
@@ -301,10 +335,15 @@ export interface TaskSummary {
   done: number;
   total: number;
   files: string[];
+  /** Ids of the tasks in it, where the user has listed several. */
+  parts?: string[];
 }
 
 const MAX = {
-  request: 1200,
+  /** All of a long review; what is not kept here is gone after a restart. */
+  request: 24_000,
+  /** So much of it goes with a request to the model, and is compared with other requests. */
+  shown: 1200,
   followUps: 6,
   followUp: 300,
   ops: 60,
@@ -314,8 +353,8 @@ const MAX = {
   commits: 15,
   text: 300,
   changes: 60,
-  verifications: 12,
-  events: 20,
+  verifications: 30,
+  events: 80,
   failures: 8,
   sessions: 12,
   steps: 30,
@@ -423,9 +462,11 @@ export function createLedger(params: {
   sessionId: string;
   request: string;
   now: number;
+  /** The separate tasks in it (see taskItems.ts). */
+  items?: RequestItems;
 }): TaskLedger {
   const request = clip(redactSecretText(params.request).trim(), MAX.request);
-  return {
+  const t: TaskLedger = {
     v: 1,
     id: params.id,
     workspace: params.workspace,
@@ -480,6 +521,8 @@ export function createLedger(params: {
       cachedTokens: 0,
     },
   };
+  if (params.items) takeItems(t, params.items, params.now);
+  return t;
 }
 
 /** An id for a result, never given out twice in a task. */
@@ -524,6 +567,8 @@ export function continueLedger(
   sessionId: string,
   text: string,
   now: number,
+  /** A list of tasks in it is taken over (see taskPlan.ts). */
+  withItems = false,
 ) {
   const resumed = t.sessions[t.sessions.length - 1] !== sessionId;
   t.sessions = [...t.sessions.filter((s) => s !== sessionId), sessionId].slice(
@@ -539,6 +584,12 @@ export function continueLedger(
       t.criteria = defaultCriteria(text);
     }
   }
+  const list = withItems && !itemized(t) ? itemsToTake(text) : undefined;
+  if (list)
+    takeItemsLater(t, list, t.implementation && !completion(t).done, now);
+  else if (said) heard(t, text, now);
+  if (resumed || t.status === "interrupted" || t.status === "failed")
+    takenUpAgain(t, now);
   t.blocker = undefined;
   if (resumed) addEvent(t, "resumed", "continued in another conversation", now);
   t.status = "active";
@@ -555,7 +606,7 @@ function tickets(text: string): Set<string> {
 function sameRequest(a: string, b: string): boolean {
   const ta = tickets(a);
   if ([...tickets(b)].some((t) => ta.has(t))) return true;
-  return similarity(clip(a, MAX.request), b) >= 0.6;
+  return similarity(clip(a, MAX.shown), clip(b, MAX.shown)) >= 0.6;
 }
 
 const REFINES =
@@ -577,17 +628,20 @@ export function chooseTask(
   others: TaskSummary[],
 ): TaskChoice {
   const wantsMore = CONTINUE_LEAD.test(text);
+  const asksForWork = isImplementationRequest(text) || !!itemsToTake(text);
   if (current) {
     if (isUnfinished(current)) {
+      if (aboutTheList(text, current))
+        return { action: "continue", id: current.id };
       const separate =
         !wantsMore &&
         !REFINES.test(text) &&
-        isImplementationRequest(text) &&
+        asksForWork &&
         text.trim().length > 80 &&
         !sameRequest(text, current.request) &&
         similarity(text, current.request) < 0.2;
       if (!separate) return { action: "continue", id: current.id };
-    } else if (wantsMore || !isImplementationRequest(text)) {
+    } else if (wantsMore || !asksForWork) {
       return { action: "continue", id: current.id };
     }
   }
@@ -608,6 +662,27 @@ export function chooseTask(
       : { action: "ask", ids: candidates.map((o) => o.id) };
   }
   return { action: "new" };
+}
+
+/** Of a list under way: one of its tasks is named, or more of the same series come. */
+function aboutTheList(text: string, t: TaskLedger): boolean {
+  if (!itemized(t)) return false;
+  const list = itemsIn(text);
+  if (!list) return t.parts!.some((p) => mentions(text, p.id));
+  const letters = (id: string) => id.replace(/[-_ ]?\d.*$/, "");
+  const known = list.items.filter((i) => t.parts!.some((p) => p.id === i.id));
+  // all of them are there, and none is the same: another list with the same numbers
+  if (known.length === list.items.length)
+    return known.some((i) =>
+      t.parts!.some(
+        (p) => p.id === i.id && similarity(p.title, i.title) >= 0.3,
+      ),
+    );
+  return list.items.some(
+    (i) =>
+      !i.id.startsWith("#") &&
+      t.parts!.some((p) => letters(p.id) === letters(i.id)),
+  );
 }
 
 const GENERIC =
@@ -651,12 +726,19 @@ export function recordOp(
     asked,
     runs,
     at: now,
+    ...ofPart(t),
   });
   t.ops.splice(0, t.ops.length - MAX.ops);
   if (op.novel) progressed(t, now);
   else noteIdle(t);
   touch(t, now);
 }
+
+/** What is recorded now belongs to the part under way. */
+const ofPart = (t: TaskLedger): { part?: string } => {
+  const part = currentPart(t)?.id;
+  return part ? { part } : {};
+};
 
 function noteIdle(t: TaskLedger) {
   t.metrics.noProgress++;
@@ -696,6 +778,8 @@ export function invalidateOp(
       ? t.reviews.find((r) => samePath(r.path, op.target))
       : undefined;
     if (review) review.stale = op.stale;
+    // what a blocked part had looked at is not what it was: that may be what it has waited for
+    if (!ours && oneFile) wake(t, op, now);
     if (!ours)
       for (const s of t.steps)
         if (s.needs === "lookup" && s.refs?.includes(ref))
@@ -736,6 +820,9 @@ export function recordRepeat(
   t.metrics[kind]++;
   const op = t.ops.find((o) => o.key === key);
   if (op) op.asked++;
+  const { part } = ofPart(t);
+  if (op && part && op.part !== part && !op.also?.includes(part))
+    op.also = [...(op.also ?? []), part];
   noteIdle(t);
   touch(t, now);
 }
@@ -751,7 +838,7 @@ export function recordChange(
     known.state = change.state;
     known.at = now;
   } else {
-    t.changes.push({ ...change, at: now });
+    t.changes.push({ ...change, at: now, ...ofPart(t) });
     t.changes.splice(0, t.changes.length - MAX.changes);
   }
   if (change.state === "applied") {
@@ -783,9 +870,10 @@ export function recordVerification(
   t.verifications = t.verifications.filter((x) => x.op !== v.op);
   t.verifications.push({
     ...v,
-    label: line(v.label, 120),
+    label: line(v.label, 400),
     summary: line(v.summary, 200),
     at: now,
+    ...ofPart(t),
   });
   t.verifications.splice(0, t.verifications.length - MAX.verifications);
   progressed(t, now);
@@ -1199,6 +1287,7 @@ export function addFinding(
       state,
       evidence: finding.evidence ? line(finding.evidence, 200) : same?.evidence,
       refs: refs.length ? refs : same?.refs,
+      ...ofPart(t),
     });
   } else if (!same) {
     t.findings.push({
@@ -1206,6 +1295,7 @@ export function addFinding(
       kind: finding.kind,
       text,
       refs,
+      ...ofPart(t),
     });
     progressed(t, now);
   } else if (refs.length > 0) {
@@ -1363,9 +1453,11 @@ export function syncPlan(t: TaskLedger, plan: PlanStep[], now: number) {
   }
   t.steps = next.slice(0, MAX.steps);
   const blocked = plan.find((p) => p.status === "blocked");
-  t.blocker = blocked
-    ? line(`${blocked.text}: ${blocked.note ?? ""}`)
-    : undefined;
+  // one of several tasks steps aside instead (see setAside)
+  t.blocker =
+    blocked && !itemized(t)
+      ? line(`${blocked.text}: ${blocked.note ?? ""}`)
+      : undefined;
   touch(t, now);
 }
 
@@ -1420,7 +1512,8 @@ export function readyToImplement(t: TaskLedger): boolean {
   return code.length >= 1 && t.ops.filter((o) => o.novel).length >= 3;
 }
 
-export function stageOf(t: TaskLedger): Stage {
+export function stageOf(all: TaskLedger): Stage {
+  const t = itemized(all) ? partView(all) : all;
   if (t.blocker) return "blocked";
   const state = criteriaState(t);
   // what the whole task is measured by can be met by its first part
@@ -1440,7 +1533,8 @@ export function stageOf(t: TaskLedger): Stage {
   return readyToImplement(t) ? "decide" : "inspect";
 }
 
-function sinceReady(t: TaskLedger): LedgerOp[] {
+function sinceReady(all: TaskLedger): LedgerOp[] {
+  const t = partView(all);
   if (!readyToImplement(t) || t.changes.some((c) => c.state === "applied"))
     return [];
   const probe: TaskLedger = { ...t, ops: [] };
@@ -1470,9 +1564,12 @@ const LOOKUPS_PER_QUESTION = 4;
 
 /** Why nothing more should be looked up before the change is made, or undefined. */
 export function lookupProblem(t: TaskLedger, tool: string): string | undefined {
+  const about = partView(t);
   const allowed =
     LOOKUPS_AFTER_READY[
-      isTestTask(t.request) || isTestTask(t.deliverable) ? "test" : "other"
+      isTestTask(about.request) || isTestTask(about.deliverable)
+        ? "test"
+        : "other"
     ] + t.extraLookups;
   const all = sinceReady(t).length;
   const looked = investigationsSinceReady(t);
@@ -1483,6 +1580,7 @@ export function lookupProblem(t: TaskLedger, tool: string): string | undefined {
 }
 
 export function nextStep(t: TaskLedger): string {
+  if (itemized(t)) return nextOfItems(t);
   if (t.blocker) return `Blocked: ${t.blocker}. Tell the user what is needed.`;
   const part = currentPart(t);
   const doubt = t.parts?.flatMap((p) => partDoubt(t, p) ?? [])[0];
@@ -1536,6 +1634,24 @@ export function nextStep(t: TaskLedger): string {
     default:
       return "Report what changed, what was run and its real result.";
   }
+}
+
+/** With several tasks: what is next in the one under way, or what is left when none is. */
+function nextOfItems(t: TaskLedger): string {
+  const p = currentPart(t);
+  if (p) return nextForItem(t, p, !!p.noRun || testsUnwanted(t));
+  const questions = questionsDue(t);
+  if (questions.length > 0)
+    return `Ask the user with ask_user: ${questions.map((q) => `${q.id}: ${q.question}`).join("; ")}`;
+  const again = testsUnwanted(t) ? [] : lastRunDue(t);
+  const report = `Report to the user by these groups and name every task${
+    outcome(t).some((g) => !/^(?:Completed and|Nothing|Left out)/.test(g.title))
+      ? "; do not say that all is done"
+      : ""
+  }:\n${renderOutcome(t).join("\n")}`;
+  return again.length > 0 && !t.finalRun
+    ? `Run the tests of all tasks once more together, the files have changed since: run_tests files=${JSON.stringify(again.slice(0, 20))}. After that: ${report}`
+    : report;
 }
 
 /** Whether the task is done, decided from what happened. `open` says what is missing. */
@@ -1666,19 +1782,26 @@ export function renderBrief(
   const list = (rank: number, keep: number, title: string, lines: string[]) => {
     if (lines.length > 0) out.push({ title, lines, rank, keep });
   };
+  const items = itemized(t);
+  const now = items ? currentPart(t) : undefined;
+  // of a list only what belongs to the task under way
+  const about = now ? partView(t, now) : items ? { ...t, ops: [] } : t;
   always(TASK_BRIEF_HEADER);
-  if (full) {
-    always(`Task: ${clip(t.request, MAX.request)}`);
+  if (items) {
+    always(...renderPlan(t));
+    if (now) always(...renderNow(t, now));
+  } else if (full) {
+    always(`Task: ${clip(t.request, MAX.shown)}`);
     for (const f of t.followUps.slice(-3)) always(`Later request: ${f}`);
   } else {
     always(`Goal: ${clip(t.deliverable, 160)}`);
   }
   const criteria = criteriaState(t);
-  if (criteria.length > 0)
+  if (criteria.length > 0 && !items)
     always(
       `Done when: ${criteria.map((c) => `[${c.met ? "x" : " "}] ${c.text}`).join("; ")}`,
     );
-  const [partsTitle, ...parts] = renderParts(t);
+  const [partsTitle, ...parts] = items ? [] : renderParts(t);
   // the oldest go first when there is no room; the one under way and what comes never do
   if (partsTitle)
     list(
@@ -1704,18 +1827,18 @@ export function renderBrief(
   } else if (steps.length > 0) {
     const done = steps.filter((s) => s.state === "completed");
     const doubt = steps.filter((s) => s.state === "needs_verification");
-    const now = steps.find((s) => s.state === "in_progress");
+    const step = steps.find((s) => s.state === "in_progress");
     always(
-      `Steps: ${done.length} of ${steps.length} done${now ? `; now: ${clip(now.text, 90)}` : ""}${doubt.length ? `; in doubt again: ${doubt.map((s) => `${clip(s.text, 70)} (${clip(s.note ?? "", 80)})`).join("; ")}` : ""}`,
+      `Steps${now ? ` of ${now.id}` : ""}: ${done.length} of ${steps.length} done${step ? `; now: ${clip(step.text, 90)}` : ""}${doubt.length ? `; in doubt again: ${doubt.map((s) => `${clip(s.text, 70)} (${clip(s.note ?? "", 80)})`).join("; ")}` : ""}`,
     );
   }
   const by = (state: LedgerChange["state"]) => [
     ...new Set(
-      t.changes.filter((c) => c.state === state).flatMap((c) => c.files),
+      about.changes.filter((c) => c.state === state).flatMap((c) => c.files),
     ),
   ];
   const applied = by("applied").map((f) => {
-    const found = t.changes.filter(
+    const found = about.changes.filter(
       (c) => c.state === "applied" && c.found && c.files.includes(f),
     );
     const n = (k: "added" | "removed") =>
@@ -1725,42 +1848,52 @@ export function renderBrief(
       : f;
   });
   const { unsaved, gone } = notOnDisk(t);
+  // all tasks have ended: what is left to do is to say so
+  const over = items && !now;
   if (gone.length > 0)
     always(`NOT ON DISK: ${gone.join(", ")}, although the edit was accepted.`);
   if (unsaved.length > 0)
     always(
       `NOT SAVED: ${unsaved.join(", ")}. Only the editor has the change; tests and other programs do not see it. Ask the user to save.`,
     );
-  if (t.implementation || applied.length > 0)
+  if (
+    items ? !!now && applied.length > 0 : t.implementation || applied.length > 0
+  )
     always(
-      `Files changed: ${applied.slice(0, 12).join(", ") || "none yet"}${applied.length > 12 ? `, and ${applied.length - 12} more` : ""}`,
+      `Files changed${now ? ` for ${now.id}` : ""}: ${applied.slice(0, 12).join(", ") || "none yet"}${applied.length > 12 ? `, and ${applied.length - 12} more` : ""}`,
     );
-  if (applied.length > 0) {
-    const v = currentVerifications(t).at(-1);
+  if (applied.length > 0 && (now || !items)) {
+    const v = currentVerifications(about).at(-1);
     always(
       v
-        ? `Verified since the last change: ${v.label}: ${outcomeOf(v)} (${v.summary})${v.ref ? ` [${v.ref}]` : ""}${v.unclear ? ". Read the end of its output before you say that it passed." : ""}`
+        ? `Verified since the last change: ${clip(v.label, 160)}: ${outcomeOf(v)} (${v.summary})${v.ref ? ` [${v.ref}]` : ""}${v.unclear ? ". Read the end of its output before you say that it passed." : ""}`
         : "Verified since the last change: nothing was run. Do not say that tests pass.",
     );
   }
 
   // what is known about files whose text the model does not have in front of it
+  const ofNow = (path: string) =>
+    !items ||
+    (!!now &&
+      (!!now.files?.some((f) => samePath(f.path, path)) ||
+        about.ops.some((o) => samePath(o.target, path))));
   const reviews = !options.reviews
     ? []
     : t.reviews.filter(
         (r) =>
+          ofNow(r.path) &&
           r.read.length > 0 &&
           !r.read.some((x) => options.present?.has(x.ref)) &&
           !applied.some((f) => samePath(f.split(" (")[0], r.path) && r.stale),
       );
   const known = knownLines(
-    t,
+    about,
     full ? 16 : 10,
     reviews.map((r) => r.path),
   );
   const inFull = (ref?: string) =>
     !!ref && !!options.present?.has(ref) && !hidden.includes(ref);
-  const inView = t.ops.filter(
+  const inView = about.ops.filter(
     (o) => o.status === "ok" && !o.stale && inFull(o.ref),
   );
   // the list repeats what stands above it, and the server has to process it with every step
@@ -1792,13 +1925,13 @@ export function renderBrief(
       .map((r) => `- ${clip(showReview(t, r), 420)}`),
   );
   const unseen = hidden.filter((r) =>
-    t.ops.some((o) => o.ref === r && o.status === "ok" && !o.stale),
+    about.ops.some((o) => o.ref === r && o.status === "ok" && !o.stale),
   );
   if (unseen.length > 0)
     always(
       `Not in full in this conversation any more: ${unseen.slice(-12).join(", ")}. get_task_state evidence="${unseen.at(-1)}" gives one back without running it.`,
     );
-  const old = t.ops.filter((o) => o.stale).slice(-3);
+  const old = about.ops.filter((o) => o.stale).slice(-3);
   list(
     8,
     0,
@@ -1846,7 +1979,13 @@ export function renderBrief(
       f.state !== "superseded",
   );
   // decisions first go where they are the last to be left out
-  const facts = holding.filter((f) => f.kind !== "decision");
+  // conventions and decisions hold for the whole project, a fact for the task it was found in
+  const mine = now && new Set(findingsOf(t, now));
+  const facts = holding.filter(
+    (f) =>
+      f.kind !== "decision" &&
+      (!mine || f.kind === "convention" || mine.has(f)),
+  );
   const decisions = holding.filter((f) => f.kind === "decision");
   const shownFacts = facts.slice(full ? -12 : -5);
   const findings: Section = {
@@ -1858,9 +1997,13 @@ export function renderBrief(
   if (findings.lines.length > 0) out.push(findings);
   const ruledOut = [
     ...t.findings
-      .filter((f) => f.state === "disproved" || f.kind === "failed-approach")
+      .filter(
+        (f) =>
+          (!mine || mine.has(f)) &&
+          (f.state === "disproved" || f.kind === "failed-approach"),
+      )
       .map((f) => `${f.text}${f.evidence ? ` (${f.evidence})` : ""}`),
-    ...(full ? t.failures : t.failures.slice(-2)),
+    ...(items ? [] : full ? t.failures : t.failures.slice(-2)),
   ];
   list(
     5,
@@ -1868,7 +2011,8 @@ export function renderBrief(
     "Ruled out or failed:",
     ruledOut.slice(-6).map((r) => `- ${clip(r, 170)}`),
   );
-  const next = `Next: ${clip(nextStep(t), 220)}`;
+  if (over) out.splice(0, out.length, ...out.filter((x) => x.rank === 0));
+  const next = `Next: ${items ? nextStep(t) : clip(nextStep(t), 220)}`;
 
   const show = (s: Section) => [...(s.title ? [s.title] : []), ...s.lines];
   const count = (lines: string[]) =>
@@ -1884,7 +2028,8 @@ export function renderBrief(
     if (s === findings) left++;
     if (s.lines.length === 0) out.splice(out.indexOf(s), 1);
   }
-  const more = left + (facts.length - shownFacts.length) + t.archive.length;
+  const more =
+    left + (facts.length - shownFacts.length) + (items ? 0 : t.archive.length);
   return [
     ...out.flatMap((s) => [
       ...show(s),
@@ -1899,15 +2044,19 @@ export function renderBrief(
 export function summaryOf(t: TaskLedger): TaskSummary {
   const steps = t.steps.filter((s) => s.state !== "superseded");
   const criteria = criteriaState(t);
+  const parts = itemized(t) ? t.parts! : undefined;
   return {
     id: t.id,
     request: clip(t.request.replace(/\s+/g, " "), 300),
     status: t.status,
     updatedAt: t.updatedAt,
-    done: steps.length
-      ? steps.filter((s) => s.state === "completed").length
-      : criteria.filter((c) => c.met).length,
-    total: steps.length || criteria.length,
+    ...(parts && { parts: parts.map((p) => p.id) }),
+    done: parts
+      ? parts.filter((p) => p.state === "done").length
+      : steps.length
+        ? steps.filter((s) => s.state === "completed").length
+        : criteria.filter((c) => c.met).length,
+    total: parts?.length ?? (steps.length || criteria.length),
     files: [
       ...new Set(
         t.changes.filter((c) => c.state === "applied").flatMap((c) => c.files),
@@ -1972,7 +2121,7 @@ export function renderTaskReport(t: TaskLedger): string {
           "Parts",
           ...t.parts.map((p) => {
             const doubt = p.state === "done" ? partDoubt(t, p) : undefined;
-            return `- ${p.id} [${doubt ? `in doubt: ${doubt}` : p.state}] ${p.title}${p.handoff ? `\n    ${showHandoff(p, true)}` : ""}`;
+            return `- ${p.id} [${doubt ? `in doubt: ${doubt}` : p.text === undefined ? p.state : standingOf(t, p)}] ${p.title}${p.note ? `\n    ${p.note}` : ""}${p.blocker ? `\n    ${p.blocker.why}; needs ${p.blocker.needs ?? "-"}` : ""}${p.handoff ? `\n    ${showHandoff(p, true)}` : ""}`;
           }),
         ]
       : []),
@@ -2113,8 +2262,16 @@ export function lostSince(
     return "changes are missing";
   const done = (l: TaskLedger) =>
     (l.parts ?? []).filter((p) => p.state === "done");
-  if (missing(done(before), done(after), (p) => p.id, Infinity))
-    return "finished parts are missing";
+  if (missing(done(before), done(after), (p) => p.id, Infinity)) {
+    // one of the user's list that is open again is still on the list
+    const there = new Set((after.parts ?? []).map((p) => p.id));
+    if (done(before).some((p) => p.text === undefined || !there.has(p.id)))
+      return "finished parts are missing";
+  }
+  const listed = (l: TaskLedger) =>
+    (l.parts ?? []).filter((p) => p.text !== undefined);
+  if (missing(listed(before), listed(after), (p) => p.id, Infinity))
+    return "tasks of the user are missing";
   if (missing(before.failures, after.failures, (f) => f, MAX.failures))
     return "failures are missing";
   if (missing(before.reviews, after.reviews, (r) => r.id, MAX.reviews))
@@ -2151,7 +2308,9 @@ export function readLedger(raw: unknown): TaskLedger | undefined {
     followUps: list("followUps"),
     criteria: list("criteria"),
     steps: list("steps"),
-    parts: Array.isArray(t.parts) ? t.parts : undefined,
+    parts: Array.isArray(t.parts)
+      ? t.parts.filter((p) => p && typeof p.id === "string" && !!p.title)
+      : undefined,
     findings: list("findings"),
     archive: list("archive"),
     lastFinding: t.lastFinding ?? 0,

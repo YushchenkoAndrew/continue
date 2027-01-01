@@ -88,6 +88,29 @@ describe("what a task begins with", () => {
     expect((await start("Take 12345678 as the id")).commit).toBeUndefined();
   });
 
+  it("for a task of a list also the tests of what it names, the nearest one, and which files are long", async () => {
+    write({
+      "src/a/total.ts": "export const total = 1;\n",
+      "src/a/__tests__/total.test.ts": "it('a', () => {});\n",
+      "src/b/__tests__/total.test.ts": "it('b', () => {});\n",
+      "src/a/totals.ts": `${"// long\n".repeat(4000)}`,
+    });
+    const s = await startingPoints(
+      ide,
+      "R2. The total and the head of the list are wrong — src/a/total.ts:1, src/a/totals.ts:9",
+      20_000,
+      4_000,
+      true,
+    );
+    expect(s.files.map((f) => [f.path, !!f.long])).toEqual([
+      ["src/a/total.ts", false],
+      ["src/a/totals.ts", true],
+      ["src/a/__tests__/total.test.ts", false],
+    ]);
+    // a head is not HEAD
+    expect(s.commit).toBeUndefined();
+  });
+
   it("nothing where it is not clear", async () => {
     write(PROJECT);
     for (const ask of [

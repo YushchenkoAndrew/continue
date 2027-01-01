@@ -205,8 +205,32 @@ Both tools add one short schema each to the agent's tool list; they cost nothing
 
 - **`update_plan`** is for complex work (the description tells the model to skip it for simple tasks). The first call creates a checklist (objective, approach, affected files, steps with optional dependencies, risks, completion criteria). Later calls send only `set:[{step,status}]`, so the plan is updated, not recreated. The chat shows it as a checklist with `Progress: n/N`. The plan lives in `.continue/memory/task.md` (sections `plan`, `approach`, `criteria`, `risks`, plus `done` and `remaining`, which are kept in step), so a new chat can resume it through `get_task_state`. When the conversation is compacted, the latest checklist is copied into the summary verbatim.
 - **Parts.** Work that is too big for one plan (several packages, a migration) can be given as `parts`, in order, each with what it is done when: `Migrate package a :: done when its tests pass`. Only the part under way has a plan. It ends when its steps are done, something was changed if it says so, and its check has passed after the last change; that is decided from what was executed. Then the extension writes a handoff (changed files, runs with their result, decisions, open questions, ids of the results), checks that it names everything that happened, saves it, and the next part begins. If the conversation is already long at that point, it is replaced by the record of the task, so a part does not carry the text of the one before. A part whose files change after its check, or whose check fails later, is in doubt again, and the task is not finished before that is settled. The parts are in the task panel and in the report. In a scripted migration of five packages the model got 84,000 tokens of conversation in all instead of 158,600 with one long plan, the longest one 4,600 instead of 12,900, with the same edits and test runs. Small tasks have no parts.
+- **Several tasks in one message.** A review with findings (`R1. [Blocking] … — src/a.ts:59`), a list of bugs, several features: in agent mode the extension takes the list out of the message itself, without asking the model, and it becomes the plan. Each task keeps your id and every word you wrote about it. See [A list of tasks](#a-list-of-tasks).
 - **`ask_user`** shows a form in the chat: multiple choice (single or multiple), free text, and a custom answer next to the options. It needs no approval, the agent waits, and when you answer the same task continues. At most **6 questions per task** (counted since your last typed message); after that the call is refused and the agent is told to choose a default and state it.
 - **`AI-TASK` markers.** For multi-stage work that may span sessions the agent leaves `// AI-TASK [INCOMPLETE]: <what remains>` at the unfinished spot. It is told to search for existing markers first (no duplicates) and to remove one only after verifying the work. When every plan step is `done`, `update_plan` searches the workspace for remaining markers and reports them instead of "all steps done". Markers are ordinary comments you can grep for or delete.
+
+## A list of tasks
+
+```text
+Finance review                         Now R4 · 2/6 completed · 33%
+✓ R1  The shared savings getter changes widget totals …   Verified
+✓ R2  Currency conversion rounds the rate …               Verified
+! R3  The category dashboard adds up …      Blocked: no reporting date
+→ R4  The approval level compares amounts as text    Correcting: its tests fail
+◷ R5  The approver … is not notified                      Waits for R4
+○ R6  Finance fixtures ignore …                           Queued
+```
+
+- **One at a time.** The model gets the text of one task, under `NOW` at the end of the request; of the others only the title. What it does is recorded for that task: files, runs, findings, limits for looking around. An edit in a file that only another task names is held up once and goes through when it is asked for again. So is an answer that reaches for the files of several other tasks.
+- **The order** is that of the message, with what is blocking first and what others need before them. "In this order" in the message keeps it as written. Only what you write counts as a dependency (`depends on R1`, `after R4`, `blocks R5`); a task that merely mentions another one is not held back, and two tasks in one file are not dependent. A circle is found, said, and opened at the first one.
+- **Done** is decided from what was executed: something was changed for this task, its edits are in the files, and its tests ran and passed after the last change. Without a run it is asked for once; then it counts as _done, not verified_, with the reason. Tests of the task under way may be run without being named in your message. You are still asked before each run, unless you allowed that tool.
+- **Blocked** needs the reason and what would solve it. The next task that can be done begins. A question for you is kept with its task and asked when nothing else is left. A blocked task is taken up again when you say something about it, or when a file it had looked at changes, and not before. One that goes round in circles is given up as _failed_, and the others go on.
+- **Between two tasks** the conversation is replaced by the record: what was changed for the earlier ones and why, not how it was found out. Results that are still true are handed back without running anything.
+- **At the end** the tests of all tasks run once more together if files changed since. The report has to name every task that is not done.
+- **What you can write in between:** more tasks (`R7: …`), `skip R3`, `R2 is still wrong: …`, or an answer. "Do not run tests" is respected.
+- **After a restart** the task goes on where it stood. An edit that was cut off is looked up in the file: it is there or it is not.
+
+The steps of one change, how to reproduce a bug, or criteria are lists as well and stay one task. If the extension does not see a list, the model can still name `parts`.
 
 ## Progress and execution
 

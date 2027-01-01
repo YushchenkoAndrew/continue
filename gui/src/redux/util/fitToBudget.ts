@@ -29,13 +29,18 @@ interface Fit<P> {
   makeRoom(wanted: number, needed: number, limits: CondenseLimits): boolean;
   compact(keepSteps: number): Promise<boolean>;
   plan(): "usual" | "handoff" | "stop";
-  /** A part of the task has ended and all of it is recorded; true once for each. */
-  boundary?(): Promise<boolean>;
+  /**
+   * A part of the task has ended and all of it is recorded; said once for each. "task": it was one of
+   * several separate ones, so nothing of its conversation is needed for the next.
+   */
+  boundary?(): Promise<"part" | "task" | undefined>;
   stopped(): boolean;
 }
 
 /** Of the size at which it is replaced anyway. */
 const AT_BOUNDARY = 0.5;
+/** Tokens of conversation; below this a new beginning costs more than it takes away. */
+const AFTER_TASK = 6_000;
 
 export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   const { budget, contextLength } = f;
@@ -54,10 +59,14 @@ export async function fitToBudget<P>(f: Fit<P>): Promise<P | undefined> {
   let now = size();
   // Between two parts of a task nothing of the old conversation is needed that is not in the record.
   // For a short one it would only cost the cache of the server.
+  const ended = await f.boundary?.();
   if (
-    (await f.boundary?.()) &&
+    ended &&
     now &&
-    now.needed >= compact * AT_BOUNDARY &&
+    now.needed >=
+      (ended === "task"
+        ? Math.min(compact * AT_BOUNDARY, f.fixed + AFTER_TASK)
+        : compact * AT_BOUNDARY) &&
     (await f.compact(1))
   ) {
     if (!(await again())) return undefined;

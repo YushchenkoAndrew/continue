@@ -34,6 +34,7 @@ import {
   boundMessage,
   changedTestFiles,
   ledgerIdOf,
+  mayTest,
   taskTurnEnded,
 } from "../../util/taskExecution";
 import { taskRefOfToolCall } from "../../util/taskRef";
@@ -134,6 +135,11 @@ export function verificationRefusal(
     if (userRequestedVerification(left, kind)) return undefined;
     if (left !== said) break;
   }
+  if (
+    kind !== "checks" &&
+    mayTest(sessionId, kind, ([] as string[]).concat(args?.files ?? []))
+  )
+    return undefined;
   if (kind === "find-tests")
     return "Not looked up: the user's request is not about tests. Go on without them.";
   if (kind !== "tests") return NOT_REQUESTED_MESSAGE;

@@ -1,4 +1,5 @@
 import { Tool } from "../..";
+import { ITEM_STATUS } from "../../util/taskStatus";
 import { BUILT_IN_GROUP_NAME, BuiltInToolNames } from "../builtIn";
 
 // Deliberately no toolCallIcon: the chat renders these two with their own checklist / form.
@@ -15,7 +16,7 @@ export const updatePlanTool: Tool = {
   function: {
     name: BuiltInToolNames.UpdatePlan,
     description:
-      "Only for complex work (4+ steps or several files); simple tasks: just do them. Create the plan once with steps, then update progress with set:[{step,status}] (don't resend steps). Statuses: pending, in_progress, done, blocked (needs a short note). Mark done only after the change is made, not after reading. For work that may span sessions, leave `// AI-TASK [INCOMPLETE]: <what remains>` at unfinished spots (search for existing ones first, no duplicates; remove only after verifying).",
+      "Only for complex work (4+ steps or several files); simple tasks: just do them. Tasks the user has listed are planned already: close each with item. Otherwise create the plan once with steps, then update progress with set:[{step,status}] (don't resend steps). Statuses: pending, in_progress, done, blocked (needs a short note). Mark done only after the change is made, not after reading. For work that may span sessions, leave `// AI-TASK [INCOMPLETE]: <what remains>` at unfinished spots (search for existing ones first, no duplicates; remove only after verifying).",
     parameters: {
       type: "object",
       properties: {
@@ -65,11 +66,23 @@ export const updatePlanTool: Tool = {
             },
           },
         },
+        item: {
+          type: "object",
+          description:
+            "How a task of the list (R1, …) ended. note: cause and change, or the reason. done: changed, its tests ran. not_needed: nothing to change. covered: settled by the task in needs. blocked, failed: needs says what has to come first",
+          required: ["status"],
+          properties: {
+            id: { type: "string" },
+            status: { type: "string", enum: ITEM_STATUS },
+            note: { type: "string" },
+            needs: { type: "string" },
+          },
+        },
         parts: {
           type: "array",
           items: { type: "string" },
           description:
-            'Only for work too big for one plan (several packages, a migration): its parts in order, "Migrate package a :: done when its tests pass". Then steps are those of the first part; the next part is named when it is done',
+            'Several separate tasks, or work too big for one plan, in order: "Migrate package a :: done when its tests pass". steps are those of the one under way. To split R2: "R2a …", "R2b …"',
         },
         risks: { type: "array", items: { type: "string" } },
         done_when: {

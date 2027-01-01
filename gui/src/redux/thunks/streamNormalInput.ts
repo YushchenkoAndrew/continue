@@ -4,6 +4,7 @@ import { toolHealth } from "core/util/toolHealth";
 import { createAsyncThunk, unwrapResult } from "@reduxjs/toolkit";
 import { unknownSources } from "../../util/citations";
 import {
+  ChatMessage,
   Tool,
   IDE,
   LLMFullCompletionOptions,
@@ -54,11 +55,16 @@ import {
   partsDone,
   takeFreshStart,
   condenseHelp,
+  endOfAnnouncement,
   endOfTurnProblem,
   firstCalls,
   giveUpNote,
   hasEditsToInspect,
+  hasItems,
+  historyAsSent,
   inspectEdits,
+  itemBegins,
+  ownCalls,
   ledgerIdOf,
   refreshEvidence,
   requestCompiled,
@@ -564,8 +570,21 @@ async function runCallsOfAnswer(o: {
         .filter((h) => h.message.role === "assistant")
         .map((h) => renderChatMessage(h.message))
         .join("\n");
+      // the work on a task of the list is done and tested, only the note about it is missing
+      const own = endOfAnnouncement(answered)
+        ? undefined
+        : ownCalls(state1.session.id, answered);
+      if (own) {
+        dispatch(
+          streamUpdate([{ role: "assistant", content: "", toolCalls: own }]),
+        );
+        await runCallsOfAnswer(o);
+        return;
+      }
       const note =
-        executionNudge(ended, used) ??
+        (hasItems(state1.session.id)
+          ? undefined
+          : executionNudge(ended, used)) ??
         (used < MAX_EXECUTION_NUDGES
           ? // an untrue report is named even when the run is what comes next
             [
@@ -709,6 +728,10 @@ export const streamNormalInput = createAsyncThunk<
       state.session.id,
       state.session.history,
       state.session.mode !== "chat",
+      state.session.mode === "agent" &&
+        selectActiveTools(state).some(
+          (t) => t.function.name === BuiltInToolNames.UpdatePlan,
+        ),
     );
     const resumed = await resumeContext(
       extra.ideMessenger,
@@ -825,10 +848,9 @@ export const streamNormalInput = createAsyncThunk<
 
     // The extension reads what the task obviously begins with, then the model has its first step
     if (
-      depth === 0 &&
+      ((depth === 0 && !resumed) || itemBegins(state.session.id)) &&
       loopRetry === 0 &&
       !executionNote &&
-      !resumed &&
       !legacySlashCommandData &&
       state.session.mode === "agent" &&
       useNativeTools &&
@@ -961,6 +983,36 @@ export const streamNormalInput = createAsyncThunk<
       }
     }
 
+    // What blocked tasks of a list want to know is asked once nothing else can be done
+    const asks =
+      state.session.mode === "agent" && !givingUp && loopRetry === 0
+        ? ownCalls(state.session.id)
+        : undefined;
+    if (
+      asks &&
+      activeTools.some((t) => t.function.name === BuiltInToolNames.AskUser)
+    ) {
+      perf.count(traceSession, "llmRequests", -1);
+      dispatch(setActive());
+      const startHistoryLength = getState().session.history.length;
+      dispatch(
+        streamUpdate([{ role: "assistant", content: "", toolCalls: asks }]),
+      );
+      await runCallsOfAnswer({
+        dispatch,
+        extra,
+        getState,
+        activeTools,
+        depth,
+        givingUp: false,
+        legacySlashCommandData,
+        streamAborter: getState().session.streamAborter,
+        startHistoryLength,
+        startedOnEmptyAssistant: false,
+      });
+      return;
+    }
+
     // Construct completion options
     let completionOptions: LLMFullCompletionOptions = {};
     if (useNativeTools && activeTools.length > 0) {
@@ -1010,7 +1062,7 @@ export const streamNormalInput = createAsyncThunk<
       const note =
         state.session.mode === "chat" ? "" : taskNote(id, history, replaced);
       return (
-        (state.session.mode === "agent"
+        (state.session.mode === "agent" && !hasItems(id)
           ? executionNotes(state.session.history)
           : "") +
         // after an interrupted or failed task: what is known about it, once (see runtimeState)
@@ -1075,8 +1127,13 @@ export const streamNormalInput = createAsyncThunk<
       const note = tailNote(replaced);
       const atTop = budget.statePlace === "top";
       const built = constructMessages(
-        history.map((item) => {
-          const { id, ...messageWithoutId } = item.message;
+        (state.session.mode === "chat"
+          ? history
+          : historyAsSent(getState().session.id, history)
+        ).map((item) => {
+          const { id: _, ...messageWithoutId } = item.message as ChatMessage & {
+            id?: string;
+          };
           return { ...item, message: messageWithoutId };
         }),
         atTop ? `${systemMessage}${note}` : systemMessage,

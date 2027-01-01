@@ -2,6 +2,7 @@ import { createAsyncThunk } from "@reduxjs/toolkit";
 import { formatAnswers, normalizeQuestions } from "core/tools/askUser";
 import { acceptToolCall, updateToolCallOutput } from "../slices/sessionSlice";
 import { ThunkApiType } from "../store";
+import { questionsAnswered } from "../../util/taskExecution";
 import { findToolCallById } from "../util";
 import { streamResponseAfterToolCall } from "./streamResponseAfterToolCall";
 
@@ -35,6 +36,7 @@ export const answerAgentQuestion = createAsyncThunk<
       }),
     );
     dispatch(acceptToolCall({ toolCallId }));
+    questionsAnswered(getState().session.id, questions, answers);
     await dispatch(streamResponseAfterToolCall({ toolCallId, depth: 1 }));
   },
 );
